@@ -1,0 +1,1697 @@
+//! Non-manifold Radial-Edge B-Rep topology, primitive builders, and manifold/Euler checks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::f64::consts::PI;
+
+use cadr_predicates::{ExactPlane, ExactRational};
+
+use crate::arena::{CoEdgeId, EdgeId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
+use crate::error::BrepError;
+use crate::surface::{
+    Curve, Surface, SurfaceKind, add3, check_finite3, cross3, dot3, neg3, norm3, scale3, sub3,
+};
+
+/// Topological vertex holding a 3D position and optional exact rational coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vertex {
+    /// Floating-point 3D position.
+    pub point: [f64; 3],
+    /// Exact rational 3D coordinates when constructed from exact geometry or Booleans.
+    pub exact: Option<[ExactRational; 3]>,
+}
+
+/// Topological edge bounded by `start` and `end` vertices along `curve`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edge {
+    /// Start vertex handle.
+    pub start: VertexId,
+    /// End vertex handle (`== start` for closed loop curves such as full circles).
+    pub end: VertexId,
+    /// Underlying analytic 3D curve geometry.
+    pub curve: Curve,
+    /// Entry handle into the circular doubly-linked radial ring of coedges sharing this edge.
+    pub radial_head: Option<CoEdgeId>,
+}
+
+/// Directed edge-use (`CoEdge`) inside a face loop and linked into its edge's radial ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoEdge {
+    /// Underlying undirected topological edge.
+    pub edge: EdgeId,
+    /// Owning loop handle.
+    pub face_loop: LoopId,
+    /// Traversal orientation (`true`: `edge.start -> edge.end`; `false`: `edge.end -> edge.start`).
+    pub sense: bool,
+    /// Next coedge in the owning face loop.
+    pub next: CoEdgeId,
+    /// Previous coedge in the owning face loop.
+    pub prev: CoEdgeId,
+    /// Next coedge in the circular radial ring around `edge`.
+    pub radial_next: CoEdgeId,
+    /// Previous coedge in the circular radial ring around `edge`.
+    pub radial_prev: CoEdgeId,
+}
+
+/// Closed boundary loop on a face (`outer_loop` or an `inner_loops` hole).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loop {
+    /// Owning face handle.
+    pub face: FaceId,
+    /// Entry coedge handle into the circular doubly-linked loop ring.
+    pub coedge: CoEdgeId,
+    /// `true` for the outer face boundary; `false` for an interior hole boundary.
+    pub is_outer: bool,
+}
+
+/// Bounded topological face lying on an analytic `surface`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    /// Owning shell handle.
+    pub shell: ShellId,
+    /// Underlying analytic surface geometry.
+    pub surface: Surface,
+    /// Optional exact rational plane for exact planar Boolean operations.
+    pub exact_plane: Option<ExactPlane>,
+    /// Outer boundary loop handle.
+    pub outer_loop: LoopId,
+    /// Zero or more interior hole boundary loops (`genus` holes or cavities).
+    pub inner_loops: Vec<LoopId>,
+    /// Orientation relative to `surface` normal (`true` agrees, `false` reversed).
+    pub sense: bool,
+}
+
+impl Face {
+    /// Returns the outward unit normal of the face at surface parameters `(u, v)`.
+    pub fn face_normal_at(&self, u: f64, v: f64) -> [f64; 3] {
+        let n = self.surface.normal(u, v);
+        if self.sense { n } else { neg3(n) }
+    }
+
+    /// Returns the exact rational plane of this face (respecting `self.sense` orientation).
+    pub fn exact_plane_oriented(&self) -> Result<ExactPlane, BrepError> {
+        let plane = match &self.exact_plane {
+            Some(ep) => ep.clone(),
+            None => self.surface.to_exact_plane()?,
+        };
+        if self.sense {
+            Ok(plane)
+        } else {
+            Ok(ExactPlane {
+                normal: [-&plane.normal[0], -&plane.normal[1], -&plane.normal[2]],
+                d: -&plane.d,
+            })
+        }
+    }
+}
+
+/// Connected shell of faces forming an outer boundary or inner void cavity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shell {
+    /// Owning solid handle.
+    pub solid: SolidId,
+    /// Faces belonging to this shell.
+    pub faces: Vec<FaceId>,
+}
+
+/// Closed 3D B-Rep solid bounded by one outer shell and optional interior void shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Solid {
+    /// Exterior boundary shell.
+    pub outer_shell: ShellId,
+    /// Interior cavity shells (voids inside the solid).
+    pub inner_shells: Vec<ShellId>,
+}
+
+/// Manifold, Euler-Poincare, and integral property report for a [`Solid`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyReport {
+    /// Count of distinct vertices `V` in the solid.
+    pub vertices: usize,
+    /// Count of distinct edges `E` in the solid.
+    pub edges: usize,
+    /// Count of distinct faces `F` across all shells of the solid.
+    pub faces: usize,
+    /// Count of inner hole loops `R` across all faces of the solid.
+    pub inner_loops: usize,
+    /// Count of shells `S` (`1 + inner_shells.len()`).
+    pub shells: usize,
+    /// Euler-Poincare characteristic `V - E + F - R`.
+    pub euler_characteristic: isize,
+    /// Topological genus `G` satisfying `V - E + F - R = 2(S - G)`.
+    pub genus: usize,
+    /// Signed analytic volume of the solid.
+    pub volume: f64,
+    /// Total surface area across all faces of the solid.
+    pub surface_area: f64,
+}
+
+/// Non-manifold Radial-Edge B-Rep model owning entity arenas.
+#[derive(Debug, Clone, Default)]
+pub struct BrepModel {
+    /// Vertex storage.
+    pub vertices: GenArena<Vertex>,
+    /// Edge storage.
+    pub edges: GenArena<Edge>,
+    /// CoEdge storage.
+    pub coedges: GenArena<CoEdge>,
+    /// Loop storage.
+    pub loops: GenArena<Loop>,
+    /// Face storage.
+    pub faces: GenArena<Face>,
+    /// Shell storage.
+    pub shells: GenArena<Shell>,
+    /// Solid storage.
+    pub solids: GenArena<Solid>,
+}
+
+impl BrepModel {
+    /// Creates an empty [`BrepModel`].
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a vertex at `point` with exact rational coordinates converted via [`ExactRational::from_f64`].
+    pub fn add_vertex(&mut self, point: [f64; 3]) -> Result<VertexId, BrepError> {
+        check_finite3(point, "vertex position")?;
+        let exact = [
+            ExactRational::from_f64(point[0])?,
+            ExactRational::from_f64(point[1])?,
+            ExactRational::from_f64(point[2])?,
+        ];
+        Ok(self.vertices.insert(Vertex {
+            point,
+            exact: Some(exact),
+        }))
+    }
+
+    /// Inserts a vertex from exact rational coordinates, caching nearest `f64` position.
+    pub fn add_vertex_exact(&mut self, exact: [ExactRational; 3]) -> VertexId {
+        let point = [
+            exact[0].to_f64_nearest(),
+            exact[1].to_f64_nearest(),
+            exact[2].to_f64_nearest(),
+        ];
+        self.vertices.insert(Vertex {
+            point,
+            exact: Some(exact),
+        })
+    }
+
+    /// Links `coedge` into the circular radial ring of `edge`.
+    ///
+    /// If `coedge` is already linked into `edge`'s radial ring, this is a no-op.
+    /// If `coedge` was linked into another edge's radial ring, it is unlinked first.
+    pub fn link_radial(&mut self, edge: EdgeId, coedge: CoEdgeId) -> Result<(), BrepError> {
+        if !self.edges.contains(edge) {
+            return Err(BrepError::InvalidEntityId(format!(
+                "missing edge {edge:?} in link_radial"
+            )));
+        }
+        let prev_edge = self
+            .coedges
+            .get(coedge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {coedge:?}")))?
+            .edge;
+
+        if self.radial_ring_contains(edge, coedge)? {
+            return Ok(());
+        }
+
+        if prev_edge != edge
+            && self.edges.contains(prev_edge)
+            && self.radial_ring_contains(prev_edge, coedge)?
+        {
+            self.unlink_radial(coedge)?;
+        }
+
+        if let Some(ce) = self.coedges.get_mut(coedge) {
+            ce.edge = edge;
+            ce.radial_next = coedge;
+            ce.radial_prev = coedge;
+        }
+
+        let head_opt = self
+            .edges
+            .get(edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?
+            .radial_head;
+
+        match head_opt {
+            None => {
+                if let Some(e) = self.edges.get_mut(edge) {
+                    e.radial_head = Some(coedge);
+                }
+            }
+            Some(head) => {
+                let tail = self
+                    .coedges
+                    .get(head)
+                    .ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing radial head coedge {head:?}"))
+                    })?
+                    .radial_prev;
+
+                if let Some(ce) = self.coedges.get_mut(coedge) {
+                    ce.radial_prev = tail;
+                    ce.radial_next = head;
+                }
+                if let Some(t) = self.coedges.get_mut(tail) {
+                    t.radial_next = coedge;
+                }
+                if let Some(h) = self.coedges.get_mut(head) {
+                    h.radial_prev = coedge;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unlinks `coedge` from its edge's circular radial ring.
+    pub fn unlink_radial(&mut self, coedge: CoEdgeId) -> Result<(), BrepError> {
+        let (edge, rn, rp) = {
+            let ce = self.coedges.get(coedge).ok_or_else(|| {
+                BrepError::InvalidEntityId(format!("missing coedge {coedge:?} in unlink_radial"))
+            })?;
+            (ce.edge, ce.radial_next, ce.radial_prev)
+        };
+
+        let head_opt = self
+            .edges
+            .get(edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?
+            .radial_head;
+
+        if head_opt.is_none() {
+            return Ok(());
+        }
+
+        if rn == coedge && rp == coedge {
+            if head_opt == Some(coedge)
+                && let Some(e) = self.edges.get_mut(edge)
+            {
+                e.radial_head = None;
+            }
+        } else {
+            if let Some(prev_ce) = self.coedges.get_mut(rp) {
+                prev_ce.radial_next = rn;
+            }
+            if let Some(next_ce) = self.coedges.get_mut(rn) {
+                next_ce.radial_prev = rp;
+            }
+            if head_opt == Some(coedge)
+                && let Some(e) = self.edges.get_mut(edge)
+            {
+                e.radial_head = Some(rn);
+            }
+        }
+
+        if let Some(ce) = self.coedges.get_mut(coedge) {
+            ce.radial_next = coedge;
+            ce.radial_prev = coedge;
+        }
+        Ok(())
+    }
+
+    fn radial_ring_contains(&self, edge: EdgeId, target: CoEdgeId) -> Result<bool, BrepError> {
+        let e = self
+            .edges
+            .get(edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?;
+        let Some(head) = e.radial_head else {
+            return Ok(false);
+        };
+        let mut found = false;
+        let mut cur = head;
+        let max_steps = self.coedges.len().max(1);
+        for _ in 0..max_steps {
+            if cur == target {
+                found = true;
+            }
+            let next = self
+                .coedges
+                .get(cur)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {cur:?}")))?
+                .radial_next;
+            if next == head {
+                return Ok(found);
+            }
+            cur = next;
+        }
+        Err(BrepError::DegenerateTopology(format!(
+            "corrupted non-terminating radial ring on edge {edge:?}"
+        )))
+    }
+
+    /// Returns all [`CoEdgeId`] handles in the radial ring around `edge`.
+    pub fn edge_coedges(&self, edge: EdgeId) -> Result<Vec<CoEdgeId>, BrepError> {
+        let e = self
+            .edges
+            .get(edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?;
+        let Some(head) = e.radial_head else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut cur = head;
+        let max_steps = self.coedges.len().max(1);
+        for _ in 0..max_steps {
+            out.push(cur);
+            let next = self
+                .coedges
+                .get(cur)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {cur:?}")))?
+                .radial_next;
+            if next == head {
+                return Ok(out);
+            }
+            cur = next;
+        }
+        Err(BrepError::DegenerateTopology(format!(
+            "corrupted non-terminating radial ring on edge {edge:?}"
+        )))
+    }
+
+    /// Returns all [`CoEdgeId`] handles around `loop_id` in traversal order.
+    pub fn loop_coedges(&self, loop_id: LoopId) -> Result<Vec<CoEdgeId>, BrepError> {
+        let lp = self
+            .loops
+            .get(loop_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing loop {loop_id:?}")))?;
+        let head = lp.coedge;
+        let mut out = Vec::new();
+        let mut cur = head;
+        let max_steps = self.coedges.len().max(1);
+        for _ in 0..max_steps {
+            out.push(cur);
+            let next = self
+                .coedges
+                .get(cur)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {cur:?}")))?
+                .next;
+            if next == head {
+                return Ok(out);
+            }
+            cur = next;
+        }
+        Err(BrepError::DegenerateTopology(format!(
+            "corrupted non-terminating loop ring on loop {loop_id:?}"
+        )))
+    }
+
+    /// Splits `edge` (`start -> end`) at `split_point` into `(mid_vertex, first_edge, second_edge)`,
+    /// updating every coedge across the edge's radial ring.
+    pub fn split_edge(
+        &mut self,
+        edge: EdgeId,
+        split_point: [f64; 3],
+    ) -> Result<(VertexId, EdgeId, EdgeId), BrepError> {
+        check_finite3(split_point, "split_point")?;
+        let exact = [
+            ExactRational::from_f64(split_point[0])?,
+            ExactRational::from_f64(split_point[1])?,
+            ExactRational::from_f64(split_point[2])?,
+        ];
+        self.split_edge_exact(edge, split_point, Some(exact))
+    }
+
+    /// Splits `edge` at exact coordinates `exact` (or `split_point`), updating all radial coedges.
+    pub fn split_edge_exact(
+        &mut self,
+        edge: EdgeId,
+        split_point: [f64; 3],
+        exact: Option<[ExactRational; 3]>,
+    ) -> Result<(VertexId, EdgeId, EdgeId), BrepError> {
+        check_finite3(split_point, "split_point")?;
+        let (v_start, v_end, orig_curve) = {
+            let e = self
+                .edges
+                .get(edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?;
+            (e.start, e.end, e.curve.clone())
+        };
+
+        let p_start = self
+            .vertices
+            .get(v_start)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {v_start:?}")))?
+            .point;
+        let p_end = self
+            .vertices
+            .get(v_end)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {v_end:?}")))?
+            .point;
+
+        let (curve1, curve2) = match &orig_curve {
+            Curve::Line { .. } => {
+                let d1 = sub3(split_point, p_start);
+                let d2 = sub3(p_end, split_point);
+                if norm3(d1) == 0.0 || norm3(d2) == 0.0 {
+                    return Err(BrepError::DegenerateTopology(
+                        "split_point coincides with edge endpoint".to_string(),
+                    ));
+                }
+                (Curve::line(p_start, d1)?, Curve::line(split_point, d2)?)
+            }
+            Curve::Circle { .. } | Curve::Ellipse { .. } => (orig_curve.clone(), orig_curve),
+        };
+
+        let mid_v = self.vertices.insert(Vertex {
+            point: split_point,
+            exact,
+        });
+        let ring = self.edge_coedges(edge)?;
+
+        if let Some(e) = self.edges.get_mut(edge) {
+            e.start = v_start;
+            e.end = mid_v;
+            e.curve = curve1;
+        }
+        let edge2 = self.edges.insert(Edge {
+            start: mid_v,
+            end: v_end,
+            curve: curve2,
+            radial_head: None,
+        });
+
+        for ce_id in ring {
+            let (face_loop, sense, prev_id, next_id) = {
+                let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                (ce.face_loop, ce.sense, ce.prev, ce.next)
+            };
+
+            let ce2_id = self.coedges.insert(CoEdge {
+                edge: edge2,
+                face_loop,
+                sense,
+                next: ce_id,
+                prev: ce_id,
+                radial_next: ce_id,
+                radial_prev: ce_id,
+            });
+            if let Some(ce2) = self.coedges.get_mut(ce2_id) {
+                ce2.radial_next = ce2_id;
+                ce2.radial_prev = ce2_id;
+            }
+
+            if sense {
+                if let Some(ce2) = self.coedges.get_mut(ce2_id) {
+                    ce2.prev = ce_id;
+                    ce2.next = next_id;
+                }
+                if let Some(ce) = self.coedges.get_mut(ce_id) {
+                    ce.next = ce2_id;
+                }
+                if let Some(next_ce) = self.coedges.get_mut(next_id) {
+                    next_ce.prev = ce2_id;
+                }
+            } else {
+                if let Some(ce2) = self.coedges.get_mut(ce2_id) {
+                    ce2.prev = prev_id;
+                    ce2.next = ce_id;
+                }
+                if let Some(ce) = self.coedges.get_mut(ce_id) {
+                    ce.prev = ce2_id;
+                }
+                if let Some(prev_ce) = self.coedges.get_mut(prev_id) {
+                    prev_ce.next = ce2_id;
+                }
+            }
+
+            self.link_radial(edge2, ce2_id)?;
+        }
+
+        Ok((mid_v, edge, edge2))
+    }
+
+    /// Creates a closed loop from an ordered sequence of `(EdgeId, sense)` pairs and links
+    /// every created coedge into its edge's radial ring.
+    pub(crate) fn add_loop_from_edges(
+        &mut self,
+        face: FaceId,
+        is_outer: bool,
+        directed_edges: &[(EdgeId, bool)],
+    ) -> Result<LoopId, BrepError> {
+        if directed_edges.is_empty() {
+            return Err(BrepError::DegenerateTopology(
+                "cannot create an empty loop".to_string(),
+            ));
+        }
+
+        let placeholder_loop = LoopId::new(0, 0);
+        let placeholder_ce = CoEdgeId::new(0, 0);
+        let mut ce_ids = Vec::with_capacity(directed_edges.len());
+        for &(edge, sense) in directed_edges {
+            if !self.edges.contains(edge) {
+                return Err(BrepError::InvalidEntityId(format!(
+                    "missing edge {edge:?} while creating loop"
+                )));
+            }
+            let ce_id = self.coedges.insert(CoEdge {
+                edge,
+                face_loop: placeholder_loop,
+                sense,
+                next: placeholder_ce,
+                prev: placeholder_ce,
+                radial_next: placeholder_ce,
+                radial_prev: placeholder_ce,
+            });
+            if let Some(ce) = self.coedges.get_mut(ce_id) {
+                ce.radial_next = ce_id;
+                ce.radial_prev = ce_id;
+            }
+            ce_ids.push(ce_id);
+        }
+
+        let loop_id = self.loops.insert(Loop {
+            face,
+            coedge: ce_ids[0],
+            is_outer,
+        });
+
+        let n = ce_ids.len();
+        for i in 0..n {
+            let cur = ce_ids[i];
+            let next = ce_ids[(i + 1) % n];
+            let prev = ce_ids[(i + n - 1) % n];
+            if let Some(ce) = self.coedges.get_mut(cur) {
+                ce.face_loop = loop_id;
+                ce.next = next;
+                ce.prev = prev;
+            }
+            self.link_radial(directed_edges[i].0, cur)?;
+        }
+
+        Ok(loop_id)
+    }
+
+    /// Builds an axis-aligned box solid `[origin, origin + size]` (`V=8, E=12, F=6, chi=2, G=0`).
+    pub fn make_box(&mut self, origin: [f64; 3], size: [f64; 3]) -> Result<SolidId, BrepError> {
+        check_finite3(origin, "box origin")?;
+        check_finite3(size, "box size")?;
+        if size[0] <= 0.0 || size[1] <= 0.0 || size[2] <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "box dimensions must be strictly positive, got {size:?}"
+            )));
+        }
+        let x0 = origin[0];
+        let y0 = origin[1];
+        let x1 = x0 + size[0];
+        let y1 = y0 + size[1];
+        let profile = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        self.make_extruded_prism_at(&profile, origin[2], size[2])
+    }
+
+    /// Extrudes a simple 2D polygon `profile` (concave or convex, either winding) from `z = 0` to `z = height`.
+    ///
+    /// Winding order is determined via exact rational 2D signed area across all edges.
+    pub fn make_extruded_prism(
+        &mut self,
+        profile: &[[f64; 2]],
+        height: f64,
+    ) -> Result<SolidId, BrepError> {
+        self.make_extruded_prism_at(profile, 0.0, height)
+    }
+
+    fn make_extruded_prism_at(
+        &mut self,
+        profile: &[[f64; 2]],
+        z0: f64,
+        height: f64,
+    ) -> Result<SolidId, BrepError> {
+        if profile.len() < 3 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "extrusion profile requires at least 3 vertices, got {}",
+                profile.len()
+            )));
+        }
+        if !z0.is_finite() || !height.is_finite() || height <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "extrusion z0 and positive height must be finite, got z0={z0}, height={height}"
+            )));
+        }
+
+        let z1 = z0 + height;
+        if !z1.is_finite() {
+            return Err(BrepError::DegenerateTopology(
+                "extrusion top z coordinate overflows f64".to_string(),
+            ));
+        }
+
+        let mut pts_rat: Vec<[ExactRational; 2]> = Vec::with_capacity(profile.len());
+        let mut seen = HashSet::with_capacity(profile.len());
+        for &[x, y] in profile {
+            let rx = ExactRational::from_f64(x)?;
+            let ry = ExactRational::from_f64(y)?;
+            let key = [rx, ry];
+            if !seen.insert(key.clone()) {
+                return Err(BrepError::DegenerateTopology(
+                    "extrusion profile contains duplicate vertex".to_string(),
+                ));
+            }
+            pts_rat.push(key);
+        }
+
+        let twice_area = signed_twice_area_2d_exact(&pts_rat);
+        if twice_area.is_zero() {
+            return Err(BrepError::DegenerateTopology(
+                "extrusion profile has zero signed area".to_string(),
+            ));
+        }
+        if twice_area.signum() < 0 {
+            pts_rat.reverse();
+        }
+
+        let n = pts_rat.len();
+        for i in 0..n {
+            let a = &pts_rat[i];
+            let b = &pts_rat[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let c = &pts_rat[j];
+                let d = &pts_rat[(j + 1) % n];
+                if segments_intersect_2d_exact(a, b, c, d) {
+                    return Err(BrepError::DegenerateTopology(
+                        "extrusion profile self-intersects".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let z0_rat = ExactRational::from_f64(z0)?;
+        let z1_rat = ExactRational::from_f64(z1)?;
+
+        let mut bot_v = Vec::with_capacity(n);
+        let mut top_v = Vec::with_capacity(n);
+        for [px, py] in pts_rat {
+            let be = [px.clone(), py.clone(), z0_rat.clone()];
+            let te = [px, py, z1_rat.clone()];
+            bot_v.push(self.add_vertex_exact(be));
+            top_v.push(self.add_vertex_exact(te));
+        }
+
+        let mut bot_e = Vec::with_capacity(n);
+        let mut top_e = Vec::with_capacity(n);
+        let mut side_e = Vec::with_capacity(n);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let bp0 = self.vertex_point(bot_v[i])?;
+            let bp1 = self.vertex_point(bot_v[next])?;
+            let tp0 = self.vertex_point(top_v[i])?;
+            let tp1 = self.vertex_point(top_v[next])?;
+
+            bot_e.push(self.edges.insert(Edge {
+                start: bot_v[i],
+                end: bot_v[next],
+                curve: Curve::line(bp0, sub3(bp1, bp0))?,
+                radial_head: None,
+            }));
+            top_e.push(self.edges.insert(Edge {
+                start: top_v[i],
+                end: top_v[next],
+                curve: Curve::line(tp0, sub3(tp1, tp0))?,
+                radial_head: None,
+            }));
+            side_e.push(self.edges.insert(Edge {
+                start: bot_v[i],
+                end: top_v[i],
+                curve: Curve::line(bp0, sub3(tp0, bp0))?,
+                radial_head: None,
+            }));
+        }
+
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        let mut shell_faces = Vec::with_capacity(n + 2);
+
+        // Bottom cap (outward normal -Z).
+        let bot_origin = self.vertex_point(bot_v[0])?;
+        let bot_plane = ExactPlane::from_point_normal(
+            self.vertex_exact_ref(bot_v[0])?,
+            &[
+                ExactRational::zero(),
+                ExactRational::zero(),
+                ExactRational::from(-1),
+            ],
+        )?;
+        let bot_edges: Vec<(EdgeId, bool)> = (0..n).rev().map(|i| (bot_e[i], false)).collect();
+        let bot_face = self.insert_planar_face(
+            shell_id,
+            Surface::plane_with_u(bot_origin, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0])?,
+            Some(bot_plane),
+            &bot_edges,
+        )?;
+        shell_faces.push(bot_face);
+
+        // Top cap (outward normal +Z).
+        let top_origin = self.vertex_point(top_v[0])?;
+        let top_plane = ExactPlane::from_point_normal(
+            self.vertex_exact_ref(top_v[0])?,
+            &[
+                ExactRational::zero(),
+                ExactRational::zero(),
+                ExactRational::one(),
+            ],
+        )?;
+        let top_edges: Vec<(EdgeId, bool)> = (0..n).map(|i| (top_e[i], true)).collect();
+        let top_face = self.insert_planar_face(
+            shell_id,
+            Surface::plane_with_u(top_origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?,
+            Some(top_plane),
+            &top_edges,
+        )?;
+        shell_faces.push(top_face);
+
+        // Side quad faces.
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let p0 = self.vertex_point(bot_v[i])?;
+            let p1 = self.vertex_point(bot_v[next])?;
+            let edge_dir = sub3(p1, p0);
+            let side_normal = [edge_dir[1], -edge_dir[0], 0.0];
+            let side_plane = ExactPlane::from_three_points(
+                self.vertex_exact_ref(bot_v[i])?,
+                self.vertex_exact_ref(bot_v[next])?,
+                self.vertex_exact_ref(top_v[i])?,
+            )?;
+            let side_surf = Surface::plane_with_u(p0, side_normal, edge_dir)?;
+            let side_edges = [
+                (bot_e[i], true),
+                (side_e[next], true),
+                (top_e[i], false),
+                (side_e[i], false),
+            ];
+            let side_face =
+                self.insert_planar_face(shell_id, side_surf, Some(side_plane), &side_edges)?;
+            shell_faces.push(side_face);
+        }
+
+        if let Some(sh) = self.shells.get_mut(shell_id) {
+            sh.faces = shell_faces;
+        }
+        Ok(solid_id)
+    }
+
+    fn insert_planar_face(
+        &mut self,
+        shell: ShellId,
+        surface: Surface,
+        exact_plane: Option<ExactPlane>,
+        outer_edges: &[(EdgeId, bool)],
+    ) -> Result<FaceId, BrepError> {
+        let face_id = self.faces.insert(Face {
+            shell,
+            surface,
+            exact_plane,
+            outer_loop: LoopId::new(0, 0),
+            inner_loops: Vec::new(),
+            sense: true,
+        });
+        let loop_id = self.add_loop_from_edges(face_id, true, outer_edges)?;
+        if let Some(f) = self.faces.get_mut(face_id) {
+            f.outer_loop = loop_id;
+        }
+        Ok(face_id)
+    }
+
+    /// Builds a closed analytic circular cylinder solid (`V=2, E=3, F=3, chi=2, G=0`).
+    pub fn make_cylinder(
+        &mut self,
+        origin: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        height: f64,
+    ) -> Result<SolidId, BrepError> {
+        check_finite3(origin, "cylinder origin")?;
+        check_finite3(axis, "cylinder axis")?;
+        if !radius.is_finite() || radius <= 0.0 || !height.is_finite() || height <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "cylinder radius and height must be positive and finite, got r={radius}, h={height}"
+            )));
+        }
+
+        let cyl_surf = Surface::cylinder(origin, axis, None, radius)?;
+        let Surface::Cylinder {
+            axis: unit_axis,
+            ref_dir: u_dir,
+            ..
+        } = cyl_surf
+        else {
+            return Err(BrepError::UnsupportedSurface(
+                "expected Cylinder surface".to_string(),
+            ));
+        };
+
+        let top_center = add3(origin, scale3(unit_axis, height));
+        let p_bot = add3(origin, scale3(u_dir, radius));
+        let p_top = add3(top_center, scale3(u_dir, radius));
+
+        let v_bot = self.add_vertex(p_bot)?;
+        let v_top = self.add_vertex(p_top)?;
+
+        let c_bot = Curve::circle(origin, unit_axis, Some(u_dir), radius)?;
+        let c_top = Curve::circle(top_center, unit_axis, Some(u_dir), radius)?;
+        let c_seam = Curve::line(p_bot, unit_axis)?;
+
+        let e_bot = self.edges.insert(Edge {
+            start: v_bot,
+            end: v_bot,
+            curve: c_bot,
+            radial_head: None,
+        });
+        let e_top = self.edges.insert(Edge {
+            start: v_top,
+            end: v_top,
+            curve: c_top,
+            radial_head: None,
+        });
+        let e_seam = self.edges.insert(Edge {
+            start: v_bot,
+            end: v_top,
+            curve: c_seam,
+            radial_head: None,
+        });
+
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        let f_bot = self.insert_planar_face(
+            shell_id,
+            Surface::plane_with_u(origin, neg3(unit_axis), u_dir)?,
+            None,
+            &[(e_bot, false)],
+        )?;
+        let f_top = self.insert_planar_face(
+            shell_id,
+            Surface::plane_with_u(top_center, unit_axis, u_dir)?,
+            None,
+            &[(e_top, true)],
+        )?;
+        let f_lat = self.insert_planar_face(
+            shell_id,
+            cyl_surf,
+            None,
+            &[
+                (e_bot, true),
+                (e_seam, true),
+                (e_top, false),
+                (e_seam, false),
+            ],
+        )?;
+
+        if let Some(sh) = self.shells.get_mut(shell_id) {
+            sh.faces = vec![f_bot, f_top, f_lat];
+        }
+        Ok(solid_id)
+    }
+
+    pub(crate) fn vertex_point(&self, id: VertexId) -> Result<[f64; 3], BrepError> {
+        Ok(self
+            .vertices
+            .get(id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {id:?}")))?
+            .point)
+    }
+
+    fn vertex_exact_ref(&self, id: VertexId) -> Result<&[ExactRational; 3], BrepError> {
+        self.vertices
+            .get(id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {id:?}")))?
+            .exact
+            .as_ref()
+            .ok_or_else(|| {
+                BrepError::DegenerateTopology(format!("vertex {id:?} lacks exact coordinates"))
+            })
+    }
+
+    pub(crate) fn coedge_vertices(
+        &self,
+        ce_id: CoEdgeId,
+    ) -> Result<(VertexId, VertexId), BrepError> {
+        let ce = self
+            .coedges
+            .get(ce_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+        let e = self
+            .edges
+            .get(ce.edge)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+        if ce.sense {
+            Ok((e.start, e.end))
+        } else {
+            Ok((e.end, e.start))
+        }
+    }
+
+    /// Checks closedness, edge radial degree `== 2`, opposite twin `sense`, loop non-degeneracy,
+    /// shell connectivity, and Euler-Poincare invariant `V - E + F - R = 2(S - G)`,
+    /// returning a [`TopologyReport`] with volume and surface area.
+    pub fn check_manifold_and_euler(&self, solid_id: SolidId) -> Result<TopologyReport, BrepError> {
+        let solid = self
+            .solids
+            .get(solid_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing solid {solid_id:?}")))?;
+
+        let mut shell_ids = Vec::with_capacity(1 + solid.inner_shells.len());
+        shell_ids.push(solid.outer_shell);
+        shell_ids.extend_from_slice(&solid.inner_shells);
+
+        let mut unique_shells = HashSet::new();
+        for &sid in &shell_ids {
+            if !unique_shells.insert(sid) {
+                return Err(BrepError::DegenerateTopology(format!(
+                    "duplicate shell {sid:?} in solid {solid_id:?}"
+                )));
+            }
+            let sh = self
+                .shells
+                .get(sid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {sid:?}")))?;
+            if sh.solid != solid_id {
+                return Err(BrepError::DegenerateTopology(format!(
+                    "shell {sid:?} belongs to {:?}, expected {solid_id:?}",
+                    sh.solid
+                )));
+            }
+            if sh.faces.is_empty() {
+                return Err(BrepError::OpenShell(format!("shell {sid:?} has no faces")));
+            }
+        }
+
+        let mut solid_faces = HashSet::new();
+        let mut solid_edges = HashSet::new();
+        let mut solid_vertices = HashSet::new();
+        let mut inner_loop_count = 0usize;
+        let mut total_volume = 0.0_f64;
+        let mut total_area = 0.0_f64;
+
+        for &sid in &shell_ids {
+            let sh = self
+                .shells
+                .get(sid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {sid:?}")))?;
+            let mut shell_edge_to_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+
+            for &fid in &sh.faces {
+                if !solid_faces.insert(fid) {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "duplicate face {fid:?} in solid {solid_id:?}"
+                    )));
+                }
+                let face = self
+                    .faces
+                    .get(fid)
+                    .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+                if face.shell != sid {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "face {fid:?} shell mismatch"
+                    )));
+                }
+
+                let mut seen_loops = HashSet::new();
+                let mut check_loop = |lid: LoopId,
+                                      expected_outer: bool|
+                 -> Result<Vec<CoEdgeId>, BrepError> {
+                    if !seen_loops.insert(lid) {
+                        return Err(BrepError::DegenerateTopology(format!(
+                            "duplicate loop {lid:?} on face {fid:?}"
+                        )));
+                    }
+                    let lp = self.loops.get(lid).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing loop {lid:?}"))
+                    })?;
+                    if lp.face != fid || lp.is_outer != expected_outer {
+                        return Err(BrepError::DegenerateTopology(format!(
+                            "loop {lid:?} ownership or is_outer flag mismatch"
+                        )));
+                    }
+                    let ces = self.loop_coedges(lid)?;
+                    if ces.is_empty() {
+                        return Err(BrepError::DegenerateTopology(format!("empty loop {lid:?}")));
+                    }
+
+                    let mut all_lines = true;
+                    let len = ces.len();
+                    for i in 0..len {
+                        let ce_id = ces[i];
+                        let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                            BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                        })?;
+                        if ce.face_loop != lid {
+                            return Err(BrepError::DegenerateTopology(format!(
+                                "coedge {ce_id:?} loop mismatch"
+                            )));
+                        }
+                        let e = self.edges.get(ce.edge).ok_or_else(|| {
+                            BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                        })?;
+                        if !matches!(e.curve, Curve::Line { .. }) {
+                            all_lines = false;
+                        } else if e.start == e.end {
+                            return Err(BrepError::DegenerateTopology(format!(
+                                "zero-length line edge {:?}",
+                                ce.edge
+                            )));
+                        }
+
+                        solid_edges.insert(ce.edge);
+                        solid_vertices.insert(e.start);
+                        solid_vertices.insert(e.end);
+                        shell_edge_to_faces.entry(ce.edge).or_default().push(fid);
+
+                        let (_, end_cur) = self.coedge_vertices(ce_id)?;
+                        let (start_next, _) = self.coedge_vertices(ces[(i + 1) % len])?;
+                        if end_cur != start_next {
+                            return Err(BrepError::DegenerateTopology(format!(
+                                "disconnected loop {lid:?} between coedges {ce_id:?} and {:?}",
+                                ces[(i + 1) % len]
+                            )));
+                        }
+                    }
+
+                    if all_lines && len < 3 {
+                        return Err(BrepError::DegenerateTopology(format!(
+                            "polygonal loop {lid:?} has fewer than 3 edges"
+                        )));
+                    }
+                    Ok(ces)
+                };
+
+                let outer_ces = check_loop(face.outer_loop, true)?;
+                let mut inner_ces_list = Vec::with_capacity(face.inner_loops.len());
+                for &in_lid in &face.inner_loops {
+                    inner_ces_list.push(check_loop(in_lid, false)?);
+                }
+                inner_loop_count += face.inner_loops.len();
+
+                let (area, vol_contrib) =
+                    self.face_area_and_volume(face, &outer_ces, &inner_ces_list)?;
+                if !area.is_finite() || area <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "face {fid:?} has non-positive area {area}"
+                    )));
+                }
+                total_area += area;
+                total_volume += vol_contrib;
+            }
+
+            // Check single-component shell connectivity via face-edge adjacency.
+            let Some(&start_face) = sh.faces.first() else {
+                return Err(BrepError::OpenShell(format!("shell {sid:?} is empty")));
+            };
+            let mut face_adj: HashMap<FaceId, Vec<FaceId>> = HashMap::new();
+            for adj_faces in shell_edge_to_faces.values() {
+                for &fa in adj_faces {
+                    for &fb in adj_faces {
+                        if fa != fb {
+                            face_adj.entry(fa).or_default().push(fb);
+                        }
+                    }
+                }
+            }
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            visited.insert(start_face);
+            queue.push_back(start_face);
+            while let Some(cur) = queue.pop_front() {
+                if let Some(neighbors) = face_adj.get(&cur) {
+                    for &nb in neighbors {
+                        if visited.insert(nb) {
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+            if visited.len() != sh.faces.len() {
+                return Err(BrepError::EulerMismatch(format!(
+                    "shell {sid:?} is disconnected ({} of {} faces reachable)",
+                    visited.len(),
+                    sh.faces.len()
+                )));
+            }
+        }
+
+        // Check every edge in solid has radial degree == 2 and opposite twin senses.
+        for &eid in &solid_edges {
+            let ring = self.edge_coedges(eid)?;
+            if ring.len() < 2 {
+                return Err(BrepError::OpenShell(format!(
+                    "edge {eid:?} is a boundary edge with degree {}",
+                    ring.len()
+                )));
+            }
+            if ring.len() > 2 {
+                return Err(BrepError::NonManifoldEdge(format!(
+                    "edge {eid:?} is non-manifold with radial degree {}",
+                    ring.len()
+                )));
+            }
+            for &ce_id in &ring {
+                let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let lp = self.loops.get(ce.face_loop).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing loop {:?}", ce.face_loop))
+                })?;
+                if !solid_faces.contains(&lp.face) {
+                    return Err(BrepError::NonManifoldEdge(format!(
+                        "edge {eid:?} links coedge belonging to external face {:?}",
+                        lp.face
+                    )));
+                }
+            }
+            let s0 = self
+                .coedges
+                .get(ring[0])
+                .ok_or_else(|| BrepError::InvalidEntityId("missing coedge 0".to_string()))?
+                .sense;
+            let s1 = self
+                .coedges
+                .get(ring[1])
+                .ok_or_else(|| BrepError::InvalidEntityId("missing coedge 1".to_string()))?
+                .sense;
+            if s0 == s1 {
+                return Err(BrepError::NonManifoldEdge(format!(
+                    "edge {eid:?} twin coedges share identical sense ({s0})"
+                )));
+            }
+        }
+
+        if total_volume <= 0.0 || !total_volume.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "solid {solid_id:?} has non-positive volume {total_volume}"
+            )));
+        }
+
+        let v_cnt = solid_vertices.len();
+        let e_cnt = solid_edges.len();
+        let f_cnt = solid_faces.len();
+        let r_cnt = inner_loop_count;
+        let s_cnt = shell_ids.len();
+
+        let chi = (v_cnt as isize) - (e_cnt as isize) + (f_cnt as isize) - (r_cnt as isize);
+        let diff = 2 * (s_cnt as isize) - chi;
+        if diff < 0 || diff % 2 != 0 {
+            return Err(BrepError::EulerMismatch(format!(
+                "V={v_cnt} E={e_cnt} F={f_cnt} R={r_cnt} S={s_cnt} => chi={chi} violates 2(S-G)"
+            )));
+        }
+        let genus = (diff / 2) as usize;
+
+        Ok(TopologyReport {
+            vertices: v_cnt,
+            edges: e_cnt,
+            faces: f_cnt,
+            inner_loops: r_cnt,
+            shells: s_cnt,
+            euler_characteristic: chi,
+            genus,
+            volume: total_volume,
+            surface_area: total_area,
+        })
+    }
+
+    fn face_area_and_volume(
+        &self,
+        face: &Face,
+        outer_ces: &[CoEdgeId],
+        inner_ces_list: &[Vec<CoEdgeId>],
+    ) -> Result<(f64, f64), BrepError> {
+        match &face.surface {
+            Surface::Plane { origin, .. } => {
+                let face_n = face.face_normal_at(0.0, 0.0);
+                let outer_area = self.planar_loop_signed_area(outer_ces, face_n)?;
+                if outer_area <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "planar face outer loop has non-positive signed area {outer_area}"
+                    )));
+                }
+                let mut total_area = outer_area;
+                for in_ces in inner_ces_list {
+                    let hole_area = self.planar_loop_signed_area(in_ces, face_n)?;
+                    if hole_area >= 0.0 {
+                        return Err(BrepError::DegenerateTopology(format!(
+                            "planar face inner hole loop has non-negative signed area {hole_area}"
+                        )));
+                    }
+                    total_area += hole_area;
+                }
+                let ref_pt = if let Some(first_ce) = outer_ces.first() {
+                    let (v0, _) = self.coedge_vertices(*first_ce)?;
+                    self.vertex_point(v0)?
+                } else {
+                    *origin
+                };
+                let vol_contrib = (1.0 / 3.0) * dot3(ref_pt, face_n) * total_area;
+                Ok((total_area, vol_contrib))
+            }
+            Surface::Cylinder {
+                origin,
+                axis,
+                radius,
+                ..
+            } => {
+                if !inner_ces_list.is_empty() {
+                    return Err(BrepError::UnsupportedSurface(
+                        "cylindrical face volume with inner loops is not supported".to_string(),
+                    ));
+                }
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                let mut has_full_circle = false;
+                for &ce_id in outer_ces {
+                    let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    let e = self.edges.get(ce.edge).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                    })?;
+                    if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
+                        has_full_circle = true;
+                    }
+                    for vid in [e.start, e.end] {
+                        let p = self.vertex_point(vid)?;
+                        let v_coord = dot3(sub3(p, *origin), *axis);
+                        v_min = v_min.min(v_coord);
+                        v_max = v_max.max(v_coord);
+                    }
+                }
+                if !has_full_circle || !v_min.is_finite() || !v_max.is_finite() || v_max <= v_min {
+                    return Err(BrepError::UnsupportedSurface(
+                        "partial or degenerate cylindrical face".to_string(),
+                    ));
+                }
+                let h = v_max - v_min;
+                let area = 2.0 * PI * *radius * h;
+                let sign = if face.sense { 1.0 } else { -1.0 };
+                let vol = sign * (2.0 / 3.0) * PI * *radius * *radius * h;
+                Ok((area, vol))
+            }
+            other => Err(BrepError::UnsupportedSurface(format!(
+                "area/volume check unsupported for {:?}",
+                other.kind()
+            ))),
+        }
+    }
+
+    fn planar_loop_signed_area(
+        &self,
+        ces: &[CoEdgeId],
+        face_normal: [f64; 3],
+    ) -> Result<f64, BrepError> {
+        if ces.len() == 1 {
+            let ce = self
+                .coedges
+                .get(ces[0])
+                .ok_or_else(|| BrepError::InvalidEntityId("missing coedge".to_string()))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId("missing edge".to_string()))?;
+            return match e.curve {
+                Curve::Circle { axis, radius, .. } => {
+                    let sign = if (dot3(axis, face_normal) > 0.0) == ce.sense {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    Ok(sign * PI * radius * radius)
+                }
+                Curve::Ellipse {
+                    axis,
+                    major_radius,
+                    minor_radius,
+                    ..
+                } => {
+                    let sign = if (dot3(axis, face_normal) > 0.0) == ce.sense {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    Ok(sign * PI * major_radius * minor_radius)
+                }
+                Curve::Line { .. } => Err(BrepError::DegenerateTopology(
+                    "single-edge line loop".to_string(),
+                )),
+            };
+        }
+
+        let mut pts = Vec::with_capacity(ces.len());
+        let mut all_exact = true;
+        let mut exact_pts: Vec<&[ExactRational; 3]> = Vec::with_capacity(ces.len());
+        for &ce_id in ces {
+            let ce = self
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            if !matches!(e.curve, Curve::Line { .. }) {
+                return Err(BrepError::UnsupportedSurface(
+                    "multi-edge curved planar loop area unsupported".to_string(),
+                ));
+            }
+            let (v0, _) = self.coedge_vertices(ce_id)?;
+            let vtx = self
+                .vertices
+                .get(v0)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {v0:?}")))?;
+            pts.push(vtx.point);
+            if all_exact {
+                if let Some(ex) = &vtx.exact {
+                    exact_pts.push(ex);
+                } else {
+                    all_exact = false;
+                }
+            }
+        }
+
+        if all_exact && exact_pts.len() >= 3 {
+            let o = exact_pts[0];
+            let mut sum = [
+                ExactRational::zero(),
+                ExactRational::zero(),
+                ExactRational::zero(),
+            ];
+            for i in 1..(exact_pts.len() - 1) {
+                let a = sub3_rat(exact_pts[i], o);
+                let b = sub3_rat(exact_pts[i + 1], o);
+                let c = cross3_rat(&a, &b);
+                sum[0] = &sum[0] + &c[0];
+                sum[1] = &sum[1] + &c[1];
+                sum[2] = &sum[2] + &c[2];
+            }
+            if sum[0].is_zero() && sum[1].is_zero() && sum[2].is_zero() {
+                return Ok(0.0);
+            }
+            let half = ExactRational::new(
+                cadr_predicates::ExactInt::one(),
+                cadr_predicates::ExactInt::from_i64(2),
+            )?;
+            let area_vec = [
+                (&sum[0] * &half).to_f64_nearest(),
+                (&sum[1] * &half).to_f64_nearest(),
+                (&sum[2] * &half).to_f64_nearest(),
+            ];
+            let proj = dot3(area_vec, face_normal);
+            if proj != 0.0 {
+                return Ok(proj);
+            }
+        }
+
+        let origin_pt = pts[0];
+        let mut area_vec = [0.0, 0.0, 0.0];
+        for i in 1..(pts.len() - 1) {
+            let a = sub3(pts[i], origin_pt);
+            let b = sub3(pts[i + 1], origin_pt);
+            area_vec = add3(area_vec, scale3(cross3(a, b), 0.5));
+        }
+        Ok(dot3(area_vec, face_normal))
+    }
+
+    /// Computes a geometric [`SurfaceKind`] + normal + centroid + area descriptor of `face_id`.
+    pub(crate) fn face_centroid_and_area(
+        &self,
+        face_id: FaceId,
+    ) -> Result<(SurfaceKind, [f64; 3], [f64; 3], f64), BrepError> {
+        let face = self
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+        let outer_ces = self.loop_coedges(face.outer_loop)?;
+        let mut inner_ces = Vec::with_capacity(face.inner_loops.len());
+        for &lid in &face.inner_loops {
+            inner_ces.push(self.loop_coedges(lid)?);
+        }
+        let (area, _) = self.face_area_and_volume(face, &outer_ces, &inner_ces)?;
+        let mut sum = [0.0, 0.0, 0.0];
+        let mut count = 0usize;
+        for &ce_id in &outer_ces {
+            let (v0, _) = self.coedge_vertices(ce_id)?;
+            sum = add3(sum, self.vertex_point(v0)?);
+            count += 1;
+        }
+        let centroid = if count > 0 {
+            scale3(sum, 1.0 / (count as f64))
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        Ok((
+            face.surface.kind(),
+            face.face_normal_at(0.0, 0.0),
+            centroid,
+            area,
+        ))
+    }
+}
+
+pub(crate) fn sub3_rat(a: &[ExactRational; 3], b: &[ExactRational; 3]) -> [ExactRational; 3] {
+    [&a[0] - &b[0], &a[1] - &b[1], &a[2] - &b[2]]
+}
+
+pub(crate) fn cross3_rat(a: &[ExactRational; 3], b: &[ExactRational; 3]) -> [ExactRational; 3] {
+    [
+        &(&a[1] * &b[2]) - &(&a[2] * &b[1]),
+        &(&a[2] * &b[0]) - &(&a[0] * &b[2]),
+        &(&a[0] * &b[1]) - &(&a[1] * &b[0]),
+    ]
+}
+
+pub(crate) fn signed_twice_area_2d_exact(pts: &[[ExactRational; 2]]) -> ExactRational {
+    let n = pts.len();
+    let mut sum = ExactRational::zero();
+    for i in 0..n {
+        let a = &pts[i];
+        let b = &pts[(i + 1) % n];
+        let term = &(&a[0] * &b[1]) - &(&a[1] * &b[0]);
+        sum = &sum + &term;
+    }
+    sum
+}
+
+pub(crate) fn orient2d_rat(
+    a: &[ExactRational; 2],
+    b: &[ExactRational; 2],
+    c: &[ExactRational; 2],
+) -> i8 {
+    let abx = &b[0] - &a[0];
+    let aby = &b[1] - &a[1];
+    let acx = &c[0] - &a[0];
+    let acy = &c[1] - &a[1];
+    let det = &(&abx * &acy) - &(&aby * &acx);
+    det.signum()
+}
+
+pub(crate) fn in_bbox_2d_rat(
+    p: &[ExactRational; 2],
+    a: &[ExactRational; 2],
+    b: &[ExactRational; 2],
+) -> bool {
+    let (min_x, max_x) = if a[0] <= b[0] {
+        (&a[0], &b[0])
+    } else {
+        (&b[0], &a[0])
+    };
+    let (min_y, max_y) = if a[1] <= b[1] {
+        (&a[1], &b[1])
+    } else {
+        (&b[1], &a[1])
+    };
+    &p[0] >= min_x && &p[0] <= max_x && &p[1] >= min_y && &p[1] <= max_y
+}
+
+fn segments_intersect_2d_exact(
+    a: &[ExactRational; 2],
+    b: &[ExactRational; 2],
+    c: &[ExactRational; 2],
+    d: &[ExactRational; 2],
+) -> bool {
+    let o1 = orient2d_rat(a, b, c);
+    let o2 = orient2d_rat(a, b, d);
+    let o3 = orient2d_rat(c, d, a);
+    let o4 = orient2d_rat(c, d, b);
+
+    if o1 != 0 && o2 != 0 && o1 != o2 && o3 != 0 && o4 != 0 && o3 != o4 {
+        return true;
+    }
+    (o1 == 0 && in_bbox_2d_rat(c, a, b))
+        || (o2 == 0 && in_bbox_2d_rat(d, a, b))
+        || (o3 == 0 && in_bbox_2d_rat(a, c, d))
+        || (o4 == 0 && in_bbox_2d_rat(b, c, d))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::{BrepModel, CoEdge, Edge, Face, Loop};
+    use crate::error::BrepError;
+    use crate::surface::{Curve, Surface};
+
+    #[test]
+    fn make_box_satisfies_euler_and_integral_properties() -> Result<(), BrepError> {
+        let mut model = BrepModel::new();
+        let solid = model.make_box([1.0, 2.0, 3.0], [2.0, 3.0, 4.0])?;
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.vertices, 8);
+        assert_eq!(report.edges, 12);
+        assert_eq!(report.faces, 6);
+        assert_eq!(report.inner_loops, 0);
+        assert_eq!(report.shells, 1);
+        assert_eq!(report.euler_characteristic, 2);
+        assert_eq!(report.genus, 0);
+        assert!((report.volume - 24.0).abs() < 1e-12);
+        assert!((report.surface_area - 52.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn make_extruded_prism_concave_l_shape_reversed_winding() -> Result<(), BrepError> {
+        // Concave L-shape given in clockwise order so exact 2D signed area reverses it cleanly.
+        let cw_l = [
+            [0.0, 0.0],
+            [0.0, 3.0],
+            [1.0, 3.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 0.0],
+        ];
+        let mut model = BrepModel::new();
+        let solid = model.make_extruded_prism(&cw_l, 5.0)?;
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.vertices, 12);
+        assert_eq!(report.edges, 18);
+        assert_eq!(report.faces, 8);
+        assert_eq!(report.euler_characteristic, 2);
+        assert_eq!(report.genus, 0);
+        // L-shape area: 1*3 + 1*1 = 4, volume = 4 * 5 = 20, surface area = 2*4 + perimeter(10)*5 = 58.
+        assert!((report.volume - 20.0).abs() < 1e-12);
+        assert!((report.surface_area - 58.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn make_cylinder_analytic_volume_and_area() -> Result<(), BrepError> {
+        let r = 2.5_f64;
+        let h = 4.0_f64;
+        let mut model = BrepModel::new();
+        let solid = model.make_cylinder([1.0, -1.0, 2.0], [1.0, 1.0, 1.0], r, h)?;
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.vertices, 2);
+        assert_eq!(report.edges, 3);
+        assert_eq!(report.faces, 3);
+        assert_eq!(report.euler_characteristic, 2);
+        assert_eq!(report.genus, 0);
+        let expected_vol = PI * r * r * h;
+        let expected_area = 2.0 * PI * r * (r + h);
+        assert!((report.volume - expected_vol).abs() < 1e-11);
+        assert!((report.surface_area - expected_area).abs() < 1e-11);
+        Ok(())
+    }
+
+    #[test]
+    fn split_edge_preserves_manifold_euler_and_detects_radial_degree_three() -> Result<(), BrepError>
+    {
+        let mut model = BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0])?;
+        let Some((edge_id, _)) = model.edges.iter().next() else {
+            return Err(BrepError::DegenerateTopology("missing edge".to_string()));
+        };
+        let p0 = model.vertex_point(
+            model
+                .edges
+                .get(edge_id)
+                .ok_or_else(|| BrepError::InvalidEntityId("edge".to_string()))?
+                .start,
+        )?;
+        let p1 = model.vertex_point(
+            model
+                .edges
+                .get(edge_id)
+                .ok_or_else(|| BrepError::InvalidEntityId("edge".to_string()))?
+                .end,
+        )?;
+        let mid = [
+            0.5 * (p0[0] + p1[0]),
+            0.5 * (p0[1] + p1[1]),
+            0.5 * (p0[2] + p1[2]),
+        ];
+        let (_, e1, e2) = model.split_edge(edge_id, mid)?;
+        assert_eq!(model.edge_coedges(e1)?.len(), 2);
+        assert_eq!(model.edge_coedges(e2)?.len(), 2);
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.vertices, 9);
+        assert_eq!(report.edges, 13);
+        assert_eq!(report.faces, 6);
+        assert_eq!(report.euler_characteristic, 2);
+        assert!((report.volume - 8.0).abs() < 1e-12);
+
+        // Attach a third coedge to e1 to form a non-manifold cellular radial degree-3 junction.
+        let shell_id = model
+            .solids
+            .get(solid)
+            .ok_or_else(|| BrepError::InvalidEntityId("solid".to_string()))?
+            .outer_shell;
+        let dummy_v = model.add_vertex([0.5, 0.5, 0.5])?;
+        let e_extra = model.edges.insert(Edge {
+            start: dummy_v,
+            end: dummy_v,
+            curve: Curve::line([0.5, 0.5, 0.5], [1.0, 0.0, 0.0])?,
+            radial_head: None,
+        });
+        let dummy_face = model.faces.insert(Face {
+            shell: shell_id,
+            surface: Surface::plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?,
+            exact_plane: None,
+            outer_loop: crate::arena::LoopId::new(0, 0),
+            inner_loops: Vec::new(),
+            sense: true,
+        });
+        let dummy_loop = model.loops.insert(Loop {
+            face: dummy_face,
+            coedge: crate::arena::CoEdgeId::new(0, 0),
+            is_outer: true,
+        });
+        let ce3 = model.coedges.insert(CoEdge {
+            edge: e_extra,
+            face_loop: dummy_loop,
+            sense: true,
+            next: crate::arena::CoEdgeId::new(0, 0),
+            prev: crate::arena::CoEdgeId::new(0, 0),
+            radial_next: crate::arena::CoEdgeId::new(0, 0),
+            radial_prev: crate::arena::CoEdgeId::new(0, 0),
+        });
+        model.link_radial(e1, ce3)?;
+        assert_eq!(model.edge_coedges(e1)?.len(), 3);
+        assert!(matches!(
+            model.check_manifold_and_euler(solid),
+            Err(BrepError::NonManifoldEdge(_))
+        ));
+        Ok(())
+    }
+}

@@ -1,0 +1,1438 @@
+//! Analytic curves, analytic surfaces, and closed-form surface/curve intersections.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+use cadr_predicates::{ExactPlane, ExactRational};
+
+use crate::error::BrepError;
+
+const TOL_DEGEN: f64 = 1e-12;
+
+#[inline]
+pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub(crate) fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+pub(crate) fn neg3(a: [f64; 3]) -> [f64; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+#[inline]
+pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub(crate) fn norm_sq3(a: [f64; 3]) -> f64 {
+    dot3(a, a)
+}
+
+#[inline]
+pub(crate) fn norm3(a: [f64; 3]) -> f64 {
+    norm_sq3(a).sqrt()
+}
+
+pub(crate) fn check_finite3(v: [f64; 3], label: &str) -> Result<(), BrepError> {
+    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+        Ok(())
+    } else {
+        Err(BrepError::DegenerateTopology(format!(
+            "{label} has non-finite coordinates"
+        )))
+    }
+}
+
+pub(crate) fn normalize3(v: [f64; 3], label: &str) -> Result<[f64; 3], BrepError> {
+    check_finite3(v, label)?;
+    let len = norm3(v);
+    if !len.is_finite() || len == 0.0 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "{label} has zero length"
+        )));
+    }
+    Ok([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// Builds a right-handed orthonormal basis `(u, v)` orthogonal to unit vector `n`.
+pub(crate) fn orthonormal_basis(n: [f64; 3]) -> Result<([f64; 3], [f64; 3]), BrepError> {
+    let seed = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = normalize3(cross3(seed, n), "orthonormal u-axis")?;
+    let v = normalize3(cross3(n, u), "orthonormal v-axis")?;
+    Ok((u, v))
+}
+
+fn resolve_axis_frame(
+    axis: [f64; 3],
+    ref_dir: Option<[f64; 3]>,
+    axis_label: &str,
+    ref_label: &str,
+) -> Result<([f64; 3], [f64; 3]), BrepError> {
+    let unit_axis = normalize3(axis, axis_label)?;
+    let unit_ref = match ref_dir {
+        Some(r) => project_orthogonal_unit(r, unit_axis, ref_label)?,
+        None => orthonormal_basis(unit_axis)?.0,
+    };
+    Ok((unit_axis, unit_ref))
+}
+
+#[inline]
+fn angle_2d(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 {
+        0.0
+    } else {
+        y.atan2(x).rem_euclid(TAU)
+    }
+}
+
+fn project_orthogonal_unit(
+    hint: [f64; 3],
+    axis: [f64; 3],
+    label: &str,
+) -> Result<[f64; 3], BrepError> {
+    check_finite3(hint, label)?;
+    let proj = sub3(hint, scale3(axis, dot3(hint, axis)));
+    normalize3(proj, label)
+}
+
+/// Analytic 3D curve primitives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Curve {
+    /// Infinite 3D line `origin + t * dir`.
+    Line {
+        /// Base point at `t = 0`.
+        origin: [f64; 3],
+        /// Direction vector (unit length when built via [`Curve::line`]).
+        dir: [f64; 3],
+    },
+    /// 3D circle `center + radius * (cos(t) * ref_dir + sin(t) * (axis x ref_dir))`.
+    Circle {
+        /// Center point of the circle.
+        center: [f64; 3],
+        /// Unit normal vector of the circle plane.
+        axis: [f64; 3],
+        /// Unit radial reference direction at `t = 0`.
+        ref_dir: [f64; 3],
+        /// Circle radius (`> 0`).
+        radius: f64,
+    },
+    /// 3D ellipse `center + major_radius * cos(t) * major_dir + minor_radius * sin(t) * (axis x major_dir)`.
+    Ellipse {
+        /// Center point of the ellipse.
+        center: [f64; 3],
+        /// Unit normal vector of the ellipse plane.
+        axis: [f64; 3],
+        /// Unit semi-major axis direction at `t = 0`.
+        major_dir: [f64; 3],
+        /// Semi-major radius (`>= minor_radius > 0`).
+        major_radius: f64,
+        /// Semi-minor radius (`> 0`).
+        minor_radius: f64,
+    },
+}
+
+impl Curve {
+    /// Constructs a validated unit-direction [`Curve::Line`].
+    pub fn line(origin: [f64; 3], dir: [f64; 3]) -> Result<Self, BrepError> {
+        check_finite3(origin, "line origin")?;
+        let unit_dir = normalize3(dir, "line direction")?;
+        Ok(Self::Line {
+            origin,
+            dir: unit_dir,
+        })
+    }
+
+    /// Constructs a validated [`Curve::Circle`] with an automatically chosen `ref_dir` if `None`.
+    pub fn circle(
+        center: [f64; 3],
+        axis: [f64; 3],
+        ref_dir: Option<[f64; 3]>,
+        radius: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(center, "circle center")?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "circle radius must be finite and positive, got {radius}"
+            )));
+        }
+        let (unit_axis, unit_ref) =
+            resolve_axis_frame(axis, ref_dir, "circle axis", "circle ref_dir")?;
+        Ok(Self::Circle {
+            center,
+            axis: unit_axis,
+            ref_dir: unit_ref,
+            radius,
+        })
+    }
+
+    /// Constructs a validated [`Curve::Ellipse`].
+    pub fn ellipse(
+        center: [f64; 3],
+        axis: [f64; 3],
+        major_dir: [f64; 3],
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(center, "ellipse center")?;
+        if !major_radius.is_finite()
+            || !minor_radius.is_finite()
+            || major_radius <= 0.0
+            || minor_radius <= 0.0
+        {
+            return Err(BrepError::DegenerateTopology(format!(
+                "ellipse radii must be positive and finite, got ({major_radius}, {minor_radius})"
+            )));
+        }
+        let unit_axis = normalize3(axis, "ellipse axis")?;
+        let unit_major = project_orthogonal_unit(major_dir, unit_axis, "ellipse major_dir")?;
+        if major_radius < minor_radius {
+            let swapped_major = cross3(unit_axis, unit_major);
+            return Ok(Self::Ellipse {
+                center,
+                axis: unit_axis,
+                major_dir: swapped_major,
+                major_radius: minor_radius,
+                minor_radius: major_radius,
+            });
+        }
+        Ok(Self::Ellipse {
+            center,
+            axis: unit_axis,
+            major_dir: unit_major,
+            major_radius,
+            minor_radius,
+        })
+    }
+
+    /// Evaluates the 3D point on the curve at parameter `t`.
+    pub fn eval(&self, t: f64) -> [f64; 3] {
+        match self {
+            Self::Line { origin, dir } => add3(*origin, scale3(*dir, t)),
+            Self::Circle {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (s, c) = t.sin_cos();
+                let radial = add3(scale3(*ref_dir, c), scale3(v_dir, s));
+                add3(*center, scale3(radial, *radius))
+            }
+            Self::Ellipse {
+                center,
+                axis,
+                major_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let minor_dir = cross3(*axis, *major_dir);
+                let (s, c) = t.sin_cos();
+                add3(
+                    *center,
+                    add3(
+                        scale3(*major_dir, *major_radius * c),
+                        scale3(minor_dir, *minor_radius * s),
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Evaluates the first parametric derivative `dC/dt` at parameter `t`.
+    pub fn derivative(&self, t: f64) -> [f64; 3] {
+        match self {
+            Self::Line { dir, .. } => *dir,
+            Self::Circle {
+                axis,
+                ref_dir,
+                radius,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (s, c) = t.sin_cos();
+                scale3(add3(scale3(*ref_dir, -s), scale3(v_dir, c)), *radius)
+            }
+            Self::Ellipse {
+                axis,
+                major_dir,
+                major_radius,
+                minor_radius,
+                ..
+            } => {
+                let minor_dir = cross3(*axis, *major_dir);
+                let (s, c) = t.sin_cos();
+                add3(
+                    scale3(*major_dir, -(*major_radius) * s),
+                    scale3(minor_dir, *minor_radius * c),
+                )
+            }
+        }
+    }
+
+    /// Evaluates the unit tangent vector along the curve at parameter `t`.
+    pub fn tangent(&self, t: f64) -> Result<[f64; 3], BrepError> {
+        normalize3(self.derivative(t), "curve tangent")
+    }
+
+    /// Projects a 3D `point` onto the curve, returning `(parameter, closest_point)`.
+    pub fn project(&self, point: [f64; 3]) -> Result<(f64, [f64; 3]), BrepError> {
+        check_finite3(point, "projection point")?;
+        match self {
+            Self::Line { origin, dir } => {
+                let denom = norm_sq3(*dir);
+                if denom == 0.0 || !denom.is_finite() {
+                    return Err(BrepError::DegenerateTopology(
+                        "line direction has zero norm".to_string(),
+                    ));
+                }
+                let t = dot3(sub3(point, *origin), *dir) / denom;
+                Ok((t, self.eval(t)))
+            }
+            Self::Circle {
+                center,
+                axis,
+                ref_dir,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let rel = sub3(point, *center);
+                let x = dot3(rel, *ref_dir);
+                let y = dot3(rel, v_dir);
+                let t = angle_2d(x, y);
+                Ok((t, self.eval(t)))
+            }
+            Self::Ellipse {
+                center,
+                axis,
+                major_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let minor_dir = cross3(*axis, *major_dir);
+                let rel = sub3(point, *center);
+                let x = dot3(rel, *major_dir);
+                let y = dot3(rel, minor_dir);
+                let t = project_point_to_ellipse_2d(x, y, *major_radius, *minor_radius);
+                Ok((t, self.eval(t)))
+            }
+        }
+    }
+}
+
+/// Global closest-point projection onto `(a * cos t, b * sin t)` with `a >= b > 0`
+/// via Eberly's monotone rational bisection.
+fn project_point_to_ellipse_2d(x: f64, y: f64, a: f64, b: f64) -> f64 {
+    if (a - b).abs() <= TOL_DEGEN * a {
+        return angle_2d(x, y);
+    }
+
+    let x0 = x.abs();
+    let y0 = y.abs();
+
+    let (cx0, cy0) = if y0 == 0.0 {
+        let evolute_x = (a * a - b * b) / a;
+        if x0 < evolute_x {
+            let cx = (a * a * x0) / (a * a - b * b);
+            let ratio = (cx / a).min(1.0);
+            let cy = b * (1.0 - ratio * ratio).max(0.0).sqrt();
+            (cx, cy)
+        } else {
+            (a, 0.0)
+        }
+    } else if x0 == 0.0 {
+        (0.0, b)
+    } else {
+        let z0 = x0 / a;
+        let z1 = y0 / b;
+        let g = z0 * z0 + z1 * z1 - 1.0;
+        if g.abs() <= 1e-15 {
+            (x0, y0)
+        } else {
+            let r0 = (a / b) * (a / b);
+            let eval_g = |t: f64| -> f64 {
+                let p0 = (r0 * z0) / (t + r0 - 1.0);
+                let p1 = z1 / t;
+                p0 * p0 + p1 * p1 - 1.0
+            };
+
+            let (mut lo, mut hi) = if g < 0.0 {
+                (z1.min(0.5 * (1.0 + z1)).max(1e-16), 1.0)
+            } else {
+                let bound = ((r0 * z0).hypot(z1)).max(1.0) + 1.0;
+                (1.0, bound)
+            };
+
+            while eval_g(lo) < 0.0 && lo > 1e-300 {
+                lo *= 0.5;
+            }
+            while eval_g(hi) > 0.0 {
+                hi *= 2.0;
+            }
+
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                if eval_g(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let t = 0.5 * (lo + hi);
+            ((r0 * x0) / (t + r0 - 1.0), y0 / t)
+        }
+    };
+
+    let cx = if x < 0.0 { -cx0 } else { cx0 };
+    let cy = if y < 0.0 { -cy0 } else { cy0 };
+    (cy / b).atan2(cx / a).rem_euclid(TAU)
+}
+
+/// Classification tag for analytic [`Surface`] variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfaceKind {
+    /// Planar surface.
+    Plane,
+    /// Circular cylindrical surface.
+    Cylinder,
+    /// Circular conical surface.
+    Cone,
+    /// Spherical surface.
+    Sphere,
+    /// Toroidal surface.
+    Torus,
+}
+
+/// Analytic 3D surface primitives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Surface {
+    /// Infinite plane `origin + u * u_axis + v * v_axis`.
+    Plane {
+        /// Point lying on the plane (`(u, v) = (0, 0)`).
+        origin: [f64; 3],
+        /// Unit plane normal satisfying `u_axis x v_axis = normal`.
+        normal: [f64; 3],
+        /// Unit in-plane `u` tangent direction.
+        u_axis: [f64; 3],
+        /// Unit in-plane `v` tangent direction.
+        v_axis: [f64; 3],
+    },
+    /// Infinite circular cylinder of `radius` around `(origin, axis)`.
+    Cylinder {
+        /// Base point on the cylinder axis at `v = 0`.
+        origin: [f64; 3],
+        /// Unit cylinder axis direction.
+        axis: [f64; 3],
+        /// Unit radial reference direction at `u = 0`.
+        ref_dir: [f64; 3],
+        /// Cylinder radius (`> 0`).
+        radius: f64,
+    },
+    /// Circular cone expanding from `apex` along `axis` with half-angle `half_angle`.
+    Cone {
+        /// Cone apex point (`v = 0`).
+        apex: [f64; 3],
+        /// Unit cone axis direction.
+        axis: [f64; 3],
+        /// Unit radial reference direction at `u = 0`.
+        ref_dir: [f64; 3],
+        /// Half-angle in radians in `(0, pi/2)`.
+        half_angle: f64,
+    },
+    /// Sphere of `radius` centered at `center`.
+    Sphere {
+        /// Sphere center point.
+        center: [f64; 3],
+        /// Unit polar axis (`v = +/- pi/2` at poles).
+        axis: [f64; 3],
+        /// Unit prime-meridian reference direction (`u = 0, v = 0`).
+        ref_dir: [f64; 3],
+        /// Sphere radius (`> 0`).
+        radius: f64,
+    },
+    /// Torus with `major_radius` and `minor_radius` around `(center, axis)`.
+    Torus {
+        /// Torus center point.
+        center: [f64; 3],
+        /// Unit symmetry axis normal to the major circle plane.
+        axis: [f64; 3],
+        /// Unit reference direction in the major circle plane at `u = 0`.
+        ref_dir: [f64; 3],
+        /// Distance from torus center to minor tube centerline (`> 0`).
+        major_radius: f64,
+        /// Minor tube radius (`> 0`).
+        minor_radius: f64,
+    },
+}
+
+impl Surface {
+    /// Constructs a validated [`Surface::Plane`] with right-handed `(u_axis, v_axis)` frame.
+    pub fn plane(origin: [f64; 3], normal: [f64; 3]) -> Result<Self, BrepError> {
+        check_finite3(origin, "plane origin")?;
+        let unit_n = normalize3(normal, "plane normal")?;
+        let (u_axis, v_axis) = orthonormal_basis(unit_n)?;
+        Ok(Self::Plane {
+            origin,
+            normal: unit_n,
+            u_axis,
+            v_axis,
+        })
+    }
+
+    /// Constructs a validated [`Surface::Plane`] using an explicit `u_hint` direction.
+    pub fn plane_with_u(
+        origin: [f64; 3],
+        normal: [f64; 3],
+        u_hint: [f64; 3],
+    ) -> Result<Self, BrepError> {
+        check_finite3(origin, "plane origin")?;
+        let unit_n = normalize3(normal, "plane normal")?;
+        let u_axis = project_orthogonal_unit(u_hint, unit_n, "plane u_axis")?;
+        let v_axis = normalize3(cross3(unit_n, u_axis), "plane v_axis")?;
+        Ok(Self::Plane {
+            origin,
+            normal: unit_n,
+            u_axis,
+            v_axis,
+        })
+    }
+
+    /// Constructs a validated [`Surface::Cylinder`].
+    pub fn cylinder(
+        origin: [f64; 3],
+        axis: [f64; 3],
+        ref_dir: Option<[f64; 3]>,
+        radius: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(origin, "cylinder origin")?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "cylinder radius must be positive and finite, got {radius}"
+            )));
+        }
+        let (unit_axis, unit_ref) =
+            resolve_axis_frame(axis, ref_dir, "cylinder axis", "cylinder ref_dir")?;
+        Ok(Self::Cylinder {
+            origin,
+            axis: unit_axis,
+            ref_dir: unit_ref,
+            radius,
+        })
+    }
+
+    /// Constructs a validated [`Surface::Cone`].
+    pub fn cone(
+        apex: [f64; 3],
+        axis: [f64; 3],
+        ref_dir: Option<[f64; 3]>,
+        half_angle: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(apex, "cone apex")?;
+        if !half_angle.is_finite() || half_angle <= 0.0 || half_angle >= FRAC_PI_2 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "cone half_angle must be in (0, pi/2), got {half_angle}"
+            )));
+        }
+        let (unit_axis, unit_ref) = resolve_axis_frame(axis, ref_dir, "cone axis", "cone ref_dir")?;
+        Ok(Self::Cone {
+            apex,
+            axis: unit_axis,
+            ref_dir: unit_ref,
+            half_angle,
+        })
+    }
+
+    /// Constructs a validated [`Surface::Sphere`].
+    pub fn sphere(
+        center: [f64; 3],
+        axis: [f64; 3],
+        ref_dir: Option<[f64; 3]>,
+        radius: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(center, "sphere center")?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "sphere radius must be positive and finite, got {radius}"
+            )));
+        }
+        let (unit_axis, unit_ref) =
+            resolve_axis_frame(axis, ref_dir, "sphere axis", "sphere ref_dir")?;
+        Ok(Self::Sphere {
+            center,
+            axis: unit_axis,
+            ref_dir: unit_ref,
+            radius,
+        })
+    }
+
+    /// Constructs a validated [`Surface::Torus`].
+    pub fn torus(
+        center: [f64; 3],
+        axis: [f64; 3],
+        ref_dir: Option<[f64; 3]>,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, BrepError> {
+        check_finite3(center, "torus center")?;
+        if !major_radius.is_finite()
+            || !minor_radius.is_finite()
+            || major_radius <= 0.0
+            || minor_radius <= 0.0
+        {
+            return Err(BrepError::DegenerateTopology(format!(
+                "torus radii must be positive and finite, got ({major_radius}, {minor_radius})"
+            )));
+        }
+        let (unit_axis, unit_ref) =
+            resolve_axis_frame(axis, ref_dir, "torus axis", "torus ref_dir")?;
+        Ok(Self::Torus {
+            center,
+            axis: unit_axis,
+            ref_dir: unit_ref,
+            major_radius,
+            minor_radius,
+        })
+    }
+
+    /// Returns the [`SurfaceKind`] tag of this surface.
+    #[inline]
+    pub const fn kind(&self) -> SurfaceKind {
+        match self {
+            Self::Plane { .. } => SurfaceKind::Plane,
+            Self::Cylinder { .. } => SurfaceKind::Cylinder,
+            Self::Cone { .. } => SurfaceKind::Cone,
+            Self::Sphere { .. } => SurfaceKind::Sphere,
+            Self::Torus { .. } => SurfaceKind::Torus,
+        }
+    }
+
+    /// Evaluates the 3D surface point at parameters `(u, v)`.
+    pub fn eval(&self, u: f64, v: f64) -> [f64; 3] {
+        match self {
+            Self::Plane {
+                origin,
+                u_axis,
+                v_axis,
+                ..
+            } => add3(*origin, add3(scale3(*u_axis, u), scale3(*v_axis, v))),
+            Self::Cylinder {
+                origin,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                add3(*origin, add3(scale3(radial, *radius), scale3(*axis, v)))
+            }
+            Self::Cone {
+                apex,
+                axis,
+                ref_dir,
+                half_angle,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sa, ca) = half_angle.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let dir = add3(scale3(*axis, ca), scale3(radial, sa));
+                add3(*apex, scale3(dir, v))
+            }
+            Self::Sphere {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let unit = add3(scale3(radial, cv), scale3(*axis, sv));
+                add3(*center, scale3(unit, *radius))
+            }
+            Self::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let r_ring = *major_radius + *minor_radius * cv;
+                add3(
+                    *center,
+                    add3(scale3(radial, r_ring), scale3(*axis, *minor_radius * sv)),
+                )
+            }
+        }
+    }
+
+    /// Evaluates the outward unit surface normal at parameters `(u, v)`.
+    pub fn normal(&self, u: f64, v: f64) -> [f64; 3] {
+        match self {
+            Self::Plane { normal, .. } => *normal,
+            Self::Cylinder { axis, ref_dir, .. } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                add3(scale3(*ref_dir, cu), scale3(v_dir, su))
+            }
+            Self::Cone {
+                axis,
+                ref_dir,
+                half_angle,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sa, ca) = half_angle.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let out = sub3(scale3(radial, ca), scale3(*axis, sa));
+                if v < 0.0 { neg3(out) } else { out }
+            }
+            Self::Sphere { axis, ref_dir, .. } | Self::Torus { axis, ref_dir, .. } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                add3(scale3(radial, cv), scale3(*axis, sv))
+            }
+        }
+    }
+
+    /// Projects a 3D `point` onto the surface parameter domain `(u, v)`.
+    pub fn uv_project(&self, point: [f64; 3]) -> Result<(f64, f64), BrepError> {
+        check_finite3(point, "surface projection point")?;
+        match self {
+            Self::Plane {
+                origin,
+                u_axis,
+                v_axis,
+                ..
+            } => {
+                let d = sub3(point, *origin);
+                Ok((dot3(d, *u_axis), dot3(d, *v_axis)))
+            }
+            Self::Cylinder {
+                origin,
+                axis,
+                ref_dir,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let d = sub3(point, *origin);
+                let v = dot3(d, *axis);
+                let x = dot3(d, *ref_dir);
+                let y = dot3(d, v_dir);
+                let u = angle_2d(x, y);
+                Ok((u, v))
+            }
+            Self::Cone {
+                apex,
+                axis,
+                ref_dir,
+                half_angle,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let d = sub3(point, *apex);
+                let x = dot3(d, *ref_dir);
+                let y = dot3(d, v_dir);
+                let z = dot3(d, *axis);
+                let rho = x.hypot(y);
+                let u = angle_2d(x, y);
+                let (sa, ca) = half_angle.sin_cos();
+                let v = z * ca + rho * sa;
+                Ok((u, v))
+            }
+            Self::Sphere {
+                center,
+                axis,
+                ref_dir,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let d = sub3(point, *center);
+                let x = dot3(d, *ref_dir);
+                let y = dot3(d, v_dir);
+                let z = dot3(d, *axis);
+                let rho = x.hypot(y);
+                let u = angle_2d(x, y);
+                let v = z.atan2(rho);
+                Ok((u, v))
+            }
+            Self::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                ..
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let d = sub3(point, *center);
+                let x = dot3(d, *ref_dir);
+                let y = dot3(d, v_dir);
+                let z = dot3(d, *axis);
+                let rho = x.hypot(y);
+                let u = angle_2d(x, y);
+                let v = z.atan2(rho - *major_radius).rem_euclid(TAU);
+                Ok((u, v))
+            }
+        }
+    }
+
+    /// Converts a [`Surface::Plane`] into an exact [`ExactPlane`].
+    ///
+    /// Returns [`BrepError::UnsupportedSurface`] for non-planar surfaces.
+    pub fn to_exact_plane(&self) -> Result<ExactPlane, BrepError> {
+        match self {
+            Self::Plane { origin, normal, .. } => {
+                let o = [
+                    ExactRational::from_f64(origin[0])?,
+                    ExactRational::from_f64(origin[1])?,
+                    ExactRational::from_f64(origin[2])?,
+                ];
+                let n = [
+                    ExactRational::from_f64(normal[0])?,
+                    ExactRational::from_f64(normal[1])?,
+                    ExactRational::from_f64(normal[2])?,
+                ];
+                Ok(ExactPlane::from_point_normal(&o, &n)?)
+            }
+            other => Err(BrepError::UnsupportedSurface(format!(
+                "to_exact_plane only supports Plane, got {:?}",
+                other.kind()
+            ))),
+        }
+    }
+}
+
+/// Closed-form result of intersecting two planes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanePlaneIntersection {
+    /// Parallel separated planes with no intersection.
+    None,
+    /// Coincident planes occupying the same 3D plane.
+    Coincident,
+    /// Transverse intersection along an infinite 3D line.
+    Line(Curve),
+}
+
+/// Closed-form result of intersecting a line with a plane.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinePlaneIntersection {
+    /// Line is parallel to the plane and does not lie on it.
+    None,
+    /// Line lies completely inside the plane.
+    Coincident,
+    /// Transverse intersection at parameter `t` and 3D `point`.
+    Point {
+        /// Curve parameter on the input line.
+        t: f64,
+        /// Exact intersection point in 3D.
+        point: [f64; 3],
+    },
+}
+
+/// Closed-form result of intersecting a line with a quadric surface (sphere or cylinder).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineQuadricIntersection {
+    /// No real intersection points.
+    None,
+    /// Line is an exact ruling lying completely on the quadric surface.
+    Coincident,
+    /// Line is tangent to the surface at a single point.
+    Tangent {
+        /// Curve parameter on the input line.
+        t: f64,
+        /// Tangent contact point in 3D.
+        point: [f64; 3],
+    },
+    /// Line pierces the surface at two distinct points ordered `t1 < t2`.
+    TwoPoints {
+        /// Smaller curve parameter on the input line.
+        t1: f64,
+        /// First intersection point.
+        p1: [f64; 3],
+        /// Larger curve parameter on the input line.
+        t2: f64,
+        /// Second intersection point.
+        p2: [f64; 3],
+    },
+}
+
+/// Closed-form result of intersecting a plane with a sphere.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaneSphereIntersection {
+    /// Plane does not intersect the sphere.
+    None,
+    /// Plane is tangent to the sphere at one point.
+    TangentPoint([f64; 3]),
+    /// Plane slices the sphere in a circle.
+    Circle(Curve),
+}
+
+/// Closed-form result of intersecting a plane with a circular cylinder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaneCylinderIntersection {
+    /// Plane parallel to cylinder axis outside radius `r`.
+    None,
+    /// Plane parallel and tangent to cylinder along one ruling line.
+    TangentLine(Curve),
+    /// Plane parallel to cylinder axis cutting two parallel ruling lines.
+    TwoLines(Curve, Curve),
+    /// Plane perpendicular to cylinder axis cutting a circle of radius `r`.
+    Circle(Curve),
+    /// Oblique plane cutting an ellipse on the cylinder.
+    Ellipse(Curve),
+}
+
+/// Computes the closed-form intersection of two [`Surface::Plane`] surfaces.
+pub fn intersect_plane_plane(
+    a: &Surface,
+    b: &Surface,
+) -> Result<PlanePlaneIntersection, BrepError> {
+    let (
+        Surface::Plane {
+            origin: o1,
+            normal: n1,
+            ..
+        },
+        Surface::Plane {
+            origin: o2,
+            normal: n2,
+            ..
+        },
+    ) = (a, b)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_plane_plane requires two Plane surfaces".to_string(),
+        ));
+    };
+
+    let cross = cross3(*n1, *n2);
+    let cross_norm = norm3(cross);
+    let n1_norm = norm3(*n1);
+    let n2_norm = norm3(*n2);
+    if cross_norm <= TOL_DEGEN * n1_norm * n2_norm {
+        let sep = dot3(sub3(*o2, *o1), *n1).abs();
+        let scale = dot3(*o1, *n1).abs().max(dot3(*o2, *n1).abs()).max(1.0) * n1_norm;
+        if sep <= TOL_DEGEN * scale {
+            return Ok(PlanePlaneIntersection::Coincident);
+        }
+        return Ok(PlanePlaneIntersection::None);
+    }
+
+    let s11 = dot3(*n1, *n1);
+    let s22 = dot3(*n2, *n2);
+    let s12 = dot3(*n1, *n2);
+    let det = s11 * s22 - s12 * s12;
+    let k1 = dot3(*n1, *o1);
+    let k2 = dot3(*n2, *o2);
+    let alpha = (k1 * s22 - k2 * s12) / det;
+    let beta = (k2 * s11 - k1 * s12) / det;
+    let p0 = add3(scale3(*n1, alpha), scale3(*n2, beta));
+    Ok(PlanePlaneIntersection::Line(Curve::line(p0, cross)?))
+}
+
+/// Computes the closed-form intersection of a [`Curve::Line`] and a [`Surface::Plane`].
+pub fn intersect_line_plane(
+    line: &Curve,
+    plane: &Surface,
+) -> Result<LinePlaneIntersection, BrepError> {
+    let (
+        Curve::Line { origin, dir },
+        Surface::Plane {
+            origin: p0,
+            normal: n,
+            ..
+        },
+    ) = (line, plane)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_line_plane requires Line and Plane".to_string(),
+        ));
+    };
+
+    let d_norm = norm3(*dir);
+    let n_norm = norm3(*n);
+    if d_norm == 0.0 || n_norm == 0.0 {
+        return Err(BrepError::DegenerateTopology(
+            "zero direction or normal in intersect_line_plane".to_string(),
+        ));
+    }
+
+    let denom = dot3(*n, *dir);
+    let numer = dot3(*n, sub3(*p0, *origin));
+    if denom.abs() <= TOL_DEGEN * n_norm * d_norm {
+        let scale = dot3(*p0, *n).abs().max(dot3(*origin, *n).abs()).max(1.0);
+        if numer.abs() <= TOL_DEGEN * n_norm * scale {
+            return Ok(LinePlaneIntersection::Coincident);
+        }
+        return Ok(LinePlaneIntersection::None);
+    }
+
+    let t = numer / denom;
+    let point = add3(*origin, scale3(*dir, t));
+    Ok(LinePlaneIntersection::Point { t, point })
+}
+
+/// Computes the closed-form intersection of a [`Curve::Line`] and a [`Surface::Sphere`].
+pub fn intersect_line_sphere(
+    line: &Curve,
+    sphere: &Surface,
+) -> Result<LineQuadricIntersection, BrepError> {
+    let (Curve::Line { origin, dir }, Surface::Sphere { center, radius, .. }) = (line, sphere)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_line_sphere requires Line and Sphere".to_string(),
+        ));
+    };
+
+    let aa = norm_sq3(*dir);
+    if aa == 0.0 || !aa.is_finite() {
+        return Err(BrepError::DegenerateTopology(
+            "zero line direction in intersect_line_sphere".to_string(),
+        ));
+    }
+    let m = sub3(*origin, *center);
+    let t_mid = -dot3(m, *dir) / aa;
+    let q = add3(*origin, scale3(*dir, t_mid));
+    let d_perp_sq = norm_sq3(sub3(q, *center));
+    let r2 = *radius * *radius;
+    let delta = r2 - d_perp_sq;
+    let tol = TOL_DEGEN * r2;
+
+    if delta < -tol {
+        Ok(LineQuadricIntersection::None)
+    } else if delta.abs() <= tol {
+        Ok(LineQuadricIntersection::Tangent { t: t_mid, point: q })
+    } else {
+        let dt = (delta / aa).sqrt();
+        let t1 = t_mid - dt;
+        let t2 = t_mid + dt;
+        Ok(LineQuadricIntersection::TwoPoints {
+            t1,
+            p1: add3(*origin, scale3(*dir, t1)),
+            t2,
+            p2: add3(*origin, scale3(*dir, t2)),
+        })
+    }
+}
+
+/// Computes the closed-form intersection of a [`Curve::Line`] and a [`Surface::Cylinder`].
+pub fn intersect_line_cylinder(
+    line: &Curve,
+    cylinder: &Surface,
+) -> Result<LineQuadricIntersection, BrepError> {
+    let (
+        Curve::Line { origin, dir },
+        Surface::Cylinder {
+            origin: c0,
+            axis,
+            radius,
+            ..
+        },
+    ) = (line, cylinder)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_line_cylinder requires Line and Cylinder".to_string(),
+        ));
+    };
+
+    let dd = norm_sq3(*dir);
+    if dd == 0.0 || !dd.is_finite() {
+        return Err(BrepError::DegenerateTopology(
+            "zero line direction in intersect_line_cylinder".to_string(),
+        ));
+    }
+
+    let rel = sub3(*origin, *c0);
+    let m = sub3(rel, scale3(*axis, dot3(rel, *axis)));
+    let d_perp = sub3(*dir, scale3(*axis, dot3(*dir, *axis)));
+    let aa = norm_sq3(d_perp);
+    let r2 = *radius * *radius;
+    let tol = TOL_DEGEN * r2;
+
+    if aa <= TOL_DEGEN * TOL_DEGEN * dd {
+        let dr_sq = norm_sq3(m);
+        if (dr_sq - r2).abs() <= tol {
+            return Ok(LineQuadricIntersection::Coincident);
+        }
+        return Ok(LineQuadricIntersection::None);
+    }
+
+    let t_mid = -dot3(m, d_perp) / aa;
+    let m_mid = add3(m, scale3(d_perp, t_mid));
+    let d_perp_sq = norm_sq3(m_mid);
+    let delta = r2 - d_perp_sq;
+
+    if delta < -tol {
+        Ok(LineQuadricIntersection::None)
+    } else if delta.abs() <= tol {
+        Ok(LineQuadricIntersection::Tangent {
+            t: t_mid,
+            point: add3(*origin, scale3(*dir, t_mid)),
+        })
+    } else {
+        let dt = (delta / aa).sqrt();
+        let t1 = t_mid - dt;
+        let t2 = t_mid + dt;
+        Ok(LineQuadricIntersection::TwoPoints {
+            t1,
+            p1: add3(*origin, scale3(*dir, t1)),
+            t2,
+            p2: add3(*origin, scale3(*dir, t2)),
+        })
+    }
+}
+
+/// Computes the closed-form intersection of a [`Surface::Plane`] and a [`Surface::Sphere`].
+pub fn intersect_plane_sphere(
+    plane: &Surface,
+    sphere: &Surface,
+) -> Result<PlaneSphereIntersection, BrepError> {
+    let (
+        Surface::Plane {
+            origin: p0,
+            normal: n,
+            ..
+        },
+        Surface::Sphere { center, radius, .. },
+    ) = (plane, sphere)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_plane_sphere requires Plane and Sphere".to_string(),
+        ));
+    };
+
+    let unit_n = normalize3(*n, "plane normal")?;
+    let h = dot3(sub3(*center, *p0), unit_n);
+    let c_proj = sub3(*center, scale3(unit_n, h));
+    let abs_h = h.abs();
+    let tol = TOL_DEGEN * *radius;
+
+    if abs_h > *radius + tol {
+        Ok(PlaneSphereIntersection::None)
+    } else if (abs_h - *radius).abs() <= tol {
+        Ok(PlaneSphereIntersection::TangentPoint(c_proj))
+    } else {
+        let circle_r = (*radius * *radius - h * h).max(0.0).sqrt();
+        Ok(PlaneSphereIntersection::Circle(Curve::circle(
+            c_proj, unit_n, None, circle_r,
+        )?))
+    }
+}
+
+/// Computes the closed-form intersection of a [`Surface::Plane`] and a [`Surface::Cylinder`].
+pub fn intersect_plane_cylinder(
+    plane: &Surface,
+    cylinder: &Surface,
+) -> Result<PlaneCylinderIntersection, BrepError> {
+    let (
+        Surface::Plane {
+            origin: p0,
+            normal: n,
+            ..
+        },
+        Surface::Cylinder {
+            origin: c0,
+            axis,
+            radius,
+            ..
+        },
+    ) = (plane, cylinder)
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_plane_cylinder requires Plane and Cylinder".to_string(),
+        ));
+    };
+
+    let unit_n = normalize3(*n, "plane normal")?;
+    let unit_a = normalize3(*axis, "cylinder axis")?;
+    let cos_theta = dot3(unit_n, unit_a);
+
+    if cos_theta.abs() <= TOL_DEGEN {
+        let dist = dot3(sub3(*c0, *p0), unit_n);
+        let q = sub3(*c0, scale3(unit_n, dist));
+        let abs_d = dist.abs();
+        let tol = TOL_DEGEN * *radius;
+        if abs_d > *radius + tol {
+            return Ok(PlaneCylinderIntersection::None);
+        }
+        if (abs_d - *radius).abs() <= tol {
+            return Ok(PlaneCylinderIntersection::TangentLine(Curve::line(
+                q, unit_a,
+            )?));
+        }
+        let w_dir = normalize3(cross3(unit_a, unit_n), "cylinder ruling offset")?;
+        let w = (*radius * *radius - dist * dist).max(0.0).sqrt();
+        let l1 = Curve::line(add3(q, scale3(w_dir, w)), unit_a)?;
+        let l2 = Curve::line(sub3(q, scale3(w_dir, w)), unit_a)?;
+        return Ok(PlaneCylinderIntersection::TwoLines(l1, l2));
+    }
+
+    let t = dot3(sub3(*p0, *c0), unit_n) / cos_theta;
+    let center = add3(*c0, scale3(unit_a, t));
+    let sin_sq = (1.0 - cos_theta * cos_theta).max(0.0);
+    if sin_sq <= TOL_DEGEN * TOL_DEGEN {
+        return Ok(PlaneCylinderIntersection::Circle(Curve::circle(
+            center, unit_n, None, *radius,
+        )?));
+    }
+
+    let v_minor = normalize3(cross3(unit_n, unit_a), "ellipse minor axis")?;
+    let u_major = normalize3(cross3(v_minor, unit_n), "ellipse major axis")?;
+    let a_major = *radius / cos_theta.abs();
+    Ok(PlaneCylinderIntersection::Ellipse(Curve::ellipse(
+        center, unit_n, u_major, a_major, *radius,
+    )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_4;
+
+    use super::{
+        Curve, LinePlaneIntersection, LineQuadricIntersection, PlaneCylinderIntersection,
+        PlanePlaneIntersection, PlaneSphereIntersection, Surface, SurfaceKind, dot3,
+        intersect_line_cylinder, intersect_line_plane, intersect_line_sphere,
+        intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere, norm3, sub3,
+    };
+    use crate::error::BrepError;
+
+    fn assert_close3(a: [f64; 3], b: [f64; 3], tol: f64) {
+        assert!(norm3(sub3(a, b)) <= tol, "expected {a:?} ~= {b:?}");
+    }
+
+    #[test]
+    fn curve_and_surface_eval_normal_and_project() -> Result<(), BrepError> {
+        let ell = Curve::ellipse([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.0, 2.0)?;
+        let pt = ell.eval(0.7);
+        let tan = ell.tangent(0.7)?;
+        assert!((norm3(tan) - 1.0).abs() < 1e-12);
+        let (t_proj, q) = ell.project([pt[0] + 0.2, pt[1] - 0.1, pt[2] + 3.0])?;
+        assert!((t_proj - 0.7).abs() < 1e-3 || norm3(sub3(ell.eval(t_proj), q)) < 1e-12);
+        let (t_exact, q_exact) = ell.project(pt)?;
+        assert_close3(q_exact, pt, 1e-12);
+        assert!((t_exact - 0.7).abs() < 1e-11);
+
+        let surfaces = [
+            Surface::plane([1.0, -2.0, 3.0], [0.0, 0.0, 2.0])?,
+            Surface::cylinder([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], None, 2.5)?,
+            Surface::cone([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, FRAC_PI_4)?,
+            Surface::sphere([1.0, 1.0, 1.0], [0.0, 0.0, 1.0], None, 3.0)?,
+            Surface::torus([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 4.0, 1.0)?,
+        ];
+        assert_eq!(surfaces[0].kind(), SurfaceKind::Plane);
+        assert_eq!(surfaces[1].kind(), SurfaceKind::Cylinder);
+        assert_eq!(surfaces[2].kind(), SurfaceKind::Cone);
+        assert_eq!(surfaces[3].kind(), SurfaceKind::Sphere);
+        assert_eq!(surfaces[4].kind(), SurfaceKind::Torus);
+
+        for surf in &surfaces {
+            let p = surf.eval(0.8, 0.6);
+            let n = surf.normal(0.8, 0.6);
+            assert!((norm3(n) - 1.0).abs() < 1e-12);
+            let (u, v) = surf.uv_project(p)?;
+            assert_close3(surf.eval(u, v), p, 1e-11);
+        }
+
+        let ep = surfaces[0].to_exact_plane()?;
+        assert!(
+            ep.eval(&[
+                cadr_predicates::ExactRational::from_f64(1.0)?,
+                cadr_predicates::ExactRational::from_f64(-2.0)?,
+                cadr_predicates::ExactRational::from_f64(3.0)?,
+            ])
+            .is_zero()
+        );
+        assert!(matches!(
+            surfaces[1].to_exact_plane(),
+            Err(BrepError::UnsupportedSurface(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_plane_plane_and_line_plane_intersections() -> Result<(), BrepError> {
+        let p1 = Surface::plane([2.0, 0.0, 0.0], [1.0, 1.0, 0.0])?;
+        let p2 = Surface::plane([0.0, 0.0, 3.0], [0.0, 1.0, 1.0])?;
+        let PlanePlaneIntersection::Line(line) = intersect_plane_plane(&p1, &p2)? else {
+            return Err(BrepError::BooleanError("expected line".to_string()));
+        };
+        for t in [-5.0, 0.0, 3.5] {
+            let x = line.eval(t);
+            assert!((dot3(sub3(x, [2.0, 0.0, 0.0]), [1.0, 1.0, 0.0])).abs() < 1e-12);
+            assert!((dot3(sub3(x, [0.0, 0.0, 3.0]), [0.0, 1.0, 1.0])).abs() < 1e-12);
+        }
+
+        let p1_dup = Surface::plane([1.0, 1.0, 5.0], [-2.0, -2.0, 0.0])?;
+        assert_eq!(
+            intersect_plane_plane(&p1, &p1_dup)?,
+            PlanePlaneIntersection::Coincident
+        );
+        let p1_par = Surface::plane([3.0, 0.0, 0.0], [1.0, 1.0, 0.0])?;
+        assert_eq!(
+            intersect_plane_plane(&p1, &p1_par)?,
+            PlanePlaneIntersection::None
+        );
+
+        let ray = Curve::line([0.0, 0.0, 0.0], [1.0, 2.0, 3.0])?;
+        let LinePlaneIntersection::Point { t, point } = intersect_line_plane(&ray, &p1)? else {
+            return Err(BrepError::BooleanError("expected point".to_string()));
+        };
+        assert_close3(ray.eval(t), point, 1e-12);
+        assert!((point[0] + point[1] - 2.0).abs() < 1e-12);
+
+        let in_plane = Curve::line([2.0, 0.0, 0.0], [1.0, -1.0, 4.0])?;
+        assert_eq!(
+            intersect_line_plane(&in_plane, &p1)?,
+            LinePlaneIntersection::Coincident
+        );
+        let off_plane = Curve::line([3.0, 0.0, 0.0], [1.0, -1.0, 4.0])?;
+        assert_eq!(
+            intersect_line_plane(&off_plane, &p1)?,
+            LinePlaneIntersection::None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_line_sphere_and_line_cylinder_intersections() -> Result<(), BrepError> {
+        let sph = Surface::sphere([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], None, 5.0)?;
+        let secant = Curve::line([1.0, 5.0, -10.0], [0.0, 0.0, 1.0])?;
+        let LineQuadricIntersection::TwoPoints { t1, p1, t2, p2 } =
+            intersect_line_sphere(&secant, &sph)?
+        else {
+            return Err(BrepError::BooleanError("expected two points".to_string()));
+        };
+        assert!(t1 < t2);
+        assert!((norm3(sub3(p1, [1.0, 2.0, 3.0])) - 5.0).abs() < 1e-12);
+        assert!((norm3(sub3(p2, [1.0, 2.0, 3.0])) - 5.0).abs() < 1e-12);
+
+        let tangent = Curve::line([6.0, 2.0, 3.0], [0.0, 1.0, 0.0])?;
+        assert!(matches!(
+            intersect_line_sphere(&tangent, &sph)?,
+            LineQuadricIntersection::Tangent { .. }
+        ));
+        let miss = Curve::line([7.0, 2.0, 0.0], [0.0, 1.0, 0.0])?;
+        assert_eq!(
+            intersect_line_sphere(&miss, &sph)?,
+            LineQuadricIntersection::None
+        );
+
+        let cyl = Surface::cylinder([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 3.0)?;
+        let cyl_secant = Curve::line([-5.0, 0.0, 2.0], [1.0, 0.0, 1.0])?;
+        let LineQuadricIntersection::TwoPoints { p1: c1, p2: c2, .. } =
+            intersect_line_cylinder(&cyl_secant, &cyl)?
+        else {
+            return Err(BrepError::BooleanError(
+                "expected two cylinder points".to_string(),
+            ));
+        };
+        assert!(((c1[0] - 1.0).hypot(c1[1]) - 3.0).abs() < 1e-12);
+        assert!(((c2[0] - 1.0).hypot(c2[1]) - 3.0).abs() < 1e-12);
+
+        let ruling = Curve::line([4.0, 0.0, -3.0], [0.0, 0.0, 1.0])?;
+        assert_eq!(
+            intersect_line_cylinder(&ruling, &cyl)?,
+            LineQuadricIntersection::Coincident
+        );
+        let cyl_tan = Curve::line([4.0, -2.0, 1.0], [0.0, 1.0, 0.0])?;
+        assert!(matches!(
+            intersect_line_cylinder(&cyl_tan, &cyl)?,
+            LineQuadricIntersection::Tangent { .. }
+        ));
+        let cyl_par_miss = Curve::line([2.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
+        assert_eq!(
+            intersect_line_cylinder(&cyl_par_miss, &cyl)?,
+            LineQuadricIntersection::None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_plane_sphere_and_plane_cylinder_intersections() -> Result<(), BrepError> {
+        let sph = Surface::sphere([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 5.0)?;
+        let pl_cut = Surface::plane([0.0, 0.0, 3.0], [0.0, 0.0, 1.0])?;
+        let PlaneSphereIntersection::Circle(circle) = intersect_plane_sphere(&pl_cut, &sph)? else {
+            return Err(BrepError::BooleanError("expected circle".to_string()));
+        };
+        for theta in [0.0, 1.2, 2.9, 4.7] {
+            let p = circle.eval(theta);
+            assert!((p[2] - 3.0).abs() < 1e-12);
+            assert!((norm3(p) - 5.0).abs() < 1e-12);
+        }
+        let pl_tan = Surface::plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])?;
+        assert_eq!(
+            intersect_plane_sphere(&pl_tan, &sph)?,
+            PlaneSphereIntersection::TangentPoint([0.0, 0.0, 5.0])
+        );
+        let pl_miss = Surface::plane([0.0, 0.0, 6.0], [0.0, 0.0, 1.0])?;
+        assert_eq!(
+            intersect_plane_sphere(&pl_miss, &sph)?,
+            PlaneSphereIntersection::None
+        );
+
+        let cyl = Surface::cylinder([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], None, 2.0)?;
+        let oblique = Surface::plane([1.0, 2.0, 4.0], [0.0, 1.0, 1.0])?;
+        let PlaneCylinderIntersection::Ellipse(ell) = intersect_plane_cylinder(&oblique, &cyl)?
+        else {
+            return Err(BrepError::BooleanError("expected ellipse".to_string()));
+        };
+        for theta in [0.0, 0.9, 2.1, 3.8, 5.3] {
+            let p = ell.eval(theta);
+            assert!((dot3(sub3(p, [1.0, 2.0, 4.0]), [0.0, 1.0, 1.0])).abs() < 1e-11);
+            assert!(((p[0] - 1.0).hypot(p[1] - 2.0) - 2.0).abs() < 1e-11);
+        }
+
+        let perp = Surface::plane([0.0, 0.0, 7.0], [0.0, 0.0, 1.0])?;
+        assert!(matches!(
+            intersect_plane_cylinder(&perp, &cyl)?,
+            PlaneCylinderIntersection::Circle(_)
+        ));
+        let par_two = Surface::plane([2.0, 2.0, 0.0], [1.0, 0.0, 0.0])?;
+        assert!(matches!(
+            intersect_plane_cylinder(&par_two, &cyl)?,
+            PlaneCylinderIntersection::TwoLines(_, _)
+        ));
+        let par_tan = Surface::plane([3.0, 2.0, 0.0], [1.0, 0.0, 0.0])?;
+        assert!(matches!(
+            intersect_plane_cylinder(&par_tan, &cyl)?,
+            PlaneCylinderIntersection::TangentLine(_)
+        ));
+        let par_miss = Surface::plane([4.0, 2.0, 0.0], [1.0, 0.0, 0.0])?;
+        assert_eq!(
+            intersect_plane_cylinder(&par_miss, &cyl)?,
+            PlaneCylinderIntersection::None
+        );
+        Ok(())
+    }
+}

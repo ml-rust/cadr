@@ -12,5 +12,11 @@ publish.workspace = true
 numr = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon"]
+cuda = ["numr/cuda"]
+wgpu = ["numr/wgpu"]
+
 [lints]
 workspace = true

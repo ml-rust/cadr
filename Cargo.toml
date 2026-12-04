@@ -50,9 +50,15 @@ exclude = [".agents/", "resource/", ".github/", "crates/"]
 [dependencies]
 cadr-predicates = { workspace = true }
 cadr-brep = { workspace = true }
-cadr-nurbs = { workspace = true }
+cadr-nurbs = { workspace = true, default-features = false }
 cadr-constraints = { workspace = true }
 cadr-hlr = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr-nurbs/rayon"]
+cuda = ["cadr-nurbs/cuda"]
+wgpu = ["cadr-nurbs/wgpu"]
 
 [lints]
 workspace = true

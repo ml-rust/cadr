@@ -1,0 +1,16 @@
+[package]
+name = "cadr-brep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Non-manifold Radial-Edge B-Rep topology, Booleans, and evolution history"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr-predicates = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "cadr-hlr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Analytic Hidden Line Removal (HLR), section slicing, and 2D vector projection"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr-brep = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

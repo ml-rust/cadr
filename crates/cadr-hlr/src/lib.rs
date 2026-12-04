@@ -1,22 +1,18 @@
 //! Analytic Hidden Line Removal (HLR), section slicing, and 2D vector projection.
 
-/// Visibility classification of a projected 2D curve segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SegmentVisibility {
-    /// Segment lies on the active section cut plane.
-    Cut,
-    /// Segment is visible beyond the cut plane.
-    Visible,
-    /// Segment is occluded by foreground solid geometry.
-    Hidden,
-}
+pub mod bvh;
+pub mod error;
+pub mod hlr;
+pub mod projection;
+pub mod section;
 
-#[cfg(test)]
-mod tests {
-    use super::SegmentVisibility;
-
-    #[test]
-    fn visibility_variants_are_distinct() {
-        assert_ne!(SegmentVisibility::Cut, SegmentVisibility::Hidden);
-    }
-}
+pub use bvh::{Bvh, BvhTriangle, RayHit, tessellate_solid_occluders};
+pub use error::HlrError;
+pub use hlr::{
+    EdgeOrigin, HlrConfig, LineVisibility, ProjectedDrawing, ProjectedSegment, SegmentVisibility,
+    compute_hlr,
+};
+pub use projection::{
+    Aabb2, Aabb3, Polyline2, SectionPlane, SectionVolume, Segment2, ViewKind, ViewProjection,
+};
+pub use section::{CutLoop, SectionResult, slice_solid, slice_solids};

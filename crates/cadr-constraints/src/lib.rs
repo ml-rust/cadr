@@ -1,25 +1,16 @@
 //! 2D and 3D parametric geometric constraint solver.
 
-/// Diagnostic status of a constraint system after rank-deficiency analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConstraintStatus {
-    /// System is well-constrained with zero residual degrees of freedom.
-    WellConstrained,
-    /// System has remaining free degrees of freedom.
-    UnderConstrained(usize),
-    /// System contains redundant or conflicting constraints.
-    OverConstrained(usize),
-}
+pub mod constraint;
+pub mod entity;
+pub mod error;
+pub mod graph;
+pub mod solver;
 
-#[cfg(test)]
-mod tests {
-    use super::ConstraintStatus;
-
-    #[test]
-    fn constraint_status_distinguishes_dof() {
-        assert_ne!(
-            ConstraintStatus::WellConstrained,
-            ConstraintStatus::UnderConstrained(1)
-        );
-    }
-}
+pub use constraint::Constraint;
+pub use entity::{
+    Circle2, Circle2Id, EntityId, Line2, Line2Id, Plane3, Plane3Id, Point2, Point2Id, Point3,
+    Point3Id, PointRef2,
+};
+pub use error::ConstraintError;
+pub use graph::{DulmageMendelsohn, RigidCluster, decompose_bipartite};
+pub use solver::{ConstraintStatus, ConstraintSystem, DmSummary, SolveOptions, SolveResult};

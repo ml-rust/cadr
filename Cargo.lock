@@ -155,6 +155,7 @@ name = "cadr-hlr"
 version = "0.1.0"
 dependencies = [
  "cadr-brep",
+ "cadr-predicates",
  "thiserror",
 ]
 

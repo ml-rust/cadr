@@ -147,7 +147,6 @@ name = "cadr-constraints"
 version = "0.1.0"
 dependencies = [
  "numr",
- "solvr",
  "thiserror",
 ]
 
@@ -1034,15 +1033,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "solvr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2d883d94a62b740f0056004d8a53b4a13a741c523f56ce1e1f3cdc7eeeb0401"
-dependencies = [
- "numr",
-]
 
 [[package]]
 name = "spirv"

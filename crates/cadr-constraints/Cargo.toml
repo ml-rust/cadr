@@ -10,8 +10,13 @@ publish.workspace = true
 
 [dependencies]
 numr = { workspace = true }
-solvr = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon"]
+cuda = ["numr/cuda"]
+wgpu = ["numr/wgpu"]
 
 [lints]
 workspace = true

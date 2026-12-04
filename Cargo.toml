@@ -13,7 +13,6 @@ publish = true
 
 [workspace.dependencies]
 numr = { version = "1.0", default-features = false }
-solvr = { version = "0.6", default-features = false }
 thiserror = "2.0"
 cadr-predicates = { path = "crates/cadr-predicates", version = "=0.1.0" }
 cadr-brep = { path = "crates/cadr-brep", version = "=0.1.0" }
@@ -51,14 +50,14 @@ exclude = [".agents/", "resource/", ".github/", "crates/"]
 cadr-predicates = { workspace = true }
 cadr-brep = { workspace = true }
 cadr-nurbs = { workspace = true, default-features = false }
-cadr-constraints = { workspace = true }
+cadr-constraints = { workspace = true, default-features = false }
 cadr-hlr = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["cadr-nurbs/rayon"]
-cuda = ["cadr-nurbs/cuda"]
-wgpu = ["cadr-nurbs/wgpu"]
+rayon = ["cadr-nurbs/rayon", "cadr-constraints/rayon"]
+cuda = ["cadr-nurbs/cuda", "cadr-constraints/cuda"]
+wgpu = ["cadr-nurbs/wgpu", "cadr-constraints/wgpu"]
 
 [lints]
 workspace = true

@@ -1,22 +1,13 @@
-//! Rational B-spline (NURBS) curves and surfaces.
+//! Rational B-spline (NURBS) curves, surfaces, refinement, and multi-backend batch evaluation.
 
-use thiserror::Error;
+mod basis;
+mod batch;
+mod curve;
+mod error;
+mod surface;
 
-/// Errors returned while constructing or evaluating NURBS geometry.
-#[derive(Debug, Error)]
-pub enum NurbsError {
-    /// Degree or knot vector invariants are violated.
-    #[error("invalid NURBS definition: {0}")]
-    InvalidDefinition(String),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::NurbsError;
-
-    #[test]
-    fn error_formats_message() {
-        let err = NurbsError::InvalidDefinition("non-monotonic knots".to_string());
-        assert!(err.to_string().contains("non-monotonic knots"));
-    }
-}
+pub use basis::{basis_funs, check_clamped_knots, ders_basis_funs, find_span};
+pub use batch::{SurfaceMesh, eval_curve_batch, tessellate_surface_grid};
+pub use curve::NurbsCurve;
+pub use error::NurbsError;
+pub use surface::NurbsSurface;

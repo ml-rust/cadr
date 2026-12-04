@@ -1,0 +1,5 @@
+# Local build overrides. Copy to `.cargo/config.toml`, which is gitignored.
+# NEVER commit a Cargo.lock generated with local path overrides.
+[patch.crates-io]
+numr = { path = "../numr" }
+solvr = { path = "../solvr" }

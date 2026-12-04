@@ -1,0 +1,32 @@
+# Rust build output
+/target/
+
+# Local dependency overrides
+/.cargo/config.toml
+/.ci-dependencies/
+
+# Agent session state, internal plans, research, and scratch
+/.agents/prep/
+/.codex/prep/
+/.claude/prep/
+/research/
+/plans/
+/devlog/
+/tmp-artifacts/
+/resource/
+
+# Local datasets and benchmark output
+/data/
+/output/
+
+# Python helper bytecode
+__pycache__/
+
+# Credentials and machine-local files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+*~

@@ -2,20 +2,18 @@
 
 # cadr
 
-<h3>Pure-Rust CAD geometry kernel. Exact predicates. Analytic B-Rep. GPU-native NURBS.</h3>
+<h3>A pure-Rust 3D CAD geometry kernel. Exact, safe, and GPU-ready.</h3>
 
 <p>
-Adaptive Shewchuk predicates with rational fallback, Radial-Edge B-Rep Booleans with evolution history, GPU-native NURBS evaluation on <a href="https://github.com/ml-rust/numr">numr</a>, parametric constraint solving, and analytic Hidden Line Removal.
+Solid modeling, Boolean operations, NURBS curves and surfaces, 2D/3D parametric constraints, and 2D hidden-line drawings in Rust, built on <a href="https://github.com/ml-rust/numr">numr</a>.
 </p>
 
 <p>
   <a href="#crates"><strong>Crates</strong></a>
   ·
-  <a href="#what-works"><strong>What works</strong></a>
-  ·
   <a href="#backends"><strong>Backends</strong></a>
   ·
-  <a href="#quick-start"><strong>Quick Start</strong></a>
+  <a href="#quick-start"><strong>Example</strong></a>
   ·
   <a href="#building-from-source"><strong>Build</strong></a>
 </p>
@@ -40,66 +38,42 @@ Adaptive Shewchuk predicates with rational fallback, Radial-Edge B-Rep Booleans 
 
 </div>
 
-`cadr` is a pure-Rust (`#![forbid(unsafe_code)]`) solid modeling and geometric computing kernel. It replaces C++ and LGPL CAD kernels with exact geometric predicates, generational B-Rep topology, and multi-backend tensor compute on [numr](https://github.com/ml-rust/numr).
+`cadr` is a pure-Rust CAD kernel for building 3D modeling, architecture, engineering, and manufacturing tools without C++ or LGPL dependencies.
 
-[aecr](https://github.com/ml-rust/aecr) builds architectural B-Rep authoring, parametric constraints, and 2D drawing projection directly on `cadr`.
+- Exact geometric math so Boolean operations and intersections stay reliable on touching and coplanar faces.
+- Tracks how faces and edges evolve across edits so downstream features do not break when a model changes.
+- Runs NURBS surface evaluation and constraint solving on CPU, CUDA, or WebGPU via [numr](https://github.com/ml-rust/numr).
+- Serves as the geometry engine behind [aecr](https://github.com/ml-rust/aecr).
 
-```text
-cadr-predicates (exact arithmetic)
-   ├── cadr-brep        (Radial-Edge topology, analytic intersections, planar Booleans, EvolutionHistory)
-   ├── cadr-hlr         (exact 2D section slicing + analytic HLR with 12-bin SAH BVH)
-   ├── cadr-nurbs       (Piegl & Tiller NURBS + 2-GEMM GPU batch evaluation on numr)
-   └── cadr-constraints (2D/3D analytic Jacobians, Dulmage-Mendelsohn + Tarjan SCC, damped LM on numr)
-```
+Not supported yet:
 
-## Design invariants
-
-- **Exactness over epsilon hacks**: `orient2d`, `orient3d`, `incircle`, and `insphere` use Shewchuk adaptive floating-point expansions with a cold arbitrary-precision `ExactRational` fallback.
-- **Persistent topological naming**: Every B-Rep Boolean emits an `EvolutionHistory` (`Modified`, `Generated`, `Deleted`) with `TopoTag` and `FaceSignature` so downstream features never rely on raw face indices.
-- **GPU-native from line one**: NURBS surface tessellation and parametric constraint solves dispatch directly over `numr::Runtime` (`CpuRuntime`, `CudaRuntime`, `WgpuRuntime`) in `F64` or `F32`.
-- **Zero `unsafe`, zero panics**: Workspace lints forbid `unsafe_code` and deny `unwrap`, `expect`, and `panic` across both library and test code.
+- Booleans between curved NURBS or quadric solids (planar solids work today).
+- Fillets and chamfers.
+- STEP CAD file import and export (use [ifcr](https://github.com/ml-rust/ifcr) for IFC models).
 
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
-| [`cadr-predicates`](crates/cadr-predicates) | Shewchuk 1997 adaptive expansions, exact `orient2d`/`orient3d`/`incircle`/`insphere`, arbitrary-precision `ExactInt`/`ExactRational`, and exact 3-plane / line-plane intersections |
-| [`cadr-brep`](crates/cadr-brep) | Generational Radial-Edge B-Rep arena, analytic curves & surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`), Euler-Poincaré verification, `EvolutionHistory`, and exact rational planar CSG Booleans |
-| [`cadr-nurbs`](crates/cadr-nurbs) | Rational B-spline curves and surfaces (Cox-de Boor, derivatives, knot insertion, splitting, exact circles, extrude/revolve) plus 2-GEMM `numr::Runtime` batch tessellation |
-| [`cadr-constraints`](crates/cadr-constraints) | 2D/3D parametric geometric constraint solver with exact analytic Jacobians, Hopcroft-Karp + Dulmage-Mendelsohn + Tarjan SCC decomposition, `numr::Runtime` damped LM, and SVD rank DOF diagnostics |
-| [`cadr-hlr`](crates/cadr-hlr) | Orthographic and perspective cameras, 12-bin SAH BVH, exact 2D plane section slicing (CCW outer / CW hole `CutLoop`s), and analytic Hidden Line Removal (`Cut`, `Visible`, `Hidden`) |
-
-## What works
-
-| Capability | Crate | Status |
-| --- | --- | --- |
-| Adaptive predicates + exact rational plane intersections | `cadr-predicates` | Works |
-| Planar CSG Booleans (`Union`, `Difference`, `Intersection`) with inner loops (`genus >= 1`) | `cadr-brep` | Works |
-| Exact NURBS evaluation, knot insertion, circle arcs, GPU batch tessellation | `cadr-nurbs` | Works (`F64`/`F32`) |
-| 2D/3D constraint solver (17 constraint types) + rigid cluster decomposition + SVD DOF check | `cadr-constraints` | Works (`F64`/`F32`) |
-| Exact section slicing (`Plane`, `Cylinder`, `Sphere`, `Cone`) + analytic HLR with BVH | `cadr-hlr` | Works |
-
-### Not supported yet
-
-- General curved-surface (NURBS-NURBS or quadric-quadric) B-Rep Booleans (`boolean_solids` currently operates on planar-faced solids).
-- Fillet and chamfer topological blending operations.
-- STEP AP214/AP242 CAD file import/export.
+| [`cadr-predicates`](crates/cadr-predicates) | Exact 2D and 3D geometric orientation and intersection checks |
+| [`cadr-brep`](crates/cadr-brep) | Solid modeling, analytic shapes, Boolean operations, and edit history |
+| [`cadr-nurbs`](crates/cadr-nurbs) | NURBS curves, surfaces, knot insertion, and batched GPU tessellation |
+| [`cadr-constraints`](crates/cadr-constraints) | 2D and 3D geometric constraint solver with degrees-of-freedom diagnostics |
+| [`cadr-hlr`](crates/cadr-hlr) | 2D section cuts and hidden-line removal for technical drawings |
 
 ## Backends
 
-`cadr` compiles cleanly with `--no-default-features` for `wasm32` targets.
-
-| Runtime | Feature | `F64` | `F32` | Used by |
-| --- | --- | --- | --- | --- |
-| `CpuRuntime` | `default` (`rayon`) or `--no-default-features` | Yes | Yes | `cadr-nurbs`, `cadr-constraints` |
-| `CudaRuntime` | `cuda` | Yes | Yes | `cadr-nurbs`, `cadr-constraints` |
-| `WgpuRuntime` | `wgpu` | Rejected cleanly | Yes | `cadr-nurbs`, `cadr-constraints` |
+| Runtime | Feature | Precision | Notes |
+| --- | --- | --- | --- |
+| `CpuRuntime` | Default (`rayon`) or `--no-default-features` | `F64`, `F32` | Default backend; works on WebAssembly without `rayon` |
+| `CudaRuntime` | `cuda` | `F64`, `F32` | NVIDIA GPUs via `numr/cuda` |
+| `WgpuRuntime` | `wgpu` | `F32` | Vulkan, Metal, and DirectX 12 via `numr/wgpu` |
 
 ## Quick Start
 
 Requires Rust 1.95 or newer.
 
-Cut a centered window opening out of a wall solid with exact rational Booleans and check the resulting genus and evolution history:
+Cut a window opening out of a wall solid and check its topology:
 
 ```rust
 use cadr::brep::{boolean_solids, BooleanOp, BrepModel};
@@ -114,12 +88,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (result_model, result_solid, history) =
         boolean_solids(&wall_model, wall, &cut_model, window, BooleanOp::Difference)?;
     let report = result_model.check_manifold_and_euler(result_solid)?;
-    println!("genus={}, faces={}, history_entries={}", report.genus, report.faces, history.face_evolutions().len());
+    println!("genus={}, faces={}, tracked={}", report.genus, report.faces, history.face_evolutions().len());
     Ok(())
 }
 ```
 
-Project a solid into a 2D isometric drawing with analytic Hidden Line Removal:
+Generate a 2D isometric hidden-line drawing from a 3D solid:
 
 ```rust
 use cadr::brep::BrepModel;
@@ -145,8 +119,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 git clone https://github.com/ml-rust/cadr.git
 cd cadr
 cargo nextest run --workspace
-cargo nextest run --workspace --no-default-features
-cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## License

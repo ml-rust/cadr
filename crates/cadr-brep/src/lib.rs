@@ -1,9 +1,10 @@
-//! Non-manifold Radial-Edge B-Rep topology, analytic surfaces, Booleans, and evolution history.
+//! Non-manifold Radial-Edge B-Rep topology, analytic/NURBS surfaces, SSI, Booleans, and history.
 
 mod arena;
 mod boolean;
 mod error;
 mod history;
+mod ssi;
 mod surface;
 mod topology;
 
@@ -13,10 +14,18 @@ pub use error::BrepError;
 pub use history::{
     EdgeEvolution, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature, TopoTag,
 };
-pub use surface::{
-    Curve, LinePlaneIntersection, LineQuadricIntersection, PlaneCylinderIntersection,
-    PlanePlaneIntersection, PlaneSphereIntersection, Surface, SurfaceKind, intersect_line_cylinder,
-    intersect_line_plane, intersect_line_sphere, intersect_plane_cylinder, intersect_plane_plane,
-    intersect_plane_sphere,
+pub use ssi::{
+    ParameterDomain2d, SsiBranch, intersect_cylinder_cylinder, intersect_plane_cone,
+    intersect_sphere_cylinder, intersect_sphere_sphere, intersect_surfaces,
+    intersect_surfaces_bounded,
 };
-pub use topology::{BrepModel, CoEdge, Edge, Face, Loop, Shell, Solid, TopologyReport, Vertex};
+pub use surface::{
+    Curve, Curve2d, LinePlaneIntersection, LineQuadricIntersection, PlaneCylinderIntersection,
+    PlanePlaneIntersection, PlaneSphereIntersection, Surface, SurfaceDerivatives, SurfaceKind,
+    intersect_line_cylinder, intersect_line_plane, intersect_line_sphere, intersect_plane_cylinder,
+    intersect_plane_plane, intersect_plane_sphere,
+};
+pub use topology::{
+    BrepModel, CoEdge, Edge, Face, Loop, Shell, Solid, TopologyReport, Vertex, make_cone,
+    make_sphere, make_torus,
+};

@@ -1,4 +1,4 @@
-//! Rational B-spline (NURBS) curves: evaluation, derivatives, knot insertion, splitting, and arcs.
+//! Rational B-spline (NURBS) curves in 2D and 3D: evaluation, derivatives, refinement, splitting, and arcs.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -74,132 +74,46 @@ impl NurbsCurve {
 
     /// Evaluates the Cartesian point `C(u)` on the curve (Piegl & Tiller A4.1).
     pub fn eval(&self, u: f64) -> Result<[f64; 3], NurbsError> {
-        let span = find_span(self.ctrl_pts.len(), self.degree, u, &self.knots)?;
-        let basis = basis_funs(span, u, self.degree, &self.knots)?;
-        let mut cw = [0.0; 4];
-        let base = span - self.degree;
-        for (j, &n) in basis.iter().enumerate() {
-            let pt = self.ctrl_pts[base + j];
-            cw[0] += n * pt[0];
-            cw[1] += n * pt[1];
-            cw[2] += n * pt[2];
-            cw[3] += n * pt[3];
-        }
-        project_homogeneous(cw)
+        eval_rational_curve::<3, 4>(self.degree, &self.knots, &self.ctrl_pts, u)
     }
 
     /// Evaluates Cartesian derivatives `C^(0)(u), ..., C^(max_deriv)(u)` (Piegl & Tiller A4.2).
     pub fn eval_derivatives(&self, u: f64, max_deriv: usize) -> Result<Vec<[f64; 3]>, NurbsError> {
-        let span = find_span(self.ctrl_pts.len(), self.degree, u, &self.knots)?;
-        let ders = ders_basis_funs(span, u, self.degree, max_deriv, &self.knots)?;
-        let du = max_deriv.min(self.degree);
-        let base = span - self.degree;
-
-        let mut a_ders = vec![[0.0; 3]; max_deriv + 1];
-        let mut w_ders = vec![0.0; max_deriv + 1];
-        for k in 0..=du {
-            let mut a = [0.0; 3];
-            let mut w = 0.0;
-            for (j, &d) in ders[k].iter().enumerate() {
-                let pt = self.ctrl_pts[base + j];
-                a[0] += d * pt[0];
-                a[1] += d * pt[1];
-                a[2] += d * pt[2];
-                w += d * pt[3];
-            }
-            a_ders[k] = a;
-            w_ders[k] = w;
-        }
-
-        let w0 = w_ders[0];
-        if !w0.is_finite() || w0 <= 0.0 {
-            return Err(NurbsError::InvalidDefinition(format!(
-                "evaluated curve weight at u={u} is non-positive or non-finite ({w0})"
-            )));
-        }
-
-        let binom = binomial_table(max_deriv);
-        let mut ck = vec![[0.0; 3]; max_deriv + 1];
-        for k in 0..=max_deriv {
-            let mut v = a_ders[k];
-            for i in 1..=k {
-                let coeff = binom[k][i] * w_ders[i];
-                let prev = ck[k - i];
-                v[0] -= coeff * prev[0];
-                v[1] -= coeff * prev[1];
-                v[2] -= coeff * prev[2];
-            }
-            ck[k] = [v[0] / w0, v[1] / w0, v[2] / w0];
-        }
-
-        Ok(ck)
+        eval_rational_curve_ders::<3, 4>(self.degree, &self.knots, &self.ctrl_pts, u, max_deriv)
     }
 
     /// Inserts knot `u` `times` times using Boehm's algorithm on homogeneous coordinates (A5.1).
     pub fn insert_knot(&self, u: f64, times: usize) -> Result<Self, NurbsError> {
-        if times == 0 {
-            let (u_min, u_max) = self.domain();
-            check_domain_param(u, u_min, u_max, "u")?;
-            return Ok(self.clone());
-        }
-
-        let plan = KnotInsertionPlan::prepare(
-            self.degree,
-            &self.knots,
-            self.ctrl_pts.len(),
-            u,
-            times,
-            "u",
-        )?;
-        let mut new_ctrl = vec![[0.0; 4]; self.ctrl_pts.len() + times];
-        plan.apply_strided(&self.ctrl_pts, &mut new_ctrl, 1, 1, 0, 1, 0);
-
+        let data = insert_curve_knot(self.degree, &self.knots, &self.ctrl_pts, u, times)?;
         Ok(Self {
             degree: self.degree,
-            knots: plan.new_knots,
-            ctrl_pts: new_ctrl,
+            knots: data.knots,
+            ctrl_pts: data.ctrl_pts,
         })
     }
 
     /// Splits the curve into left `[u_min, u]` and right `[u, u_max]` clamped NURBS curves.
     pub fn split(&self, u: f64) -> Result<(Self, Self), NurbsError> {
-        let (u_min, u_max) = self.domain();
-        check_domain_param(u, u_min, u_max, "u")?;
-        if u == u_min || u == u_max {
-            return Err(NurbsError::InvalidDefinition(format!(
-                "cannot split curve at domain boundary u={u}"
-            )));
-        }
-
-        let span = find_span(self.ctrl_pts.len(), self.degree, u, &self.knots)?;
-        let mult = knot_multiplicity_at_span(&self.knots, span, u);
-        let needed = self.degree.saturating_sub(mult);
-        let refined_owned;
-        let refined = if needed > 0 {
-            refined_owned = self.insert_knot(u, needed)?;
-            &refined_owned
-        } else {
-            self
-        };
-
-        let ref_span = find_span(refined.ctrl_pts.len(), refined.degree, u, &refined.knots)?;
-        let split_ctrl_idx = ref_span - refined.degree;
-
-        let mut left_knots = Vec::with_capacity(ref_span + 2);
-        left_knots.extend_from_slice(&refined.knots[..=ref_span]);
-        left_knots.push(u);
-        let left_ctrl = refined.ctrl_pts[..=split_ctrl_idx].to_vec();
-
-        let right_knot_start = ref_span + 1 - refined.degree;
-        let mut right_knots = Vec::with_capacity(1 + refined.knots.len() - right_knot_start);
-        right_knots.push(u);
-        right_knots.extend_from_slice(&refined.knots[right_knot_start..]);
-        let right_ctrl = refined.ctrl_pts[split_ctrl_idx..].to_vec();
-
+        let (left, right) = split_curve_parts(self.degree, &self.knots, &self.ctrl_pts, u)?;
         Ok((
-            Self::new(refined.degree, left_knots, left_ctrl)?,
-            Self::new(refined.degree, right_knots, right_ctrl)?,
+            Self::new(self.degree, left.knots, left.ctrl_pts)?,
+            Self::new(self.degree, right.knots, right.ctrl_pts)?,
         ))
+    }
+
+    /// Reverses the curve parameterization over `[u_min, u_max]` so `C_rev(u) = C(u_min + u_max - u)`.
+    pub fn reverse(&self) -> Self {
+        let data = reverse_curve_parts(self.degree, &self.knots, &self.ctrl_pts);
+        Self {
+            degree: self.degree,
+            knots: data.knots,
+            ctrl_pts: data.ctrl_pts,
+        }
+    }
+
+    /// Returns the tight axis-aligned bounding box `(min, max)` of the Cartesian control polygon.
+    pub fn bounding_box(&self) -> ([f64; 3], [f64; 3]) {
+        control_polygon_aabb::<3, 4>(&self.ctrl_pts)
     }
 
     /// Constructs an exact rational quadratic circular arc using 1 to 4 segments (A7.1).
@@ -254,11 +168,342 @@ impl NurbsCurve {
     }
 }
 
+/// A clamped 2D rational NURBS curve in `(u, v)` parameter space (`[w*u, w*v, w]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NurbsCurve2d {
+    degree: usize,
+    knots: Vec<f64>,
+    ctrl_pts: Vec<[f64; 3]>,
+}
+
+impl NurbsCurve2d {
+    /// Creates a 2D NURBS curve from a clamped knot vector and homogeneous `[w*u, w*v, w]` points.
+    pub fn new(
+        degree: usize,
+        knots: Vec<f64>,
+        ctrl_pts: Vec<[f64; 3]>,
+    ) -> Result<Self, NurbsError> {
+        check_clamped_knots(&knots, degree, ctrl_pts.len())?;
+        check_homogeneous_pts(&ctrl_pts)?;
+        Ok(Self {
+            degree,
+            knots,
+            ctrl_pts,
+        })
+    }
+
+    /// Creates a 2D NURBS curve from Cartesian `(u, v)` control points and positive weights.
+    pub fn from_cartesian_weights(
+        degree: usize,
+        knots: Vec<f64>,
+        points: &[[f64; 2]],
+        weights: &[f64],
+    ) -> Result<Self, NurbsError> {
+        let ctrl_pts = to_homogeneous_pts::<2, 3>(points, weights)?;
+        Self::new(degree, knots, ctrl_pts)
+    }
+
+    /// Polynomial degree `p` of the curve.
+    pub fn degree(&self) -> usize {
+        self.degree
+    }
+
+    /// Clamped knot vector of length `num_control_points + degree + 1`.
+    pub fn knots(&self) -> &[f64] {
+        &self.knots
+    }
+
+    /// Homogeneous control points `[w * u, w * v, w]`.
+    pub fn control_points(&self) -> &[[f64; 3]] {
+        &self.ctrl_pts
+    }
+
+    /// Number of control points.
+    pub fn num_control_points(&self) -> usize {
+        self.ctrl_pts.len()
+    }
+
+    /// Parameter domain `(t_min, t_max)`.
+    pub fn domain(&self) -> (f64, f64) {
+        (self.knots[self.degree], self.knots[self.ctrl_pts.len()])
+    }
+
+    /// Evaluates the Cartesian 2D point `C(u)` on the curve (Piegl & Tiller A4.1).
+    pub fn eval(&self, u: f64) -> Result<[f64; 2], NurbsError> {
+        eval_rational_curve::<2, 3>(self.degree, &self.knots, &self.ctrl_pts, u)
+    }
+
+    /// Evaluates Cartesian 2D derivatives `C^(0)(u), ..., C^(max_deriv)(u)` (Piegl & Tiller A4.2).
+    pub fn eval_derivatives(&self, u: f64, max_deriv: usize) -> Result<Vec<[f64; 2]>, NurbsError> {
+        eval_rational_curve_ders::<2, 3>(self.degree, &self.knots, &self.ctrl_pts, u, max_deriv)
+    }
+
+    /// Inserts knot `u` `times` times using Boehm's algorithm on homogeneous coordinates (A5.1).
+    pub fn insert_knot(&self, u: f64, times: usize) -> Result<Self, NurbsError> {
+        let data = insert_curve_knot(self.degree, &self.knots, &self.ctrl_pts, u, times)?;
+        Ok(Self {
+            degree: self.degree,
+            knots: data.knots,
+            ctrl_pts: data.ctrl_pts,
+        })
+    }
+
+    /// Splits the curve into left `[t_min, u]` and right `[u, t_max]` clamped 2D NURBS curves.
+    pub fn split(&self, u: f64) -> Result<(Self, Self), NurbsError> {
+        let (left, right) = split_curve_parts(self.degree, &self.knots, &self.ctrl_pts, u)?;
+        Ok((
+            Self::new(self.degree, left.knots, left.ctrl_pts)?,
+            Self::new(self.degree, right.knots, right.ctrl_pts)?,
+        ))
+    }
+
+    /// Reverses the curve parameterization over `[t_min, t_max]` so `C_rev(t) = C(t_min + t_max - t)`.
+    pub fn reverse(&self) -> Self {
+        let data = reverse_curve_parts(self.degree, &self.knots, &self.ctrl_pts);
+        Self {
+            degree: self.degree,
+            knots: data.knots,
+            ctrl_pts: data.ctrl_pts,
+        }
+    }
+
+    /// Returns the tight axis-aligned bounding box `(min, max)` of the 2D control polygon.
+    pub fn bounding_box(&self) -> ([f64; 2], [f64; 2]) {
+        control_polygon_aabb::<2, 3>(&self.ctrl_pts)
+    }
+}
+
+pub(crate) struct CurveData<const H: usize> {
+    pub(crate) knots: Vec<f64>,
+    pub(crate) ctrl_pts: Vec<[f64; H]>,
+}
+
+fn eval_rational_curve<const D: usize, const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+    u: f64,
+) -> Result<[f64; D], NurbsError> {
+    let span = find_span(ctrl_pts.len(), degree, u, knots)?;
+    let basis = basis_funs(span, u, degree, knots)?;
+    let mut cw = [0.0; H];
+    let base = span - degree;
+    for (j, &n) in basis.iter().enumerate() {
+        let pt = ctrl_pts[base + j];
+        for h in 0..H {
+            cw[h] += n * pt[h];
+        }
+    }
+    project_homogeneous_arr::<D, H>(cw)
+}
+
+fn eval_rational_curve_ders<const D: usize, const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+    u: f64,
+    max_deriv: usize,
+) -> Result<Vec<[f64; D]>, NurbsError> {
+    debug_assert_eq!(H, D + 1);
+    let span = find_span(ctrl_pts.len(), degree, u, knots)?;
+    let ders = ders_basis_funs(span, u, degree, max_deriv, knots)?;
+    let du = max_deriv.min(degree);
+    let base = span - degree;
+
+    let mut a_ders = vec![[0.0; D]; max_deriv + 1];
+    let mut w_ders = vec![0.0; max_deriv + 1];
+    for k in 0..=du {
+        let mut a = [0.0; D];
+        let mut w = 0.0;
+        for (j, &d) in ders[k].iter().enumerate() {
+            let pt = ctrl_pts[base + j];
+            for dim in 0..D {
+                a[dim] += d * pt[dim];
+            }
+            w += d * pt[D];
+        }
+        a_ders[k] = a;
+        w_ders[k] = w;
+    }
+
+    let w0 = w_ders[0];
+    if !w0.is_finite() || w0 <= 0.0 {
+        return Err(NurbsError::InvalidDefinition(format!(
+            "evaluated curve weight at u={u} is non-positive or non-finite ({w0})"
+        )));
+    }
+
+    let binom = binomial_table(max_deriv);
+    let mut ck = vec![[0.0; D]; max_deriv + 1];
+    for k in 0..=max_deriv {
+        let mut v = a_ders[k];
+        for i in 1..=k {
+            let coeff = binom[k][i] * w_ders[i];
+            let prev = ck[k - i];
+            for dim in 0..D {
+                v[dim] -= coeff * prev[dim];
+            }
+        }
+        for dim in 0..D {
+            ck[k][dim] = v[dim] / w0;
+        }
+    }
+
+    Ok(ck)
+}
+
+fn insert_curve_knot<const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+    u: f64,
+    times: usize,
+) -> Result<CurveData<H>, NurbsError> {
+    if times == 0 {
+        let u_min = knots[degree];
+        let u_max = knots[ctrl_pts.len()];
+        check_domain_param(u, u_min, u_max, "u")?;
+        return Ok(CurveData {
+            knots: knots.to_vec(),
+            ctrl_pts: ctrl_pts.to_vec(),
+        });
+    }
+
+    let plan = KnotInsertionPlan::prepare(degree, knots, ctrl_pts.len(), u, times, "u")?;
+    let mut new_ctrl = vec![[0.0; H]; ctrl_pts.len() + times];
+    plan.apply_strided(ctrl_pts, &mut new_ctrl, 1, 1, 0, 1, 0);
+
+    Ok(CurveData {
+        knots: plan.new_knots,
+        ctrl_pts: new_ctrl,
+    })
+}
+
+pub(crate) fn split_clamped_knots(
+    knots: &[f64],
+    degree: usize,
+    ref_span: usize,
+    u: f64,
+) -> (Vec<f64>, Vec<f64>, usize) {
+    let split_ctrl_idx = ref_span - degree;
+
+    let mut left_knots = Vec::with_capacity(ref_span + 2);
+    left_knots.extend_from_slice(&knots[..=ref_span]);
+    left_knots.push(u);
+
+    let right_knot_start = ref_span + 1 - degree;
+    let mut right_knots = Vec::with_capacity(1 + knots.len() - right_knot_start);
+    right_knots.push(u);
+    right_knots.extend_from_slice(&knots[right_knot_start..]);
+
+    (left_knots, right_knots, split_ctrl_idx)
+}
+
+fn split_curve_parts<const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+    u: f64,
+) -> Result<(CurveData<H>, CurveData<H>), NurbsError> {
+    let u_min = knots[degree];
+    let u_max = knots[ctrl_pts.len()];
+    check_domain_param(u, u_min, u_max, "u")?;
+    if u == u_min || u == u_max {
+        return Err(NurbsError::InvalidDefinition(format!(
+            "cannot split curve at domain boundary u={u}"
+        )));
+    }
+
+    let span = find_span(ctrl_pts.len(), degree, u, knots)?;
+    let mult = knot_multiplicity_at_span(knots, span, u);
+    let needed = degree.saturating_sub(mult);
+    let refined = if needed > 0 {
+        insert_curve_knot(degree, knots, ctrl_pts, u, needed)?
+    } else {
+        CurveData {
+            knots: knots.to_vec(),
+            ctrl_pts: ctrl_pts.to_vec(),
+        }
+    };
+
+    let ref_span = find_span(refined.ctrl_pts.len(), degree, u, &refined.knots)?;
+    let (left_knots, right_knots, split_ctrl_idx) =
+        split_clamped_knots(&refined.knots, degree, ref_span, u);
+    let left_ctrl = refined.ctrl_pts[..=split_ctrl_idx].to_vec();
+    let right_ctrl = refined.ctrl_pts[split_ctrl_idx..].to_vec();
+
+    Ok((
+        CurveData {
+            knots: left_knots,
+            ctrl_pts: left_ctrl,
+        },
+        CurveData {
+            knots: right_knots,
+            ctrl_pts: right_ctrl,
+        },
+    ))
+}
+
+fn reverse_curve_parts<const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+) -> CurveData<H> {
+    let n_ctrl = ctrl_pts.len();
+    let a = knots[degree];
+    let b = knots[n_ctrl];
+    let m = knots.len() - 1;
+    let mut rev_knots = vec![0.0; knots.len()];
+    rev_knots[..=degree].fill(a);
+    rev_knots[n_ctrl..].fill(b);
+    let opposite_sign = a.signum() != b.signum();
+    for j in (degree + 1)..n_ctrl {
+        let orig = knots[m - j];
+        let mapped = if opposite_sign {
+            (a + b) - orig
+        } else {
+            a + (b - orig)
+        };
+        rev_knots[j] = mapped.clamp(a, b);
+    }
+    let mut rev_ctrl = ctrl_pts.to_vec();
+    rev_ctrl.reverse();
+    CurveData {
+        knots: rev_knots,
+        ctrl_pts: rev_ctrl,
+    }
+}
+
+pub(crate) fn control_polygon_aabb<const D: usize, const H: usize>(
+    ctrl_pts: &[[f64; H]],
+) -> ([f64; D], [f64; D]) {
+    debug_assert_eq!(H, D + 1);
+    let Some((first, rest)) = ctrl_pts.split_first() else {
+        return ([0.0; D], [0.0; D]);
+    };
+    let mut min_pt = [0.0; D];
+    let mut max_pt = [0.0; D];
+    for d in 0..D {
+        let v = first[d] / first[D];
+        min_pt[d] = v;
+        max_pt[d] = v;
+    }
+    for pt in rest {
+        let w = pt[D];
+        for d in 0..D {
+            let v = pt[d] / w;
+            min_pt[d] = min_pt[d].min(v);
+            max_pt[d] = max_pt[d].max(v);
+        }
+    }
+    (min_pt, max_pt)
+}
+
 /// Counts existing multiplicity of `u` ending at `span`.
 pub(crate) fn knot_multiplicity_at_span(knots: &[f64], span: usize, u: f64) -> usize {
     let mut s = 0usize;
     let mut idx = span;
-    while knots[idx] == u {
+    while knots.get(idx).is_some_and(|&k| k == u) {
         s += 1;
         if idx == 0 {
             break;
@@ -327,10 +572,10 @@ impl<'a> KnotInsertionPlan<'a> {
 
     /// Applies Boehm knot insertion (A5.1) uniformly across `num_lines` strided control lines.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_strided(
+    pub(crate) fn apply_strided<const H: usize>(
         &self,
-        src: &[[f64; 4]],
-        dst: &mut [[f64; 4]],
+        src: &[[f64; H]],
+        dst: &mut [[f64; H]],
         num_lines: usize,
         src_elem_stride: usize,
         src_line_stride: usize,
@@ -342,7 +587,7 @@ impl<'a> KnotInsertionPlan<'a> {
         let k = self.span;
         let s = self.mult;
         let n = self.num_ctrl - 1;
-        let mut rw = vec![[0.0; 4]; p - s + 1];
+        let mut rw = vec![[0.0; H]; p - s + 1];
 
         for line in 0..num_lines {
             let src_base = line * src_line_stride;
@@ -364,7 +609,7 @@ impl<'a> KnotInsertionPlan<'a> {
                 for i in 0..=(p - j - s) {
                     let denom = self.knots[i + k + 1] - self.knots[left_idx + i];
                     let alpha = (self.u - self.knots[left_idx + i]) / denom;
-                    rw[i] = lerp4(rw[i], rw[i + 1], alpha);
+                    rw[i] = lerp_arr(rw[i], rw[i + 1], alpha);
                 }
                 dst[dst_base + left_idx * dst_elem_stride] = rw[0];
                 dst[dst_base + (k + r - j - s) * dst_elem_stride] = rw[p - j - s];
@@ -411,27 +656,35 @@ pub(crate) fn quadratic_arc_layout(sweep: f64) -> Result<(usize, f64, f64, Vec<f
     Ok((narcs, dtheta, wm, knots))
 }
 
-pub(crate) fn check_homogeneous_ctrl_pts(ctrl_pts: &[[f64; 4]]) -> Result<(), NurbsError> {
+pub(crate) fn check_homogeneous_pts<const H: usize>(
+    ctrl_pts: &[[f64; H]],
+) -> Result<(), NurbsError> {
+    let w_idx = H - 1;
     for (idx, pt) in ctrl_pts.iter().enumerate() {
         if !pt.iter().all(|v| v.is_finite()) {
             return Err(NurbsError::InvalidDefinition(format!(
                 "control point [{idx}] contains non-finite coordinate"
             )));
         }
-        if pt[3] <= 0.0 {
+        if pt[w_idx] <= 0.0 {
             return Err(NurbsError::InvalidDefinition(format!(
                 "control point [{idx}] weight must be strictly positive, got {}",
-                pt[3]
+                pt[w_idx]
             )));
         }
     }
     Ok(())
 }
 
-pub(crate) fn to_homogeneous(
-    points: &[[f64; 3]],
+pub(crate) fn check_homogeneous_ctrl_pts(ctrl_pts: &[[f64; 4]]) -> Result<(), NurbsError> {
+    check_homogeneous_pts(ctrl_pts)
+}
+
+pub(crate) fn to_homogeneous_pts<const D: usize, const H: usize>(
+    points: &[[f64; D]],
     weights: &[f64],
-) -> Result<Vec<[f64; 4]>, NurbsError> {
+) -> Result<Vec<[f64; H]>, NurbsError> {
+    debug_assert_eq!(H, D + 1);
     if points.len() != weights.len() {
         return Err(NurbsError::InvalidDefinition(format!(
             "control point count {} does not match weight count {}",
@@ -451,30 +704,90 @@ pub(crate) fn to_homogeneous(
                 "control point [{idx}] weight must be finite and positive, got {w}"
             )));
         }
-        ctrl_pts.push([pt[0] * w, pt[1] * w, pt[2] * w, w]);
+        let mut h = [0.0; H];
+        for d in 0..D {
+            h[d] = pt[d] * w;
+        }
+        h[D] = w;
+        ctrl_pts.push(h);
     }
     Ok(ctrl_pts)
 }
 
-pub(crate) fn project_homogeneous(cw: [f64; 4]) -> Result<[f64; 3], NurbsError> {
-    let w = cw[3];
+pub(crate) fn to_homogeneous(
+    points: &[[f64; 3]],
+    weights: &[f64],
+) -> Result<Vec<[f64; 4]>, NurbsError> {
+    to_homogeneous_pts::<3, 4>(points, weights)
+}
+
+pub(crate) fn project_homogeneous_arr<const D: usize, const H: usize>(
+    cw: [f64; H],
+) -> Result<[f64; D], NurbsError> {
+    debug_assert_eq!(H, D + 1);
+    let w = cw[D];
     if !w.is_finite() || w <= 0.0 {
         return Err(NurbsError::InvalidDefinition(format!(
             "evaluated homogeneous weight is non-positive or non-finite ({w})"
         )));
     }
-    Ok([cw[0] / w, cw[1] / w, cw[2] / w])
+    let mut out = [0.0; D];
+    for d in 0..D {
+        out[d] = cw[d] / w;
+    }
+    Ok(out)
+}
+
+pub(crate) fn project_homogeneous(cw: [f64; 4]) -> Result<[f64; 3], NurbsError> {
+    project_homogeneous_arr::<3, 4>(cw)
 }
 
 #[inline]
-fn lerp4(a: [f64; 4], b: [f64; 4], alpha: f64) -> [f64; 4] {
+fn lerp_arr<const H: usize>(a: [f64; H], b: [f64; H], alpha: f64) -> [f64; H] {
     let beta = 1.0 - alpha;
-    [
-        beta * a[0] + alpha * b[0],
-        beta * a[1] + alpha * b[1],
-        beta * a[2] + alpha * b[2],
-        beta * a[3] + alpha * b[3],
-    ]
+    let mut out = [0.0; H];
+    for d in 0..H {
+        out[d] = beta * a[d] + alpha * b[d];
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn sub_arr<const D: usize>(a: [f64; D], b: [f64; D]) -> [f64; D] {
+    let mut out = [0.0; D];
+    for d in 0..D {
+        out[d] = a[d] - b[d];
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn dot_arr<const D: usize>(a: [f64; D], b: [f64; D]) -> f64 {
+    let mut sum = 0.0;
+    for d in 0..D {
+        sum += a[d] * b[d];
+    }
+    sum
+}
+
+#[inline]
+pub(crate) fn norm_sq_arr<const D: usize>(a: [f64; D]) -> f64 {
+    dot_arr(a, a)
+}
+
+#[inline]
+pub(crate) fn norm_arr<const D: usize>(a: [f64; D]) -> f64 {
+    norm_sq_arr(a).sqrt()
+}
+
+pub(crate) fn check_finite_arr<const D: usize>(v: [f64; D], label: &str) -> Result<(), NurbsError> {
+    if v.iter().all(|c| c.is_finite()) {
+        Ok(())
+    } else {
+        Err(NurbsError::InvalidDefinition(format!(
+            "{label} contains non-finite coordinates"
+        )))
+    }
 }
 
 #[inline]
@@ -517,13 +830,7 @@ pub(crate) fn norm3(a: [f64; 3]) -> f64 {
 }
 
 pub(crate) fn check_finite3(v: [f64; 3], label: &str) -> Result<(), NurbsError> {
-    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-        Ok(())
-    } else {
-        Err(NurbsError::InvalidDefinition(format!(
-            "{label} contains non-finite coordinates"
-        )))
-    }
+    check_finite_arr(v, label)
 }
 
 pub(crate) fn normalize3(v: [f64; 3], label: &str) -> Result<[f64; 3], NurbsError> {
@@ -552,7 +859,7 @@ pub(crate) fn orthonormal_axes(
 mod tests {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{NurbsCurve, cross3, dot3, norm3, scale3, sub3};
+    use super::{NurbsCurve, NurbsCurve2d, cross3, dot3, norm3, scale3, sub3};
     use crate::error::NurbsError;
 
     #[test]
@@ -664,6 +971,100 @@ mod tests {
         assert!(matches!(
             arc.split(1.2),
             Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_and_bounding_box_preserve_curve_geometry() -> Result<(), NurbsError> {
+        let arc = NurbsCurve::circle_arc(
+            [1.0, -2.0, 0.5],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.5],
+            2.5,
+            0.2,
+            1.4 * PI,
+        )?;
+        let (left, _) = arc.split(0.65)?;
+        let rev = left.reverse();
+        assert_eq!(rev.domain(), left.domain());
+
+        let (u_min, u_max) = left.domain();
+        for i in 0..=24 {
+            let u = u_min + (u_max - u_min) * ((i as f64) / 24.0);
+            let p_fwd = left.eval_derivatives(u, 2)?;
+            let p_rev = rev.eval_derivatives(u_min + u_max - u, 2)?;
+            assert!(norm3(sub3(p_fwd[0], p_rev[0])) < 1e-13);
+            assert!(norm3(sub3(p_fwd[1], scale3(p_rev[1], -1.0))) < 1e-12);
+            assert!(norm3(sub3(p_fwd[2], p_rev[2])) < 1e-12);
+        }
+
+        let (bb_min, bb_max) = arc.bounding_box();
+        for i in 0..=40 {
+            let u = (i as f64) / 40.0;
+            let p = arc.eval(u)?;
+            for d in 0..3 {
+                assert!(p[d] >= bb_min[d] - 1e-14 && p[d] <= bb_max[d] + 1e-14);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn curve_2d_eval_derivatives_split_reverse_and_aabb() -> Result<(), NurbsError> {
+        let w = (0.5 * FRAC_PI_2).cos();
+        let r = 3.0;
+        let qcircle = NurbsCurve2d::from_cartesian_weights(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[[r, 0.0], [r, r], [0.0, r]],
+            &[1.0, w, 1.0],
+        )?;
+
+        assert_eq!(qcircle.domain(), (0.0, 1.0));
+        let (bb_min, bb_max) = qcircle.bounding_box();
+        assert_eq!(bb_min, [0.0, 0.0]);
+        assert_eq!(bb_max, [r, r]);
+
+        for i in 0..=20 {
+            let u = (i as f64) / 20.0;
+            let ders = qcircle.eval_derivatives(u, 2)?;
+            let rad = ders[0][0].hypot(ders[0][1]);
+            assert!((rad - r).abs() < 1e-13);
+            assert!((ders[0][0] * ders[1][0] + ders[0][1] * ders[1][1]).abs() < 1e-13);
+            let radial_d2 = ders[0][0] * ders[2][0]
+                + ders[0][1] * ders[2][1]
+                + ders[1][0] * ders[1][0]
+                + ders[1][1] * ders[1][1];
+            assert!(radial_d2.abs() < 1e-12);
+        }
+
+        let (left, right) = qcircle.split(0.35)?;
+        assert_eq!(left.domain(), (0.0, 0.35));
+        assert_eq!(right.domain(), (0.35, 1.0));
+        for i in 0..=16 {
+            let ul = 0.35 * (i as f64) / 16.0;
+            let ur = 0.35 + 0.65 * (i as f64) / 16.0;
+            let pl = left.eval(ul)?;
+            let pr = right.eval(ur)?;
+            let el = qcircle.eval(ul)?;
+            let er = qcircle.eval(ur)?;
+            assert!((pl[0] - el[0]).hypot(pl[1] - el[1]) < 1e-13);
+            assert!((pr[0] - er[0]).hypot(pr[1] - er[1]) < 1e-13);
+        }
+
+        let rev = left.reverse();
+        assert_eq!(rev.domain(), (0.0, 0.35));
+        for i in 0..=16 {
+            let u = 0.35 * (i as f64) / 16.0;
+            let p1 = left.eval(u)?;
+            let p2 = rev.eval(0.35 - u)?;
+            assert!((p1[0] - p2[0]).hypot(p1[1] - p2[1]) < 1e-13);
+        }
+
+        assert!(matches!(
+            qcircle.eval(1.1),
+            Err(NurbsError::ParameterOutOfDomain { param: "u", .. })
         ));
         Ok(())
     }

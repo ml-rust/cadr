@@ -2,6 +2,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use cadr_nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr_predicates::{ExactPlane, ExactRational};
 
 use crate::error::BrepError;
@@ -50,6 +51,16 @@ pub(crate) fn norm_sq3(a: [f64; 3]) -> f64 {
 #[inline]
 pub(crate) fn norm3(a: [f64; 3]) -> f64 {
     norm_sq3(a).sqrt()
+}
+
+pub(crate) fn check_finite2(v: [f64; 2], label: &str) -> Result<(), BrepError> {
+    if v[0].is_finite() && v[1].is_finite() {
+        Ok(())
+    } else {
+        Err(BrepError::DegenerateTopology(format!(
+            "{label} has non-finite coordinates"
+        )))
+    }
 }
 
 pub(crate) fn check_finite3(v: [f64; 3], label: &str) -> Result<(), BrepError> {
@@ -152,6 +163,8 @@ pub enum Curve {
         /// Semi-minor radius (`> 0`).
         minor_radius: f64,
     },
+    /// Clamped 3D rational B-spline (NURBS) curve.
+    Nurbs(NurbsCurve),
 }
 
 impl Curve {
@@ -227,6 +240,12 @@ impl Curve {
         })
     }
 
+    /// Wraps a [`NurbsCurve`] as [`Curve::Nurbs`].
+    #[inline]
+    pub const fn nurbs(curve: NurbsCurve) -> Self {
+        Self::Nurbs(curve)
+    }
+
     /// Evaluates the 3D point on the curve at parameter `t`.
     pub fn eval(&self, t: f64) -> [f64; 3] {
         match self {
@@ -259,6 +278,24 @@ impl Curve {
                     ),
                 )
             }
+            Self::Nurbs(nc) => nc.eval(t).unwrap_or([f64::NAN; 3]),
+        }
+    }
+
+    /// Evaluates the 3D point on the curve at parameter `t`, checking finiteness and domain.
+    pub fn try_eval(&self, t: f64) -> Result<[f64; 3], BrepError> {
+        if !t.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "curve parameter t must be finite, got {t}"
+            )));
+        }
+        match self {
+            Self::Nurbs(nc) => Ok(nc.eval(t)?),
+            _ => {
+                let p = self.eval(t);
+                check_finite3(p, "evaluated curve point")?;
+                Ok(p)
+            }
         }
     }
 
@@ -290,12 +327,38 @@ impl Curve {
                     scale3(minor_dir, *minor_radius * c),
                 )
             }
+            Self::Nurbs(nc) => match nc.eval_derivatives(t, 1) {
+                Ok(d) => d.get(1).copied().unwrap_or([f64::NAN; 3]),
+                Err(_) => [f64::NAN; 3],
+            },
+        }
+    }
+
+    /// Evaluates the first parametric derivative `dC/dt` at `t`, checking finiteness and domain.
+    pub fn try_derivative(&self, t: f64) -> Result<[f64; 3], BrepError> {
+        if !t.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "curve parameter t must be finite, got {t}"
+            )));
+        }
+        match self {
+            Self::Nurbs(nc) => {
+                let ders = nc.eval_derivatives(t, 1)?;
+                ders.get(1).copied().ok_or_else(|| {
+                    BrepError::Nurbs("missing first derivative from NurbsCurve".to_string())
+                })
+            }
+            _ => {
+                let d = self.derivative(t);
+                check_finite3(d, "evaluated curve derivative")?;
+                Ok(d)
+            }
         }
     }
 
     /// Evaluates the unit tangent vector along the curve at parameter `t`.
     pub fn tangent(&self, t: f64) -> Result<[f64; 3], BrepError> {
-        normalize3(self.derivative(t), "curve tangent")
+        normalize3(self.try_derivative(t)?, "curve tangent")
     }
 
     /// Projects a 3D `point` onto the curve, returning `(parameter, closest_point)`.
@@ -338,6 +401,120 @@ impl Curve {
                 let y = dot3(rel, minor_dir);
                 let t = project_point_to_ellipse_2d(x, y, *major_radius, *minor_radius);
                 Ok((t, self.eval(t)))
+            }
+            Self::Nurbs(nc) => {
+                let (t, q, _) = nc.project_point(point, 1e-13)?;
+                Ok((t, q))
+            }
+        }
+    }
+}
+
+/// 2D parametric curve in surface `(u, v)` parameter space (`pcurve`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Curve2d {
+    /// 2D parametric line `origin + t * dir`.
+    Line {
+        /// Base `(u, v)` point at `t = 0`.
+        origin: [f64; 2],
+        /// Direction vector in `(u, v)` space.
+        dir: [f64; 2],
+    },
+    /// 2D circle `center + radius * (cos(t), sin(t))`.
+    Circle {
+        /// Circle center in `(u, v)` space.
+        center: [f64; 2],
+        /// Circle radius (`> 0`).
+        radius: f64,
+    },
+    /// Clamped 2D rational B-spline (NURBS) curve.
+    Nurbs(NurbsCurve2d),
+}
+
+impl Curve2d {
+    /// Constructs a validated [`Curve2d::Line`] preserving `dir` scaling.
+    pub fn line(origin: [f64; 2], dir: [f64; 2]) -> Result<Self, BrepError> {
+        check_finite2(origin, "2D line origin")?;
+        check_finite2(dir, "2D line direction")?;
+        let len = dir[0].hypot(dir[1]);
+        if !len.is_finite() || len == 0.0 {
+            return Err(BrepError::DegenerateTopology(
+                "2D line direction has zero length".to_string(),
+            ));
+        }
+        Ok(Self::Line { origin, dir })
+    }
+
+    /// Constructs a validated [`Curve2d::Circle`].
+    pub fn circle(center: [f64; 2], radius: f64) -> Result<Self, BrepError> {
+        check_finite2(center, "2D circle center")?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "2D circle radius must be finite and positive, got {radius}"
+            )));
+        }
+        Ok(Self::Circle { center, radius })
+    }
+
+    /// Wraps a [`NurbsCurve2d`] as [`Curve2d::Nurbs`].
+    #[inline]
+    pub const fn nurbs(curve: NurbsCurve2d) -> Self {
+        Self::Nurbs(curve)
+    }
+
+    /// Evaluates the 2D `(u, v)` parameter point at parameter `t`.
+    pub fn eval(&self, t: f64) -> Result<[f64; 2], BrepError> {
+        if !t.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "2D curve parameter t must be finite, got {t}"
+            )));
+        }
+        match self {
+            Self::Line { origin, dir } => {
+                check_finite2(*origin, "2D line origin")?;
+                check_finite2(*dir, "2D line direction")?;
+                Ok([origin[0] + t * dir[0], origin[1] + t * dir[1]])
+            }
+            Self::Circle { center, radius } => {
+                check_finite2(*center, "2D circle center")?;
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "2D circle radius must be finite and positive, got {radius}"
+                    )));
+                }
+                let (s, c) = t.sin_cos();
+                Ok([center[0] + radius * c, center[1] + radius * s])
+            }
+            Self::Nurbs(nc) => Ok(nc.eval(t)?),
+        }
+    }
+
+    /// Evaluates the first parametric derivative `(du/dt, dv/dt)` at parameter `t`.
+    pub fn eval_derivative(&self, t: f64) -> Result<[f64; 2], BrepError> {
+        if !t.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "2D curve parameter t must be finite, got {t}"
+            )));
+        }
+        match self {
+            Self::Line { dir, .. } => {
+                check_finite2(*dir, "2D line direction")?;
+                Ok(*dir)
+            }
+            Self::Circle { radius, .. } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "2D circle radius must be finite and positive, got {radius}"
+                    )));
+                }
+                let (s, c) = t.sin_cos();
+                Ok([-radius * s, radius * c])
+            }
+            Self::Nurbs(nc) => {
+                let ders = nc.eval_derivatives(t, 1)?;
+                ders.get(1).copied().ok_or_else(|| {
+                    BrepError::Nurbs("missing first derivative from NurbsCurve2d".to_string())
+                })
             }
         }
     }
@@ -411,7 +588,7 @@ fn project_point_to_ellipse_2d(x: f64, y: f64, a: f64, b: f64) -> f64 {
     (cy / b).atan2(cx / a).rem_euclid(TAU)
 }
 
-/// Classification tag for analytic [`Surface`] variants.
+/// Classification tag for [`Surface`] variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SurfaceKind {
     /// Planar surface.
@@ -424,9 +601,28 @@ pub enum SurfaceKind {
     Sphere,
     /// Toroidal surface.
     Torus,
+    /// Clamped rational B-spline (NURBS) surface.
+    Nurbs,
 }
 
-/// Analytic 3D surface primitives.
+/// Surface position and partial derivatives up to second order at `(u, v)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceDerivatives {
+    /// Surface point `S(u, v)`.
+    pub p: [f64; 3],
+    /// First partial derivative `dS/du`.
+    pub du: [f64; 3],
+    /// First partial derivative `dS/dv`.
+    pub dv: [f64; 3],
+    /// Second partial derivative `d^2 S / du^2`.
+    pub duu: [f64; 3],
+    /// Mixed second partial derivative `d^2 S / du dv`.
+    pub duv: [f64; 3],
+    /// Second partial derivative `d^2 S / dv^2`.
+    pub dvv: [f64; 3],
+}
+
+/// Analytic and NURBS 3D surface primitives.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Surface {
     /// Infinite plane `origin + u * u_axis + v * v_axis`.
@@ -486,6 +682,8 @@ pub enum Surface {
         /// Minor tube radius (`> 0`).
         minor_radius: f64,
     },
+    /// Clamped 3D rational B-spline (NURBS) surface.
+    Nurbs(NurbsSurface),
 }
 
 impl Surface {
@@ -617,6 +815,12 @@ impl Surface {
         })
     }
 
+    /// Wraps a [`NurbsSurface`] as [`Surface::Nurbs`].
+    #[inline]
+    pub const fn nurbs(surface: NurbsSurface) -> Self {
+        Self::Nurbs(surface)
+    }
+
     /// Returns the [`SurfaceKind`] tag of this surface.
     #[inline]
     pub const fn kind(&self) -> SurfaceKind {
@@ -626,6 +830,7 @@ impl Surface {
             Self::Cone { .. } => SurfaceKind::Cone,
             Self::Sphere { .. } => SurfaceKind::Sphere,
             Self::Torus { .. } => SurfaceKind::Torus,
+            Self::Nurbs(_) => SurfaceKind::Nurbs,
         }
     }
 
@@ -692,6 +897,38 @@ impl Surface {
                     add3(scale3(radial, r_ring), scale3(*axis, *minor_radius * sv)),
                 )
             }
+            Self::Nurbs(ns) => ns.eval(u, v).unwrap_or([f64::NAN; 3]),
+        }
+    }
+
+    /// Evaluates the 3D surface point at `(u, v)`, checking finiteness and NURBS domain bounds.
+    pub fn try_eval(&self, u: f64, v: f64) -> Result<[f64; 3], BrepError> {
+        if !u.is_finite() || !v.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "surface parameters ({u}, {v}) must be finite"
+            )));
+        }
+        match self {
+            Self::Nurbs(ns) => {
+                let (u_min, u_max) = ns.domain_u();
+                let (v_min, v_max) = ns.domain_v();
+                let u_clamped = if u >= u_min - 1e-12 && u <= u_max + 1e-12 {
+                    u.clamp(u_min, u_max)
+                } else {
+                    u
+                };
+                let v_clamped = if v >= v_min - 1e-12 && v <= v_max + 1e-12 {
+                    v.clamp(v_min, v_max)
+                } else {
+                    v
+                };
+                Ok(ns.eval(u_clamped, v_clamped)?)
+            }
+            _ => {
+                let p = self.eval(u, v);
+                check_finite3(p, "evaluated surface point")?;
+                Ok(p)
+            }
         }
     }
 
@@ -724,6 +961,253 @@ impl Surface {
                 let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
                 add3(scale3(radial, cv), scale3(*axis, sv))
             }
+            Self::Nurbs(ns) => ns.normal(u, v).unwrap_or([f64::NAN; 3]),
+        }
+    }
+
+    /// Evaluates the unit surface normal at `(u, v)`, returning an error if degenerate or out of domain.
+    pub fn try_normal(&self, u: f64, v: f64) -> Result<[f64; 3], BrepError> {
+        if !u.is_finite() || !v.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "surface parameters ({u}, {v}) must be finite"
+            )));
+        }
+        match self {
+            Self::Nurbs(ns) => Ok(ns.normal(u, v)?),
+            _ => normalize3(self.normal(u, v), "surface normal"),
+        }
+    }
+
+    /// Evaluates surface position and partial derivatives up to second order at `(u, v)`.
+    pub fn derivatives(&self, u: f64, v: f64) -> Result<SurfaceDerivatives, BrepError> {
+        if !u.is_finite() || !v.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "surface parameters ({u}, {v}) must be finite"
+            )));
+        }
+        match self {
+            Self::Plane {
+                origin,
+                u_axis,
+                v_axis,
+                ..
+            } => Ok(SurfaceDerivatives {
+                p: add3(*origin, add3(scale3(*u_axis, u), scale3(*v_axis, v))),
+                du: *u_axis,
+                dv: *v_axis,
+                duu: [0.0, 0.0, 0.0],
+                duv: [0.0, 0.0, 0.0],
+                dvv: [0.0, 0.0, 0.0],
+            }),
+            Self::Cylinder {
+                origin,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let tang_u = add3(scale3(*ref_dir, -su), scale3(v_dir, cu));
+                Ok(SurfaceDerivatives {
+                    p: add3(*origin, add3(scale3(radial, *radius), scale3(*axis, v))),
+                    du: scale3(tang_u, *radius),
+                    dv: *axis,
+                    duu: scale3(radial, -(*radius)),
+                    duv: [0.0, 0.0, 0.0],
+                    dvv: [0.0, 0.0, 0.0],
+                })
+            }
+            Self::Cone {
+                apex,
+                axis,
+                ref_dir,
+                half_angle,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sa, ca) = half_angle.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let tang_u = add3(scale3(*ref_dir, -su), scale3(v_dir, cu));
+                let dir = add3(scale3(*axis, ca), scale3(radial, sa));
+                Ok(SurfaceDerivatives {
+                    p: add3(*apex, scale3(dir, v)),
+                    du: scale3(tang_u, v * sa),
+                    dv: dir,
+                    duu: scale3(radial, -(v * sa)),
+                    duv: scale3(tang_u, sa),
+                    dvv: [0.0, 0.0, 0.0],
+                })
+            }
+            Self::Sphere {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let tang_u = add3(scale3(*ref_dir, -su), scale3(v_dir, cu));
+                let unit = add3(scale3(radial, cv), scale3(*axis, sv));
+                let d_unit_dv = sub3(scale3(*axis, cv), scale3(radial, sv));
+                Ok(SurfaceDerivatives {
+                    p: add3(*center, scale3(unit, *radius)),
+                    du: scale3(tang_u, *radius * cv),
+                    dv: scale3(d_unit_dv, *radius),
+                    duu: scale3(radial, -(*radius * cv)),
+                    duv: scale3(tang_u, -(*radius * sv)),
+                    dvv: scale3(unit, -(*radius)),
+                })
+            }
+            Self::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let v_dir = cross3(*axis, *ref_dir);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
+                let tang_u = add3(scale3(*ref_dir, -su), scale3(v_dir, cu));
+                let r_ring = *major_radius + *minor_radius * cv;
+                Ok(SurfaceDerivatives {
+                    p: add3(
+                        *center,
+                        add3(scale3(radial, r_ring), scale3(*axis, *minor_radius * sv)),
+                    ),
+                    du: scale3(tang_u, r_ring),
+                    dv: add3(
+                        scale3(radial, -(*minor_radius * sv)),
+                        scale3(*axis, *minor_radius * cv),
+                    ),
+                    duu: scale3(radial, -r_ring),
+                    duv: scale3(tang_u, -(*minor_radius * sv)),
+                    dvv: add3(
+                        scale3(radial, -(*minor_radius * cv)),
+                        scale3(*axis, -(*minor_radius * sv)),
+                    ),
+                })
+            }
+            Self::Nurbs(ns) => {
+                let skl = ns.eval_derivatives(u, v, 2)?;
+                Ok(SurfaceDerivatives {
+                    p: skl[0][0],
+                    du: skl[1][0],
+                    dv: skl[0][1],
+                    duu: skl[2][0],
+                    duv: skl[1][1],
+                    dvv: skl[0][2],
+                })
+            }
+        }
+    }
+
+    /// Offsets this surface along its outward normal by `distance`.
+    pub fn offset(&self, distance: f64) -> Result<Self, BrepError> {
+        if !distance.is_finite() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "surface offset distance must be finite, got {distance}"
+            )));
+        }
+        if distance == 0.0 {
+            return Ok(self.clone());
+        }
+        match self {
+            Self::Plane {
+                origin,
+                normal,
+                u_axis,
+                v_axis,
+            } => {
+                let shifted = add3(*origin, scale3(*normal, distance));
+                check_finite3(shifted, "offset plane origin")?;
+                Ok(Self::Plane {
+                    origin: shifted,
+                    normal: *normal,
+                    u_axis: *u_axis,
+                    v_axis: *v_axis,
+                })
+            }
+            Self::Cylinder {
+                origin,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let new_r = *radius + distance;
+                if !new_r.is_finite() || new_r <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "offset cylinder radius must stay positive, got {new_r}"
+                    )));
+                }
+                Ok(Self::Cylinder {
+                    origin: *origin,
+                    axis: *axis,
+                    ref_dir: *ref_dir,
+                    radius: new_r,
+                })
+            }
+            Self::Cone {
+                apex,
+                axis,
+                ref_dir,
+                half_angle,
+            } => {
+                // Moving apex along -axis by d/sin(alpha) shifts every positive ruling along N by +d.
+                let new_apex = sub3(*apex, scale3(*axis, distance / half_angle.sin()));
+                check_finite3(new_apex, "offset cone apex")?;
+                Ok(Self::Cone {
+                    apex: new_apex,
+                    axis: *axis,
+                    ref_dir: *ref_dir,
+                    half_angle: *half_angle,
+                })
+            }
+            Self::Sphere {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let new_r = *radius + distance;
+                if !new_r.is_finite() || new_r <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "offset sphere radius must stay positive, got {new_r}"
+                    )));
+                }
+                Ok(Self::Sphere {
+                    center: *center,
+                    axis: *axis,
+                    ref_dir: *ref_dir,
+                    radius: new_r,
+                })
+            }
+            Self::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let new_r = *minor_radius + distance;
+                if !new_r.is_finite() || new_r <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "offset torus minor_radius must stay positive, got {new_r}"
+                    )));
+                }
+                Ok(Self::Torus {
+                    center: *center,
+                    axis: *axis,
+                    ref_dir: *ref_dir,
+                    major_radius: *major_radius,
+                    minor_radius: new_r,
+                })
+            }
+            Self::Nurbs(ns) => offset_nurbs_surface(ns, distance),
         }
     }
 
@@ -804,6 +1288,10 @@ impl Surface {
                 let v = z.atan2(rho - *major_radius).rem_euclid(TAU);
                 Ok((u, v))
             }
+            Self::Nurbs(ns) => {
+                let (u, v, _, _) = ns.uv_project(point, 1e-13)?;
+                Ok((u, v))
+            }
         }
     }
 
@@ -831,6 +1319,64 @@ impl Surface {
             ))),
         }
     }
+}
+
+fn offset_nurbs_surface(ns: &NurbsSurface, distance: f64) -> Result<Surface, BrepError> {
+    let (u_min, u_max) = ns.domain_u();
+    let (v_min, v_max) = ns.domain_v();
+    let nu = (ns.num_u() * 3).clamp(13, 25);
+    let nv = (ns.num_v() * 3).clamp(13, 25);
+    let du_eps = 1e-5 * (u_max - u_min);
+    let dv_eps = 1e-5 * (v_max - v_min);
+
+    let mut grid = Vec::with_capacity(nu);
+    for iu in 0..nu {
+        let u = u_min + (u_max - u_min) * ((iu as f64) / ((nu - 1) as f64));
+        let mut row = Vec::with_capacity(nv);
+        for iv in 0..nv {
+            let v = v_min + (v_max - v_min) * ((iv as f64) / ((nv - 1) as f64));
+            let p = ns.eval(u, v)?;
+            let n = match ns.normal(u, v) {
+                Ok(n) => n,
+                Err(_) => {
+                    let u_probe = if iu == 0 {
+                        u_min + du_eps
+                    } else if iu + 1 == nu {
+                        u_max - du_eps
+                    } else {
+                        u
+                    };
+                    let v_probe = if iv == 0 {
+                        v_min + dv_eps
+                    } else if iv + 1 == nv {
+                        v_max - dv_eps
+                    } else {
+                        v
+                    };
+                    if let Ok(n_in) = ns.normal(u_probe, v_probe) {
+                        n_in
+                    } else {
+                        let mut acc = [0.0, 0.0, 0.0];
+                        for k in 0..8 {
+                            let s = (k as f64 + 0.5) / 8.0;
+                            let vk = v_min + (v_max - v_min) * s;
+                            if let Ok(nk) = ns.normal(u_probe, vk) {
+                                acc = add3(acc, nk);
+                            }
+                        }
+                        normalize3(acc, "NURBS pole offset normal")?
+                    }
+                }
+            };
+            row.push(add3(p, scale3(n, distance)));
+        }
+        grid.push(row);
+    }
+
+    let deg_u = 3usize.min(nu - 1);
+    let deg_v = 3usize.min(nv - 1);
+    let offset_surf = NurbsSurface::interpolate(&grid, deg_u, deg_v)?;
+    Ok(Surface::Nurbs(offset_surf))
 }
 
 /// Closed-form result of intersecting two planes.
@@ -1217,13 +1763,16 @@ pub fn intersect_plane_cylinder(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::FRAC_PI_4;
+    use std::f64::consts::{FRAC_PI_4, PI};
+
+    use cadr_nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 
     use super::{
-        Curve, LinePlaneIntersection, LineQuadricIntersection, PlaneCylinderIntersection,
-        PlanePlaneIntersection, PlaneSphereIntersection, Surface, SurfaceKind, dot3,
+        Curve, Curve2d, LinePlaneIntersection, LineQuadricIntersection, PlaneCylinderIntersection,
+        PlanePlaneIntersection, PlaneSphereIntersection, Surface, SurfaceKind, add3, dot3,
         intersect_line_cylinder, intersect_line_plane, intersect_line_sphere,
-        intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere, norm3, sub3,
+        intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere, norm3, scale3,
+        sub3,
     };
     use crate::error::BrepError;
 
@@ -1433,6 +1982,131 @@ mod tests {
             intersect_plane_cylinder(&par_miss, &cyl)?,
             PlaneCylinderIntersection::None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_curves_curve2d_derivatives_and_offsets() -> Result<(), BrepError> {
+        let arc = NurbsCurve::circle_arc(
+            [1.0, -2.0, 0.5],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.25,
+            0.0,
+            PI,
+        )?;
+        let nurbs_c = Curve::nurbs(arc);
+        let p_mid = nurbs_c.try_eval(0.5)?;
+        assert_close3(p_mid, [1.0, 0.25, 0.5], 1e-12);
+        let tan = nurbs_c.tangent(0.5)?;
+        assert_close3(tan, [-1.0, 0.0, 0.0], 1e-12);
+        let (t_p, q_p) = nurbs_c.project(p_mid)?;
+        assert!((t_p - 0.5).abs() < 1e-11);
+        assert_close3(q_p, p_mid, 1e-12);
+
+        let c2_line = Curve2d::line([1.0, 2.0], [3.0, -4.0])?;
+        assert_eq!(c2_line.eval(0.5)?, [2.5, 0.0]);
+        assert_eq!(c2_line.eval_derivative(0.5)?, [3.0, -4.0]);
+
+        let c2_circ = Curve2d::circle([0.5, -0.5], 2.0)?;
+        let p2 = c2_circ.eval(FRAC_PI_4)?;
+        let d2 = c2_circ.eval_derivative(FRAC_PI_4)?;
+        let s = 2.0_f64.sqrt();
+        assert!((p2[0] - (0.5 + s)).abs() < 1e-13);
+        assert!((p2[1] - (-0.5 + s)).abs() < 1e-13);
+        assert!((d2[0] + s).abs() < 1e-13);
+        assert!((d2[1] - s).abs() < 1e-13);
+
+        let n2 = NurbsCurve2d::interpolate(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0], [1.5, 2.25]], 3)?;
+        let c2_nurbs = Curve2d::nurbs(n2);
+        let p2n = c2_nurbs.eval(0.5)?;
+        let d2n = c2_nurbs.eval_derivative(0.5)?;
+        let eps2 = 1e-6;
+        let fd2 = [
+            (c2_nurbs.eval(0.5 + eps2)?[0] - c2_nurbs.eval(0.5 - eps2)?[0]) / (2.0 * eps2),
+            (c2_nurbs.eval(0.5 + eps2)?[1] - c2_nurbs.eval(0.5 - eps2)?[1]) / (2.0 * eps2),
+        ];
+        assert!((d2n[0] - fd2[0]).hypot(d2n[1] - fd2[1]) < 1e-7);
+        assert!(p2n[0].is_finite() && p2n[1].is_finite());
+
+        // Construct a curved bicubic NURBS patch.
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pts = Vec::with_capacity(16);
+        for i in 0..4 {
+            let x = (i as f64) / 3.0;
+            for j in 0..4 {
+                let y = (j as f64) / 3.0;
+                let z = 0.35 * (x * PI).sin() + 0.25 * (y * PI).sin();
+                pts.push([3.0 * x, 3.0 * y, z]);
+            }
+        }
+        let patch = NurbsSurface::from_cartesian_weights(
+            3,
+            3,
+            knots.clone(),
+            knots,
+            4,
+            4,
+            &pts,
+            &[1.0; 16],
+        )?;
+        let nurbs_s = Surface::nurbs(patch);
+        assert_eq!(nurbs_s.kind(), SurfaceKind::Nurbs);
+
+        let surfaces = [
+            Surface::plane([1.0, -2.0, 3.0], [0.0, 0.0, 1.0])?,
+            Surface::cylinder([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], None, 2.5)?,
+            Surface::cone([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, FRAC_PI_4)?,
+            Surface::sphere([1.0, 1.0, 1.0], [0.0, 0.0, 1.0], None, 3.0)?,
+            Surface::torus([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 4.0, 1.5)?,
+            nurbs_s,
+        ];
+
+        let h = 1e-6;
+        for (idx, surf) in surfaces.iter().enumerate() {
+            let (u, v) = if idx == 5 { (0.43, 0.61) } else { (0.7, 0.9) };
+            let d = surf.derivatives(u, v)?;
+            assert_close3(d.p, surf.try_eval(u, v)?, 1e-13);
+
+            let du_fd = scale3(
+                sub3(surf.try_eval(u + h, v)?, surf.try_eval(u - h, v)?),
+                0.5 / h,
+            );
+            let dv_fd = scale3(
+                sub3(surf.try_eval(u, v + h)?, surf.try_eval(u, v - h)?),
+                0.5 / h,
+            );
+            assert_close3(d.du, du_fd, 1e-7);
+            assert_close3(d.dv, dv_fd, 1e-7);
+
+            let d_u_plus = surf.derivatives(u + h, v)?;
+            let d_u_minus = surf.derivatives(u - h, v)?;
+            let d_v_plus = surf.derivatives(u, v + h)?;
+            let d_v_minus = surf.derivatives(u, v - h)?;
+            assert_close3(
+                d.duu,
+                scale3(sub3(d_u_plus.du, d_u_minus.du), 0.5 / h),
+                1e-7,
+            );
+            assert_close3(
+                d.duv,
+                scale3(sub3(d_u_plus.dv, d_u_minus.dv), 0.5 / h),
+                1e-7,
+            );
+            assert_close3(
+                d.dvv,
+                scale3(sub3(d_v_plus.dv, d_v_minus.dv), 0.5 / h),
+                1e-7,
+            );
+
+            let off_d = 0.25;
+            let off_surf = surf.offset(off_d)?;
+            let expected_pt = add3(d.p, scale3(surf.try_normal(u, v)?, off_d));
+            let (uo, vo) = off_surf.uv_project(expected_pt)?;
+            let proj_pt = off_surf.try_eval(uo, vo)?;
+            let tol = if idx == 5 { 1e-4 } else { 1e-11 };
+            assert!(norm3(sub3(proj_pt, expected_pt)) < tol);
+        }
         Ok(())
     }
 }

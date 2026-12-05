@@ -10,7 +10,7 @@ use crate::error::BrepError;
 use crate::history::{
     EdgeEvolution, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature, TopoTag,
 };
-use crate::surface::{Curve, Surface, SurfaceKind, dot3, sub3};
+use crate::surface::{Curve, Surface, SurfaceKind, dot3, norm3, sub3};
 use crate::topology::{
     BrepModel, Edge, Face, Shell, Solid, cross3_rat, in_bbox_2d_rat, orient2d_rat,
     signed_twice_area_2d_exact, sub3_rat,
@@ -1529,10 +1529,12 @@ fn build_loop_directed_edges(
         } else {
             let ps_f64 = model.vertex_point(key.0)?;
             let pe_f64 = model.vertex_point(key.1)?;
+            let dir = sub3(pe_f64, ps_f64);
             let eid = model.edges.insert(Edge {
                 start: key.0,
                 end: key.1,
-                curve: Curve::line(ps_f64, sub3(pe_f64, ps_f64))?,
+                curve: Curve::line(ps_f64, dir)?,
+                t_range: (0.0, norm3(dir)),
                 radial_head: None,
             });
             edge_map.insert(key, eid);
@@ -1568,11 +1570,11 @@ fn populate_history(
 
     for f in faces_a.iter().chain(faces_b.iter()) {
         let tag = TopoTag::from_face(f.source, f.face_id);
-        match face_results.get(&(f.source, f.face_id)) {
+        match face_results.remove(&(f.source, f.face_id)) {
             Some((kind, results)) => history.push_face(FaceEvolution {
                 source: tag,
-                kind: *kind,
-                results: results.clone(),
+                kind,
+                results,
                 signature: Some(f.signature.clone()),
             }),
             None => history.push_face(FaceEvolution {

@@ -1,15 +1,18 @@
 //! Non-manifold Radial-Edge B-Rep topology, primitive builders, and manifold/Euler checks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_predicates::{ExactPlane, ExactRational};
 
 use crate::arena::{CoEdgeId, EdgeId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 use crate::error::BrepError;
 use crate::surface::{
-    Curve, Surface, SurfaceKind, add3, check_finite3, cross3, dot3, neg3, norm3, scale3, sub3,
+    Curve, Curve2d, Surface, SurfaceKind, add3, check_finite3, cross3, dot3, neg3, norm3, scale3,
+    sub3,
 };
+
+type UvRect = ((f64, f64), (f64, f64));
 
 /// Topological vertex holding a 3D position and optional exact rational coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,14 +30,16 @@ pub struct Edge {
     pub start: VertexId,
     /// End vertex handle (`== start` for closed loop curves such as full circles).
     pub end: VertexId,
-    /// Underlying analytic 3D curve geometry.
+    /// Underlying 3D curve geometry.
     pub curve: Curve,
+    /// Valid curve parameter bounds `(t0, t1)` with `t0 < t1`.
+    pub t_range: (f64, f64),
     /// Entry handle into the circular doubly-linked radial ring of coedges sharing this edge.
     pub radial_head: Option<CoEdgeId>,
 }
 
 /// Directed edge-use (`CoEdge`) inside a face loop and linked into its edge's radial ring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoEdge {
     /// Underlying undirected topological edge.
     pub edge: EdgeId,
@@ -42,6 +47,8 @@ pub struct CoEdge {
     pub face_loop: LoopId,
     /// Traversal orientation (`true`: `edge.start -> edge.end`; `false`: `edge.end -> edge.start`).
     pub sense: bool,
+    /// Optional 2D `(u, v)` parameter-space curve on the owning face's surface.
+    pub pcurve: Option<Curve2d>,
     /// Next coedge in the owning face loop.
     pub next: CoEdgeId,
     /// Previous coedge in the owning face loop.
@@ -423,12 +430,12 @@ impl BrepModel {
         exact: Option<[ExactRational; 3]>,
     ) -> Result<(VertexId, EdgeId, EdgeId), BrepError> {
         check_finite3(split_point, "split_point")?;
-        let (v_start, v_end, orig_curve) = {
+        let (v_start, v_end, orig_curve, orig_range) = {
             let e = self
                 .edges
                 .get(edge)
                 .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge:?}")))?;
-            (e.start, e.end, e.curve.clone())
+            (e.start, e.end, e.curve.clone(), e.t_range)
         };
 
         let p_start = self
@@ -442,18 +449,61 @@ impl BrepModel {
             .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {v_end:?}")))?
             .point;
 
-        let (curve1, curve2) = match &orig_curve {
+        let (curve1, range1, curve2, range2, split_offset) = match &orig_curve {
             Curve::Line { .. } => {
                 let d1 = sub3(split_point, p_start);
                 let d2 = sub3(p_end, split_point);
-                if norm3(d1) == 0.0 || norm3(d2) == 0.0 {
+                let len1 = norm3(d1);
+                let len2 = norm3(d2);
+                if len1 == 0.0 || len2 == 0.0 {
                     return Err(BrepError::DegenerateTopology(
                         "split_point coincides with edge endpoint".to_string(),
                     ));
                 }
-                (Curve::line(p_start, d1)?, Curve::line(split_point, d2)?)
+                (
+                    Curve::line(p_start, d1)?,
+                    (0.0, len1),
+                    Curve::line(split_point, d2)?,
+                    (0.0, len2),
+                    Some(len1),
+                )
             }
-            Curve::Circle { .. } | Curve::Ellipse { .. } => (orig_curve.clone(), orig_curve),
+            Curve::Circle { .. } | Curve::Ellipse { .. } => {
+                let (mut tm, _) = orig_curve.project(split_point)?;
+                while tm <= orig_range.0 + 1e-12 {
+                    tm += TAU;
+                }
+                while tm >= orig_range.1 - 1e-12 {
+                    tm -= TAU;
+                }
+                if tm <= orig_range.0 || tm >= orig_range.1 {
+                    return Err(BrepError::DegenerateTopology(
+                        "split_point lies outside periodic edge parameter range".to_string(),
+                    ));
+                }
+                (
+                    orig_curve.clone(),
+                    (orig_range.0, tm),
+                    orig_curve,
+                    (tm, orig_range.1),
+                    None,
+                )
+            }
+            Curve::Nurbs(nc) => {
+                let (tm, _, _) = nc.project_point(split_point, 1e-12)?;
+                if tm <= orig_range.0 || tm >= orig_range.1 {
+                    return Err(BrepError::DegenerateTopology(
+                        "split_point lies outside NURBS edge parameter range".to_string(),
+                    ));
+                }
+                (
+                    orig_curve.clone(),
+                    (orig_range.0, tm),
+                    orig_curve,
+                    (tm, orig_range.1),
+                    None,
+                )
+            }
         };
 
         let mid_v = self.vertices.insert(Vertex {
@@ -466,26 +516,41 @@ impl BrepModel {
             e.start = v_start;
             e.end = mid_v;
             e.curve = curve1;
+            e.t_range = range1;
         }
         let edge2 = self.edges.insert(Edge {
             start: mid_v,
             end: v_end,
             curve: curve2,
+            t_range: range2,
             radial_head: None,
         });
 
         for ce_id in ring {
-            let (face_loop, sense, prev_id, next_id) = {
+            let (face_loop, sense, prev_id, next_id, orig_pcurve) = {
                 let ce = self.coedges.get(ce_id).ok_or_else(|| {
                     BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
                 })?;
-                (ce.face_loop, ce.sense, ce.prev, ce.next)
+                (ce.face_loop, ce.sense, ce.prev, ce.next, ce.pcurve.clone())
+            };
+
+            let pcurve2 = match (orig_pcurve, split_offset) {
+                (Some(Curve2d::Line { origin, dir }), Some(offset)) => {
+                    let mid_uv = Curve2d::Line { origin, dir }.eval(orig_range.0 + offset)?;
+                    Some(Curve2d::Line {
+                        origin: mid_uv,
+                        dir,
+                    })
+                }
+                (_, Some(_)) => None,
+                (other, None) => other,
             };
 
             let ce2_id = self.coedges.insert(CoEdge {
                 edge: edge2,
                 face_loop,
                 sense,
+                pcurve: pcurve2,
                 next: ce_id,
                 prev: ce_id,
                 radial_next: ce_id,
@@ -534,7 +599,27 @@ impl BrepModel {
         is_outer: bool,
         directed_edges: &[(EdgeId, bool)],
     ) -> Result<LoopId, BrepError> {
-        if directed_edges.is_empty() {
+        self.add_loop_from_iter(
+            face,
+            is_outer,
+            directed_edges
+                .iter()
+                .map(|&(edge, sense)| (edge, sense, None)),
+        )
+    }
+
+    fn add_loop_from_iter<I>(
+        &mut self,
+        face: FaceId,
+        is_outer: bool,
+        directed_coedges: I,
+    ) -> Result<LoopId, BrepError>
+    where
+        I: IntoIterator<Item = (EdgeId, bool, Option<Curve2d>)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let iter = directed_coedges.into_iter();
+        if iter.len() == 0 {
             return Err(BrepError::DegenerateTopology(
                 "cannot create an empty loop".to_string(),
             ));
@@ -542,8 +627,8 @@ impl BrepModel {
 
         let placeholder_loop = LoopId::new(0, 0);
         let placeholder_ce = CoEdgeId::new(0, 0);
-        let mut ce_ids = Vec::with_capacity(directed_edges.len());
-        for &(edge, sense) in directed_edges {
+        let mut ce_edges = Vec::with_capacity(iter.len());
+        for (edge, sense, pcurve) in iter {
             if !self.edges.contains(edge) {
                 return Err(BrepError::InvalidEntityId(format!(
                     "missing edge {edge:?} while creating loop"
@@ -553,6 +638,7 @@ impl BrepModel {
                 edge,
                 face_loop: placeholder_loop,
                 sense,
+                pcurve,
                 next: placeholder_ce,
                 prev: placeholder_ce,
                 radial_next: placeholder_ce,
@@ -562,26 +648,26 @@ impl BrepModel {
                 ce.radial_next = ce_id;
                 ce.radial_prev = ce_id;
             }
-            ce_ids.push(ce_id);
+            ce_edges.push((edge, ce_id));
         }
 
         let loop_id = self.loops.insert(Loop {
             face,
-            coedge: ce_ids[0],
+            coedge: ce_edges[0].1,
             is_outer,
         });
 
-        let n = ce_ids.len();
+        let n = ce_edges.len();
         for i in 0..n {
-            let cur = ce_ids[i];
-            let next = ce_ids[(i + 1) % n];
-            let prev = ce_ids[(i + n - 1) % n];
+            let (edge, cur) = ce_edges[i];
+            let next = ce_edges[(i + 1) % n].1;
+            let prev = ce_edges[(i + n - 1) % n].1;
             if let Some(ce) = self.coedges.get_mut(cur) {
                 ce.face_loop = loop_id;
                 ce.next = next;
                 ce.prev = prev;
             }
-            self.link_radial(directed_edges[i].0, cur)?;
+            self.link_radial(edge, cur)?;
         }
 
         Ok(loop_id)
@@ -704,22 +790,28 @@ impl BrepModel {
             let tp0 = self.vertex_point(top_v[i])?;
             let tp1 = self.vertex_point(top_v[next])?;
 
+            let d_bot = sub3(bp1, bp0);
+            let d_top = sub3(tp1, tp0);
+            let d_side = sub3(tp0, bp0);
             bot_e.push(self.edges.insert(Edge {
                 start: bot_v[i],
                 end: bot_v[next],
-                curve: Curve::line(bp0, sub3(bp1, bp0))?,
+                curve: Curve::line(bp0, d_bot)?,
+                t_range: (0.0, norm3(d_bot)),
                 radial_head: None,
             }));
             top_e.push(self.edges.insert(Edge {
                 start: top_v[i],
                 end: top_v[next],
-                curve: Curve::line(tp0, sub3(tp1, tp0))?,
+                curve: Curve::line(tp0, d_top)?,
+                t_range: (0.0, norm3(d_top)),
                 radial_head: None,
             }));
             side_e.push(self.edges.insert(Edge {
                 start: bot_v[i],
                 end: top_v[i],
-                curve: Curve::line(bp0, sub3(tp0, bp0))?,
+                curve: Curve::line(bp0, d_side)?,
+                t_range: (0.0, norm3(d_side)),
                 radial_head: None,
             }));
         }
@@ -806,6 +898,16 @@ impl BrepModel {
         Ok(solid_id)
     }
 
+    fn insert_face_with_coedges(
+        &mut self,
+        shell: ShellId,
+        surface: Surface,
+        exact_plane: Option<ExactPlane>,
+        outer_coedges: &[(EdgeId, bool, Option<Curve2d>)],
+    ) -> Result<FaceId, BrepError> {
+        self.insert_face_with_iter(shell, surface, exact_plane, outer_coedges.iter().cloned())
+    }
+
     fn insert_planar_face(
         &mut self,
         shell: ShellId,
@@ -813,6 +915,25 @@ impl BrepModel {
         exact_plane: Option<ExactPlane>,
         outer_edges: &[(EdgeId, bool)],
     ) -> Result<FaceId, BrepError> {
+        self.insert_face_with_iter(
+            shell,
+            surface,
+            exact_plane,
+            outer_edges.iter().map(|&(edge, sense)| (edge, sense, None)),
+        )
+    }
+
+    fn insert_face_with_iter<I>(
+        &mut self,
+        shell: ShellId,
+        surface: Surface,
+        exact_plane: Option<ExactPlane>,
+        outer_coedges: I,
+    ) -> Result<FaceId, BrepError>
+    where
+        I: IntoIterator<Item = (EdgeId, bool, Option<Curve2d>)>,
+        I::IntoIter: ExactSizeIterator,
+    {
         let face_id = self.faces.insert(Face {
             shell,
             surface,
@@ -821,7 +942,7 @@ impl BrepModel {
             inner_loops: Vec::new(),
             sense: true,
         });
-        let loop_id = self.add_loop_from_edges(face_id, true, outer_edges)?;
+        let loop_id = self.add_loop_from_iter(face_id, true, outer_coedges)?;
         if let Some(f) = self.faces.get_mut(face_id) {
             f.outer_loop = loop_id;
         }
@@ -871,18 +992,21 @@ impl BrepModel {
             start: v_bot,
             end: v_bot,
             curve: c_bot,
+            t_range: (0.0, TAU),
             radial_head: None,
         });
         let e_top = self.edges.insert(Edge {
             start: v_top,
             end: v_top,
             curve: c_top,
+            t_range: (0.0, TAU),
             radial_head: None,
         });
         let e_seam = self.edges.insert(Edge {
             start: v_bot,
             end: v_top,
             curve: c_seam,
+            t_range: (0.0, height),
             radial_head: None,
         });
 
@@ -904,26 +1028,348 @@ impl BrepModel {
             None,
             &[(e_bot, false)],
         )?;
-        let f_top = self.insert_planar_face(
+        let f_top = self.insert_face_with_coedges(
             shell_id,
             Surface::plane_with_u(top_center, unit_axis, u_dir)?,
             None,
-            &[(e_top, true)],
+            &[(
+                e_top,
+                true,
+                Some(Curve2d::Circle {
+                    center: [0.0, 0.0],
+                    radius,
+                }),
+            )],
         )?;
-        let f_lat = self.insert_planar_face(
+        let f_lat = self.insert_face_with_coedges(
             shell_id,
             cyl_surf,
             None,
             &[
-                (e_bot, true),
-                (e_seam, true),
-                (e_top, false),
-                (e_seam, false),
+                (
+                    e_bot,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [TAU, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_top,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, height],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
             ],
         )?;
 
         if let Some(sh) = self.shells.get_mut(shell_id) {
             sh.faces = vec![f_bot, f_top, f_lat];
+        }
+        Ok(solid_id)
+    }
+
+    /// Builds a closed analytic sphere solid centered at the origin (`V=2, E=1, F=1, chi=2, G=0`).
+    pub fn make_sphere(&mut self, radius: f64) -> Result<SolidId, BrepError> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "sphere radius must be finite and positive, got {radius}"
+            )));
+        }
+
+        let sph_surf = Surface::sphere(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some([1.0, 0.0, 0.0]),
+            radius,
+        )?;
+        let v_south = self.add_vertex([0.0, 0.0, -radius])?;
+        let v_north = self.add_vertex([0.0, 0.0, radius])?;
+
+        // Meridian circle at u = 0 in the XZ plane: t = -pi/2 -> south pole, t = +pi/2 -> north pole.
+        let c_seam = Curve::circle(
+            [0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            Some([1.0, 0.0, 0.0]),
+            radius,
+        )?;
+        let e_seam = self.edges.insert(Edge {
+            start: v_south,
+            end: v_north,
+            curve: c_seam,
+            t_range: (-FRAC_PI_2, FRAC_PI_2),
+            radial_head: None,
+        });
+
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        let f_sph = self.insert_face_with_coedges(
+            shell_id,
+            sph_surf,
+            None,
+            &[
+                (
+                    e_seam,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [TAU, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+        )?;
+
+        if let Some(sh) = self.shells.get_mut(shell_id) {
+            sh.faces = vec![f_sph];
+        }
+        Ok(solid_id)
+    }
+
+    /// Builds a closed upright circular cone solid with base on `z = 0` and apex at `(0, 0, height)`
+    /// (`V=2, E=2, F=2, chi=2, G=0`).
+    pub fn make_cone(&mut self, radius: f64, height: f64) -> Result<SolidId, BrepError> {
+        if !radius.is_finite() || radius <= 0.0 || !height.is_finite() || height <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "cone radius and height must be finite and positive, got r={radius}, h={height}"
+            )));
+        }
+
+        let slant = radius.hypot(height);
+        let half_angle = radius.atan2(height);
+        let apex = [0.0, 0.0, height];
+        let cone_axis = [0.0, 0.0, -1.0];
+        let u_dir = [1.0, 0.0, 0.0];
+        let p_base = [radius, 0.0, 0.0];
+
+        let cone_surf = Surface::cone(apex, cone_axis, Some(u_dir), half_angle)?;
+        let v_apex = self.add_vertex(apex)?;
+        let v_base = self.add_vertex(p_base)?;
+
+        let c_bot = Curve::circle([0.0, 0.0, 0.0], cone_axis, Some(u_dir), radius)?;
+        let c_seam = Curve::line(apex, sub3(p_base, apex))?;
+
+        let e_bot = self.edges.insert(Edge {
+            start: v_base,
+            end: v_base,
+            curve: c_bot,
+            t_range: (0.0, TAU),
+            radial_head: None,
+        });
+        let e_seam = self.edges.insert(Edge {
+            start: v_apex,
+            end: v_base,
+            curve: c_seam,
+            t_range: (0.0, slant),
+            radial_head: None,
+        });
+
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        let f_bot = self.insert_face_with_coedges(
+            shell_id,
+            Surface::plane_with_u([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], u_dir)?,
+            None,
+            &[(
+                e_bot,
+                true,
+                Some(Curve2d::Circle {
+                    center: [0.0, 0.0],
+                    radius,
+                }),
+            )],
+        )?;
+        let f_lat = self.insert_face_with_coedges(
+            shell_id,
+            cone_surf,
+            None,
+            &[
+                (
+                    e_seam,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [TAU, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_bot,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, slant],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+        )?;
+
+        if let Some(sh) = self.shells.get_mut(shell_id) {
+            sh.faces = vec![f_bot, f_lat];
+        }
+        Ok(solid_id)
+    }
+
+    /// Builds a closed manifold torus solid around the Z axis (`V=1, E=2, F=1, chi=0, G=1`).
+    pub fn make_torus(
+        &mut self,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<SolidId, BrepError> {
+        if !major_radius.is_finite()
+            || !minor_radius.is_finite()
+            || major_radius <= 0.0
+            || minor_radius <= 0.0
+            || minor_radius >= major_radius
+        {
+            return Err(BrepError::DegenerateTopology(format!(
+                "torus requires 0 < minor_radius < major_radius, got R={major_radius}, r={minor_radius}"
+            )));
+        }
+
+        let torus_surf = Surface::torus(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some([1.0, 0.0, 0.0]),
+            major_radius,
+            minor_radius,
+        )?;
+        let v0 = self.add_vertex([major_radius + minor_radius, 0.0, 0.0])?;
+
+        let c_u = Curve::circle(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some([1.0, 0.0, 0.0]),
+            major_radius + minor_radius,
+        )?;
+        let c_v = Curve::circle(
+            [major_radius, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            Some([1.0, 0.0, 0.0]),
+            minor_radius,
+        )?;
+
+        let e_u = self.edges.insert(Edge {
+            start: v0,
+            end: v0,
+            curve: c_u,
+            t_range: (0.0, TAU),
+            radial_head: None,
+        });
+        let e_v = self.edges.insert(Edge {
+            start: v0,
+            end: v0,
+            curve: c_v,
+            t_range: (0.0, TAU),
+            radial_head: None,
+        });
+
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        let f_torus = self.insert_face_with_coedges(
+            shell_id,
+            torus_surf,
+            None,
+            &[
+                (
+                    e_u,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_v,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [TAU, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_u,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, TAU],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_v,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+        )?;
+
+        if let Some(sh) = self.shells.get_mut(shell_id) {
+            sh.faces = vec![f_torus];
         }
         Ok(solid_id)
     }
@@ -1068,6 +1514,15 @@ impl BrepModel {
                         let e = self.edges.get(ce.edge).ok_or_else(|| {
                             BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
                         })?;
+                        if !e.t_range.0.is_finite()
+                            || !e.t_range.1.is_finite()
+                            || e.t_range.0 >= e.t_range.1
+                        {
+                            return Err(BrepError::DegenerateTopology(format!(
+                                "edge {:?} has invalid t_range {:?}",
+                                ce.edge, e.t_range
+                            )));
+                        }
                         if !matches!(e.curve, Curve::Line { .. }) {
                             all_lines = false;
                         } else if e.start == e.end {
@@ -1243,7 +1698,7 @@ impl BrepModel {
         match &face.surface {
             Surface::Plane { origin, .. } => {
                 let face_n = face.face_normal_at(0.0, 0.0);
-                let outer_area = self.planar_loop_signed_area(outer_ces, face_n)?;
+                let outer_area = self.planar_loop_signed_area(face, outer_ces, face_n)?;
                 if outer_area <= 0.0 {
                     return Err(BrepError::DegenerateTopology(format!(
                         "planar face outer loop has non-positive signed area {outer_area}"
@@ -1251,7 +1706,7 @@ impl BrepModel {
                 }
                 let mut total_area = outer_area;
                 for in_ces in inner_ces_list {
-                    let hole_area = self.planar_loop_signed_area(in_ces, face_n)?;
+                    let hole_area = self.planar_loop_signed_area(face, in_ces, face_n)?;
                     if hole_area >= 0.0 {
                         return Err(BrepError::DegenerateTopology(format!(
                             "planar face inner hole loop has non-negative signed area {hole_area}"
@@ -1268,20 +1723,192 @@ impl BrepModel {
                 let vol_contrib = (1.0 / 3.0) * dot3(ref_pt, face_n) * total_area;
                 Ok((total_area, vol_contrib))
             }
-            Surface::Cylinder {
-                origin,
-                axis,
-                radius,
-                ..
-            } => {
-                if !inner_ces_list.is_empty() {
-                    return Err(BrepError::UnsupportedSurface(
-                        "cylindrical face volume with inner loops is not supported".to_string(),
-                    ));
+            Surface::Cylinder { .. }
+            | Surface::Cone { .. }
+            | Surface::Sphere { .. }
+            | Surface::Torus { .. }
+            | Surface::Nurbs(_) => {
+                self.curved_face_area_and_volume(face, outer_ces, inner_ces_list)
+            }
+        }
+    }
+
+    fn curved_face_area_and_volume(
+        &self,
+        face: &Face,
+        outer_ces: &[CoEdgeId],
+        inner_ces_list: &[Vec<CoEdgeId>],
+    ) -> Result<(f64, f64), BrepError> {
+        let (nodes, weights) = gauss_legendre_16();
+        let sense_sign = if face.sense { 1.0 } else { -1.0 };
+
+        if inner_ces_list.is_empty()
+            && let Some(((u_min, u_max), (v_min, v_max))) =
+                self.extract_rect_uv_domain(face, outer_ces)?
+        {
+            let u_panels = surface_u_panels(&face.surface, u_min, u_max);
+            let v_panels = surface_v_panels(&face.surface, v_min, v_max);
+            let mut area = 0.0_f64;
+            let mut vol_raw = 0.0_f64;
+
+            for &(ua, ub) in &u_panels {
+                let hu = 0.5 * (ub - ua);
+                let cu = 0.5 * (ua + ub);
+                for (&xu, &wu) in nodes.iter().zip(weights.iter()) {
+                    let u = cu + hu * xu;
+                    let w_u = hu * wu;
+                    for &(va, vb) in &v_panels {
+                        let hv = 0.5 * (vb - va);
+                        let cv = 0.5 * (va + vb);
+                        for (&xv, &wv) in nodes.iter().zip(weights.iter()) {
+                            let v = cv + hv * xv;
+                            let w_uv = w_u * hv * wv;
+                            let d = face.surface.derivatives(u, v)?;
+                            let n_cross = cross3(d.du, d.dv);
+                            area += w_uv * norm3(n_cross);
+                            vol_raw += w_uv * dot3(d.p, n_cross);
+                        }
+                    }
                 }
-                let mut v_min = f64::INFINITY;
-                let mut v_max = f64::NEG_INFINITY;
+            }
+            return Ok((area, (1.0 / 3.0) * sense_sign * vol_raw));
+        }
+
+        // General trimmed curved domain via 2D UV scanline intervals + 16-point Gauss-Legendre.
+        let mut loops_2d = Vec::with_capacity(1 + inner_ces_list.len());
+        loops_2d.push(self.sample_loop_uv_polygon(face, outer_ces)?);
+        for in_ces in inner_ces_list {
+            loops_2d.push(self.sample_loop_uv_polygon(face, in_ces)?);
+        }
+
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        for pt in &loops_2d[0] {
+            u_min = u_min.min(pt[0]);
+            u_max = u_max.max(pt[0]);
+        }
+        if !u_min.is_finite() || !u_max.is_finite() || u_max <= u_min {
+            return Err(BrepError::DegenerateTopology(
+                "trimmed curved face has degenerate u range".to_string(),
+            ));
+        }
+
+        let u_panels = surface_u_panels(&face.surface, u_min, u_max);
+        let mut area = 0.0_f64;
+        let mut vol_raw = 0.0_f64;
+        let mut crossings = Vec::new();
+
+        for &(ua, ub) in &u_panels {
+            let hu = 0.5 * (ub - ua);
+            let cu = 0.5 * (ua + ub);
+            for (&xu, &wu) in nodes.iter().zip(weights.iter()) {
+                let u = cu + hu * xu;
+                let w_u = hu * wu;
+                crossings.clear();
+                for ring in &loops_2d {
+                    let n = ring.len();
+                    for i in 0..n {
+                        let a = ring[i];
+                        let b = ring[(i + 1) % n];
+                        if (a[0] < u && b[0] >= u) || (b[0] < u && a[0] >= u) {
+                            let frac = (u - a[0]) / (b[0] - a[0]);
+                            crossings.push(a[1] + frac * (b[1] - a[1]));
+                        }
+                    }
+                }
+                crossings.sort_by(f64::total_cmp);
+                for &[va0, vb0] in crossings.as_chunks::<2>().0 {
+                    if vb0 <= va0 {
+                        continue;
+                    }
+                    let v_panels = surface_v_panels(&face.surface, va0, vb0);
+                    for &(va, vb) in &v_panels {
+                        let hv = 0.5 * (vb - va);
+                        let cv = 0.5 * (va + vb);
+                        for (&xv, &wv) in nodes.iter().zip(weights.iter()) {
+                            let v = cv + hv * xv;
+                            let w_uv = w_u * hv * wv;
+                            let d = face.surface.derivatives(u, v)?;
+                            let n_cross = cross3(d.du, d.dv);
+                            area += w_uv * norm3(n_cross);
+                            vol_raw += w_uv * dot3(d.p, n_cross);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((area, (1.0 / 3.0) * sense_sign * vol_raw))
+    }
+
+    fn extract_rect_uv_domain(
+        &self,
+        face: &Face,
+        outer_ces: &[CoEdgeId],
+    ) -> Result<Option<UvRect>, BrepError> {
+        let mut all_axis_lines = !outer_ces.is_empty();
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+
+        for &ce_id in outer_ces {
+            let ce = self
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            let Some(Curve2d::Line { origin, dir }) = &ce.pcurve else {
+                all_axis_lines = false;
+                break;
+            };
+            if dir[0].abs() > 1e-12 && dir[1].abs() > 1e-12 {
+                all_axis_lines = false;
+                break;
+            }
+            let p0 = [
+                origin[0] + e.t_range.0 * dir[0],
+                origin[1] + e.t_range.0 * dir[1],
+            ];
+            let p1 = [
+                origin[0] + e.t_range.1 * dir[0],
+                origin[1] + e.t_range.1 * dir[1],
+            ];
+            u_min = u_min.min(p0[0]).min(p1[0]);
+            u_max = u_max.max(p0[0]).max(p1[0]);
+            v_min = v_min.min(p0[1]).min(p1[1]);
+            v_max = v_max.max(p0[1]).max(p1[1]);
+        }
+
+        if all_axis_lines
+            && u_min.is_finite()
+            && u_max.is_finite()
+            && v_min.is_finite()
+            && v_max.is_finite()
+            && u_max > u_min + 1e-12
+            && v_max > v_min + 1e-12
+        {
+            return Ok(Some(((u_min, u_max), (v_min, v_max))));
+        }
+
+        // Fallback when pcurves are absent on standard untrimmed quadrics or NURBS patches.
+        let all_missing = outer_ces.iter().all(|&ce_id| {
+            self.coedges
+                .get(ce_id)
+                .is_some_and(|ce| ce.pcurve.is_none())
+        });
+        if !all_missing {
+            return Ok(None);
+        }
+
+        match &face.surface {
+            Surface::Cylinder { origin, axis, .. } => {
+                let mut vmin = f64::INFINITY;
+                let mut vmax = f64::NEG_INFINITY;
                 let mut has_full_circle = false;
+                let mut all_iso = !outer_ces.is_empty();
                 for &ce_id in outer_ces {
                     let ce = self.coedges.get(ce_id).ok_or_else(|| {
                         BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
@@ -1289,36 +1916,124 @@ impl BrepModel {
                     let e = self.edges.get(ce.edge).ok_or_else(|| {
                         BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
                     })?;
+                    if !matches!(e.curve, Curve::Circle { .. } | Curve::Line { .. }) {
+                        all_iso = false;
+                        break;
+                    }
                     if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
                         has_full_circle = true;
                     }
                     for vid in [e.start, e.end] {
                         let p = self.vertex_point(vid)?;
-                        let v_coord = dot3(sub3(p, *origin), *axis);
-                        v_min = v_min.min(v_coord);
-                        v_max = v_max.max(v_coord);
+                        let vc = dot3(sub3(p, *origin), *axis);
+                        vmin = vmin.min(vc);
+                        vmax = vmax.max(vc);
                     }
                 }
-                if !has_full_circle || !v_min.is_finite() || !v_max.is_finite() || v_max <= v_min {
-                    return Err(BrepError::UnsupportedSurface(
-                        "partial or degenerate cylindrical face".to_string(),
-                    ));
+                if all_iso && has_full_circle && vmin.is_finite() && vmax.is_finite() && vmax > vmin
+                {
+                    Ok(Some(((0.0, TAU), (vmin, vmax))))
+                } else {
+                    Ok(None)
                 }
-                let h = v_max - v_min;
-                let area = 2.0 * PI * *radius * h;
-                let sign = if face.sense { 1.0 } else { -1.0 };
-                let vol = sign * (2.0 / 3.0) * PI * *radius * *radius * h;
-                Ok((area, vol))
             }
-            other => Err(BrepError::UnsupportedSurface(format!(
-                "area/volume check unsupported for {:?}",
-                other.kind()
-            ))),
+            Surface::Cone { .. } => {
+                let mut vmin = f64::INFINITY;
+                let mut vmax = f64::NEG_INFINITY;
+                let mut has_full_circle = false;
+                let mut all_iso = !outer_ces.is_empty();
+                for &ce_id in outer_ces {
+                    let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    let e = self.edges.get(ce.edge).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                    })?;
+                    if !matches!(e.curve, Curve::Circle { .. } | Curve::Line { .. }) {
+                        all_iso = false;
+                        break;
+                    }
+                    if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
+                        has_full_circle = true;
+                    }
+                    for vid in [e.start, e.end] {
+                        let p = self.vertex_point(vid)?;
+                        let (_, vc) = face.surface.uv_project(p)?;
+                        vmin = vmin.min(vc);
+                        vmax = vmax.max(vc);
+                    }
+                }
+                if all_iso && has_full_circle && vmin.is_finite() && vmax.is_finite() && vmax > vmin
+                {
+                    Ok(Some(((0.0, TAU), (vmin, vmax))))
+                } else {
+                    Ok(None)
+                }
+            }
+            Surface::Sphere { .. } => Ok(Some(((0.0, TAU), (-FRAC_PI_2, FRAC_PI_2)))),
+            Surface::Torus { .. } => Ok(Some(((0.0, TAU), (0.0, TAU)))),
+            Surface::Nurbs(ns) => Ok(Some((ns.domain_u(), ns.domain_v()))),
+            Surface::Plane { .. } => Ok(None),
         }
+    }
+
+    fn sample_loop_uv_polygon(
+        &self,
+        face: &Face,
+        ces: &[CoEdgeId],
+    ) -> Result<Vec<[f64; 2]>, BrepError> {
+        let mut pts = Vec::new();
+        let mut prev_u: Option<f64> = None;
+        for &ce_id in ces {
+            let ce = self
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            let (t0, t1) = e.t_range;
+            let n_sub = match (&ce.pcurve, &e.curve) {
+                (Some(Curve2d::Line { .. }), _) | (None, Curve::Line { .. }) => 1usize,
+                _ => 64usize,
+            };
+            for k in 0..n_sub {
+                let frac = (k as f64) / (n_sub as f64);
+                let t = if ce.sense {
+                    t0 + frac * (t1 - t0)
+                } else {
+                    t1 - frac * (t1 - t0)
+                };
+                let mut uv = match &ce.pcurve {
+                    Some(pc) => pc.eval(t)?,
+                    None => {
+                        let p3 = e.curve.try_eval(t)?;
+                        let (u, v) = face.surface.uv_project(p3)?;
+                        [u, v]
+                    }
+                };
+                if ce.pcurve.is_none()
+                    && !matches!(face.surface, Surface::Plane { .. } | Surface::Nurbs(_))
+                    && let Some(pu) = prev_u
+                {
+                    while uv[0] - pu > PI {
+                        uv[0] -= TAU;
+                    }
+                    while uv[0] - pu < -PI {
+                        uv[0] += TAU;
+                    }
+                }
+                prev_u = Some(uv[0]);
+                pts.push(uv);
+            }
+        }
+        Ok(pts)
     }
 
     fn planar_loop_signed_area(
         &self,
+        face: &Face,
         ces: &[CoEdgeId],
         face_normal: [f64; 3],
     ) -> Result<f64, BrepError> {
@@ -1331,14 +2046,14 @@ impl BrepModel {
                 .edges
                 .get(ce.edge)
                 .ok_or_else(|| BrepError::InvalidEntityId("missing edge".to_string()))?;
-            return match e.curve {
+            match &e.curve {
                 Curve::Circle { axis, radius, .. } => {
-                    let sign = if (dot3(axis, face_normal) > 0.0) == ce.sense {
+                    let sign = if (dot3(*axis, face_normal) > 0.0) == ce.sense {
                         1.0
                     } else {
                         -1.0
                     };
-                    Ok(sign * PI * radius * radius)
+                    return Ok(sign * PI * radius * radius);
                 }
                 Curve::Ellipse {
                     axis,
@@ -1346,22 +2061,23 @@ impl BrepModel {
                     minor_radius,
                     ..
                 } => {
-                    let sign = if (dot3(axis, face_normal) > 0.0) == ce.sense {
+                    let sign = if (dot3(*axis, face_normal) > 0.0) == ce.sense {
                         1.0
                     } else {
                         -1.0
                     };
-                    Ok(sign * PI * major_radius * minor_radius)
+                    return Ok(sign * PI * major_radius * minor_radius);
                 }
-                Curve::Line { .. } => Err(BrepError::DegenerateTopology(
-                    "single-edge line loop".to_string(),
-                )),
-            };
+                Curve::Line { .. } => {
+                    return Err(BrepError::DegenerateTopology(
+                        "single-edge line loop".to_string(),
+                    ));
+                }
+                Curve::Nurbs(_) => {}
+            }
         }
 
-        let mut pts = Vec::with_capacity(ces.len());
-        let mut all_exact = true;
-        let mut exact_pts: Vec<&[ExactRational; 3]> = Vec::with_capacity(ces.len());
+        let mut all_lines = true;
         for &ce_id in ces {
             let ce = self
                 .coedges
@@ -1372,10 +2088,19 @@ impl BrepModel {
                 .get(ce.edge)
                 .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
             if !matches!(e.curve, Curve::Line { .. }) {
-                return Err(BrepError::UnsupportedSurface(
-                    "multi-edge curved planar loop area unsupported".to_string(),
-                ));
+                all_lines = false;
+                break;
             }
+        }
+
+        if !all_lines {
+            return self.planar_loop_green_gl(face, ces);
+        }
+
+        let mut pts = Vec::with_capacity(ces.len());
+        let mut all_exact = true;
+        let mut exact_pts: Vec<&[ExactRational; 3]> = Vec::with_capacity(ces.len());
+        for &ce_id in ces {
             let (v0, _) = self.coedge_vertices(ce_id)?;
             let vtx = self
                 .vertices
@@ -1424,7 +2149,12 @@ impl BrepModel {
             }
         }
 
-        let origin_pt = pts[0];
+        let Some(&origin_pt) = pts.first() else {
+            return Ok(0.0);
+        };
+        if pts.len() < 3 {
+            return Ok(0.0);
+        }
         let mut area_vec = [0.0, 0.0, 0.0];
         for i in 1..(pts.len() - 1) {
             let a = sub3(pts[i], origin_pt);
@@ -1432,6 +2162,63 @@ impl BrepModel {
             area_vec = add3(area_vec, scale3(cross3(a, b), 0.5));
         }
         Ok(dot3(area_vec, face_normal))
+    }
+
+    fn planar_loop_green_gl(&self, face: &Face, ces: &[CoEdgeId]) -> Result<f64, BrepError> {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+            ..
+        } = face.surface
+        else {
+            return Err(BrepError::UnsupportedSurface(
+                "planar_loop_green_gl requires a Plane surface".to_string(),
+            ));
+        };
+        let (nodes, weights) = gauss_legendre_16();
+        let mut sum_uv = 0.0_f64;
+
+        for &ce_id in ces {
+            let ce = self
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            let (t0, t1) = e.t_range;
+            let panels = match (&ce.pcurve, &e.curve) {
+                (Some(Curve2d::Nurbs(nc)), _) => split_at_knots(t0, t1, nc.knots()),
+                (None, Curve::Nurbs(nc)) => split_at_knots(t0, t1, nc.knots()),
+                _ => split_uniform(t0, t1, FRAC_PI_2),
+            };
+            let dir_sign = if ce.sense { 1.0 } else { -1.0 };
+            for (ta, tb) in panels {
+                let ht = 0.5 * (tb - ta);
+                let ct = 0.5 * (ta + tb);
+                for (&xt, &wt) in nodes.iter().zip(weights.iter()) {
+                    let t = ct + ht * xt;
+                    let w_t = ht * wt;
+                    let (uv, duv) = match &ce.pcurve {
+                        Some(pc) => (pc.eval(t)?, pc.eval_derivative(t)?),
+                        None => {
+                            let p3 = e.curve.try_eval(t)?;
+                            let d3 = e.curve.try_derivative(t)?;
+                            let rel = sub3(p3, origin);
+                            (
+                                [dot3(rel, u_axis), dot3(rel, v_axis)],
+                                [dot3(d3, u_axis), dot3(d3, v_axis)],
+                            )
+                        }
+                    };
+                    sum_uv += dir_sign * w_t * 0.5 * (uv[0] * duv[1] - uv[1] * duv[0]);
+                }
+            }
+        }
+        let face_sign = if face.sense { 1.0 } else { -1.0 };
+        Ok(face_sign * sum_uv)
     }
 
     /// Computes a geometric [`SurfaceKind`] + normal + centroid + area descriptor of `face_id`.
@@ -1467,6 +2254,115 @@ impl BrepModel {
             centroid,
             area,
         ))
+    }
+}
+
+/// Builds a closed sphere solid centered at the origin in a fresh [`BrepModel`].
+pub fn make_sphere(radius: f64) -> Result<(BrepModel, SolidId), BrepError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_sphere(radius)?;
+    Ok((model, solid))
+}
+
+/// Builds a closed cone solid on `z = 0..height` in a fresh [`BrepModel`].
+pub fn make_cone(radius: f64, height: f64) -> Result<(BrepModel, SolidId), BrepError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_cone(radius, height)?;
+    Ok((model, solid))
+}
+
+/// Builds a closed torus solid centered at the origin in a fresh [`BrepModel`].
+pub fn make_torus(major_radius: f64, minor_radius: f64) -> Result<(BrepModel, SolidId), BrepError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_torus(major_radius, minor_radius)?;
+    Ok((model, solid))
+}
+
+fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
+    const N: usize = 16;
+    let mut nodes = [0.0_f64; N];
+    let mut weights = [0.0_f64; N];
+    let m = N / 2;
+    for i in 0..m {
+        let mut x = (PI * ((i as f64) + 0.75) / ((N as f64) + 0.5)).cos();
+        for _ in 0..16 {
+            let mut p0 = 1.0;
+            let mut p1 = x;
+            for k in 2..=N {
+                let kf = k as f64;
+                let pk = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+                p0 = p1;
+                p1 = pk;
+            }
+            let dp = (N as f64) * (x * p1 - p0) / (x * x - 1.0);
+            let dx = p1 / dp;
+            x -= dx;
+            if dx.abs() <= 1e-16 {
+                break;
+            }
+        }
+        let mut p0 = 1.0;
+        let mut p1 = x;
+        for k in 2..=N {
+            let kf = k as f64;
+            let pk = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+            p0 = p1;
+            p1 = pk;
+        }
+        let dp = (N as f64) * (x * p1 - p0) / (x * x - 1.0);
+        let w = 2.0 / ((1.0 - x * x) * dp * dp);
+        nodes[i] = -x;
+        nodes[N - 1 - i] = x;
+        weights[i] = w;
+        weights[N - 1 - i] = w;
+    }
+    (nodes, weights)
+}
+
+fn split_uniform(a: f64, b: f64, max_step: f64) -> Vec<(f64, f64)> {
+    let n = (((b - a).abs() / max_step).ceil() as usize).max(1);
+    let step = (b - a) / (n as f64);
+    (0..n)
+        .map(|i| {
+            let lo = a + (i as f64) * step;
+            let hi = if i + 1 == n {
+                b
+            } else {
+                a + ((i + 1) as f64) * step
+            };
+            (lo, hi)
+        })
+        .collect()
+}
+
+fn split_at_knots(a: f64, b: f64, knots: &[f64]) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    pts.push(a);
+    for &k in knots {
+        if k > a + 1e-14 && k < b - 1e-14 && pts.last().is_none_or(|&prev| (k - prev).abs() > 1e-14)
+        {
+            pts.push(k);
+        }
+    }
+    pts.push(b);
+    pts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn surface_u_panels(surface: &Surface, u_min: f64, u_max: f64) -> Vec<(f64, f64)> {
+    match surface {
+        Surface::Nurbs(ns) => split_at_knots(u_min, u_max, ns.knots_u()),
+        Surface::Plane { .. } => vec![(u_min, u_max)],
+        _ => split_uniform(u_min, u_max, FRAC_PI_2),
+    }
+}
+
+fn surface_v_panels(surface: &Surface, v_min: f64, v_max: f64) -> Vec<(f64, f64)> {
+    match surface {
+        Surface::Nurbs(ns) => split_at_knots(v_min, v_max, ns.knots_v()),
+        Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => {
+            vec![(v_min, v_max)]
+        }
+        Surface::Sphere { .. } | Surface::Torus { .. } => split_uniform(v_min, v_max, FRAC_PI_2),
     }
 }
 
@@ -1547,11 +2443,17 @@ fn segments_intersect_2d_exact(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{BrepModel, CoEdge, Edge, Face, Loop};
+    use cadr_nurbs::{NurbsCurve, NurbsSurface};
+
+    use super::{
+        BrepModel, CoEdge, Edge, Face, Loop, Shell, Solid, gauss_legendre_16, make_cone,
+        make_sphere, make_torus,
+    };
+    use crate::arena::{LoopId, ShellId};
     use crate::error::BrepError;
-    use crate::surface::{Curve, Surface};
+    use crate::surface::{Curve, Curve2d, Surface, norm3, sub3};
 
     #[test]
     fn make_box_satisfies_euler_and_integral_properties() -> Result<(), BrepError> {
@@ -1662,6 +2564,7 @@ mod tests {
             start: dummy_v,
             end: dummy_v,
             curve: Curve::line([0.5, 0.5, 0.5], [1.0, 0.0, 0.0])?,
+            t_range: (0.0, 1.0),
             radial_head: None,
         });
         let dummy_face = model.faces.insert(Face {
@@ -1681,6 +2584,7 @@ mod tests {
             edge: e_extra,
             face_loop: dummy_loop,
             sense: true,
+            pcurve: None,
             next: crate::arena::CoEdgeId::new(0, 0),
             prev: crate::arena::CoEdgeId::new(0, 0),
             radial_next: crate::arena::CoEdgeId::new(0, 0),
@@ -1692,6 +2596,202 @@ mod tests {
             model.check_manifold_and_euler(solid),
             Err(BrepError::NonManifoldEdge(_))
         ));
+        Ok(())
+    }
+
+    fn verify_pcurves_match_3d_edges(
+        model: &BrepModel,
+        solid: crate::arena::SolidId,
+    ) -> Result<(), BrepError> {
+        let sol = model
+            .solids
+            .get(solid)
+            .ok_or_else(|| BrepError::InvalidEntityId("solid".to_string()))?;
+        let sh = model
+            .shells
+            .get(sol.outer_shell)
+            .ok_or_else(|| BrepError::InvalidEntityId("shell".to_string()))?;
+        for &fid in &sh.faces {
+            let face = model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId("face".to_string()))?;
+            for ce_id in model.loop_coedges(face.outer_loop)? {
+                let ce = model
+                    .coedges
+                    .get(ce_id)
+                    .ok_or_else(|| BrepError::InvalidEntityId("coedge".to_string()))?;
+                let edge = model
+                    .edges
+                    .get(ce.edge)
+                    .ok_or_else(|| BrepError::InvalidEntityId("edge".to_string()))?;
+                if let Some(pc) = &ce.pcurve {
+                    for k in 0..=8 {
+                        let t =
+                            edge.t_range.0 + (edge.t_range.1 - edge.t_range.0) * ((k as f64) / 8.0);
+                        let uv = pc.eval(t)?;
+                        let p_surf = face.surface.try_eval(uv[0], uv[1])?;
+                        let p_edge = edge.curve.try_eval(t)?;
+                        assert!(
+                            norm3(sub3(p_surf, p_edge)) < 1e-12,
+                            "pcurve mismatch at t={t}: surf={p_surf:?}, edge={p_edge:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gauss_legendre_16_integrates_polynomials_to_degree_31() {
+        let (nodes, weights) = gauss_legendre_16();
+        let mut sum_w = 0.0;
+        for &w in &weights {
+            sum_w += w;
+        }
+        assert!((sum_w - 2.0).abs() < 1e-15);
+        for deg in (0..=30).step_by(2) {
+            let mut sum = 0.0;
+            for (&x, &w) in nodes.iter().zip(weights.iter()) {
+                sum += w * x.powi(deg);
+            }
+            let exact = 2.0 / ((deg + 1) as f64);
+            assert!((sum - exact).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn make_sphere_cone_torus_euler_pcurves_and_integral_properties() -> Result<(), BrepError> {
+        let r_sph = 2.75_f64;
+        let (sph_model, sph_solid) = make_sphere(r_sph)?;
+        let sph_rep = sph_model.check_manifold_and_euler(sph_solid)?;
+        assert_eq!(sph_rep.vertices, 2);
+        assert_eq!(sph_rep.edges, 1);
+        assert_eq!(sph_rep.faces, 1);
+        assert_eq!(sph_rep.euler_characteristic, 2);
+        assert_eq!(sph_rep.genus, 0);
+        let expected_sph_area = 4.0 * PI * r_sph * r_sph;
+        let expected_sph_vol = (4.0 / 3.0) * PI * r_sph.powi(3);
+        assert!((sph_rep.surface_area - expected_sph_area).abs() < 1e-10);
+        assert!((sph_rep.volume - expected_sph_vol).abs() < 1e-10);
+        verify_pcurves_match_3d_edges(&sph_model, sph_solid)?;
+
+        let r_cone = 2.25_f64;
+        let h_cone = 5.5_f64;
+        let (cone_model, cone_solid) = make_cone(r_cone, h_cone)?;
+        let cone_rep = cone_model.check_manifold_and_euler(cone_solid)?;
+        assert_eq!(cone_rep.vertices, 2);
+        assert_eq!(cone_rep.edges, 2);
+        assert_eq!(cone_rep.faces, 2);
+        assert_eq!(cone_rep.euler_characteristic, 2);
+        assert_eq!(cone_rep.genus, 0);
+        let expected_cone_area = PI * r_cone * (r_cone + r_cone.hypot(h_cone));
+        let expected_cone_vol = (1.0 / 3.0) * PI * r_cone * r_cone * h_cone;
+        assert!((cone_rep.surface_area - expected_cone_area).abs() < 1e-10);
+        assert!((cone_rep.volume - expected_cone_vol).abs() < 1e-10);
+        verify_pcurves_match_3d_edges(&cone_model, cone_solid)?;
+
+        let r_maj = 4.5_f64;
+        let r_min = 1.35_f64;
+        let (tor_model, tor_solid) = make_torus(r_maj, r_min)?;
+        let tor_rep = tor_model.check_manifold_and_euler(tor_solid)?;
+        assert_eq!(tor_rep.vertices, 1);
+        assert_eq!(tor_rep.edges, 2);
+        assert_eq!(tor_rep.faces, 1);
+        assert_eq!(tor_rep.euler_characteristic, 0);
+        assert_eq!(tor_rep.genus, 1);
+        let expected_tor_area = 4.0 * PI * PI * r_maj * r_min;
+        let expected_tor_vol = 2.0 * PI * PI * r_maj * r_min * r_min;
+        assert!((tor_rep.surface_area - expected_tor_area).abs() < 1e-10);
+        assert!((tor_rep.volume - expected_tor_vol).abs() < 1e-10);
+        verify_pcurves_match_3d_edges(&tor_model, tor_solid)?;
+
+        assert!(make_sphere(0.0).is_err());
+        assert!(make_cone(1.0, -2.0).is_err());
+        assert!(make_torus(2.0, 2.5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_revolved_sphere_solid_passes_manifold_and_quadrature() -> Result<(), BrepError> {
+        let r = 2.0_f64;
+        let meridian = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            r,
+            -FRAC_PI_2,
+            PI,
+        )?;
+        let nurbs_sph =
+            NurbsSurface::revolve_curve(&meridian, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], TAU)?;
+
+        let mut model = BrepModel::new();
+        let v_south = model.add_vertex([0.0, 0.0, -r])?;
+        let v_north = model.add_vertex([0.0, 0.0, r])?;
+        let e_seam = model.edges.insert(Edge {
+            start: v_south,
+            end: v_north,
+            curve: Curve::nurbs(meridian),
+            t_range: (0.0, 1.0),
+            radial_head: None,
+        });
+
+        let solid_id = model.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = model.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = model.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+
+        // Revolved meridian has du x dv pointing inward, so sense = false orients outward.
+        let fid = model.faces.insert(Face {
+            shell: shell_id,
+            surface: Surface::nurbs(nurbs_sph),
+            exact_plane: None,
+            outer_loop: LoopId::new(0, 0),
+            inner_loops: Vec::new(),
+            sense: false,
+        });
+        let lid = model.add_loop_from_iter(
+            fid,
+            true,
+            [
+                (
+                    e_seam,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 1.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+            ],
+        )?;
+        if let Some(f) = model.faces.get_mut(fid) {
+            f.outer_loop = lid;
+        }
+        if let Some(sh) = model.shells.get_mut(shell_id) {
+            sh.faces = vec![fid];
+        }
+
+        let rep = model.check_manifold_and_euler(solid_id)?;
+        assert_eq!(rep.euler_characteristic, 2);
+        assert!((rep.surface_area - 4.0 * PI * r * r).abs() < 1e-10);
+        assert!((rep.volume - (4.0 / 3.0) * PI * r.powi(3)).abs() < 1e-10);
         Ok(())
     }
 }

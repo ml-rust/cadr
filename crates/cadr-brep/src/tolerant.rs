@@ -1,4 +1,4 @@
-//! Explicit Parasolid-style tolerant B-Rep envelopes, inspection, and validation.
+//! Explicit vertex-edge-face tolerant B-Rep envelopes, inspection, and validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -351,7 +351,7 @@ impl BrepModel {
         Ok(id)
     }
 
-    /// Inspects Parasolid tolerance hierarchy and 17-point geometric deviations across `solid`.
+    /// Inspects the vertex-edge-face tolerance hierarchy and 17-point geometric deviations across `solid`.
     pub fn inspect_tolerances(&self, solid: SolidId) -> Result<ToleranceReport, BrepError> {
         let sol = self
             .solids
@@ -480,7 +480,7 @@ impl BrepModel {
         let mut max_edge_surface_deviation = 0.0_f64;
         let mut max_pcurve_deviation = 0.0_f64;
 
-        // 1. Parasolid tolerance hierarchy + 2. Vertex-to-edge endpoint 3D gaps.
+        // 1. Vertex-edge-face tolerance hierarchy + 2. Vertex-to-edge endpoint 3D gaps.
         for (&eid, adj_faces) in &edge_faces {
             let edge = self
                 .edges

@@ -129,7 +129,7 @@ struct ShellBuildResult {
 /// 1. Free boundary extraction and initial signature snapshot.
 /// 2. Spatial grid vertex clustering (`exact.is_some()` then lowest `VertexId`, no coordinate distortion).
 /// 3. Optional T-junction edge splitting via `subsegment_curve3d` and `subsegment_curve2d`.
-/// 4. Curve-sampled edge matching and merging with pcurve synchronization and Parasolid tolerance propagation.
+/// 4. Curve-sampled edge matching and merging with pcurve synchronization and vertex-edge-face tolerance propagation.
 /// 5. Coherent BFS face orientation repair, signed-volume outward check, manifold/tolerance validation, and history emission.
 pub fn sew_faces(
     model: &mut BrepModel,
@@ -1296,7 +1296,7 @@ fn match_and_merge_edges(
 
             model.set_edge_tolerance(canon_eid, req_e_tol)?;
 
-            // Enforce Parasolid hierarchy: incident vertices >= canon_eid tolerance.
+            // Enforce vertex-edge-face hierarchy: incident vertices >= canon_eid tolerance.
             let mut end_verts = vec![canon_start];
             if canon_end != canon_start {
                 end_verts.push(canon_end);

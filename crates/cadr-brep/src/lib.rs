@@ -3,14 +3,17 @@
 mod arena;
 mod boolean;
 mod error;
+mod fillet;
 mod history;
 mod ssi;
 mod surface;
 mod topology;
+mod trim;
 
 pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 pub use boolean::{BooleanOp, boolean_solids};
 pub use error::BrepError;
+pub use fillet::{chamfer_edges, fillet_edges};
 pub use history::{
     EdgeEvolution, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature, TopoTag,
 };
@@ -28,4 +31,8 @@ pub use surface::{
 pub use topology::{
     BrepModel, CoEdge, Edge, Face, Loop, Shell, Solid, TopologyReport, Vertex, make_cone,
     make_sphere, make_torus,
+};
+pub use trim::{
+    PointInUv, TrimCurveInput, TrimmedEdgeSegment, TrimmedRegion2d, split_face_in_uv,
+    unwrap_periodic_uv_sequence,
 };

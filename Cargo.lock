@@ -125,7 +125,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cadr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cadr-brep",
  "cadr-constraints",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "cadr-brep"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cadr-nurbs",
  "cadr-predicates",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "cadr-constraints"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numr",
  "thiserror",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "cadr-hlr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cadr-brep",
  "cadr-predicates",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "cadr-nurbs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numr",
  "thiserror",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "cadr-predicates"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

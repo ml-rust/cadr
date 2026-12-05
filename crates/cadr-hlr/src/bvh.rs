@@ -133,8 +133,7 @@ impl Bvh {
             return false;
         }
 
-        let mut stack = Vec::with_capacity(64);
-        stack.push(0usize);
+        let mut stack = TraversalStack::new(0);
 
         while let Some(node_idx) = stack.pop() {
             let node = self.nodes[node_idx];
@@ -188,8 +187,7 @@ impl Bvh {
 
         let mut best_t = t_max;
         let mut best_hit: Option<RayHit> = None;
-        let mut stack = Vec::with_capacity(64);
-        stack.push(0usize);
+        let mut stack = TraversalStack::new(0);
 
         while let Some(node_idx) = stack.pop() {
             let node = self.nodes[node_idx];
@@ -235,6 +233,47 @@ impl Bvh {
             }
         }
         best_hit
+    }
+}
+
+struct TraversalStack {
+    inline: [usize; 64],
+    len: usize,
+    spill: Vec<usize>,
+}
+
+impl TraversalStack {
+    #[inline]
+    fn new(root: usize) -> Self {
+        let mut inline = [0usize; 64];
+        inline[0] = root;
+        Self {
+            inline,
+            len: 1,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = idx;
+            self.len += 1;
+        } else {
+            self.spill.push(idx);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(idx) = self.spill.pop() {
+            Some(idx)
+        } else if self.len > 0 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            None
+        }
     }
 }
 
@@ -540,7 +579,7 @@ pub(crate) fn circle_segments(radius: f64, chord_tol: f64) -> usize {
 #[inline]
 pub(crate) fn curve_radius_hint(curve: &Curve) -> Option<f64> {
     match curve {
-        Curve::Line { .. } => None,
+        Curve::Line { .. } | Curve::Nurbs(_) => None,
         Curve::Circle { radius, .. } => Some(*radius),
         Curve::Ellipse { major_radius, .. } => Some(*major_radius),
     }
@@ -585,13 +624,13 @@ pub(crate) fn curve_arc_sampling(
     Ok((t0, span, n_seg))
 }
 
-pub(crate) fn sample_loop_points_3d(
+pub(crate) fn for_each_loop_sample_3d(
     model: &BrepModel,
     loop_id: LoopId,
     chord_tol: f64,
-) -> Result<Vec<[f64; 3]>, HlrError> {
+    mut emit: impl FnMut([f64; 3], Option<EdgeId>),
+) -> Result<(), HlrError> {
     let coedges = model.loop_coedges(loop_id)?;
-    let mut pts = Vec::with_capacity(coedges.len());
     for ce_id in coedges {
         let ce = model
             .coedges
@@ -605,26 +644,37 @@ pub(crate) fn sample_loop_points_3d(
 
         match curve_radius_hint(&edge.curve) {
             None => {
-                pts.push(if ce.sense { p_start } else { p_end });
+                emit(if ce.sense { p_start } else { p_end }, Some(ce.edge));
             }
             Some(radius) => {
                 let (t0, span, n_seg) =
                     curve_arc_sampling(edge, p_start, p_end, radius, chord_tol)?;
                 for k in 0..n_seg {
-                    if k == 0 {
-                        pts.push(if ce.sense { p_start } else { p_end });
+                    let pt = if k == 0 {
+                        if ce.sense { p_start } else { p_end }
                     } else {
                         let frac = if ce.sense {
                             k as f64 / n_seg as f64
                         } else {
                             (n_seg - k) as f64 / n_seg as f64
                         };
-                        pts.push(edge.curve.eval(t0 + frac * span));
-                    }
+                        edge.curve.eval(t0 + frac * span)
+                    };
+                    emit(pt, None);
                 }
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn sample_loop_points_3d(
+    model: &BrepModel,
+    loop_id: LoopId,
+    chord_tol: f64,
+) -> Result<Vec<[f64; 3]>, HlrError> {
+    let mut pts = Vec::new();
+    for_each_loop_sample_3d(model, loop_id, chord_tol, |pt, _| pts.push(pt))?;
     Ok(pts)
 }
 
@@ -771,6 +821,9 @@ fn tessellate_face(
             tessellate_uv_grid(face, solid_id, face_id, dom, n_u, n_v, clip, out);
             Ok(())
         }
+        Surface::Nurbs(_) => Err(HlrError::Brep(BrepError::UnsupportedSurface(
+            "NURBS face tessellation is not supported in HLR".to_string(),
+        ))),
     }
 }
 

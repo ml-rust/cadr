@@ -11,8 +11,8 @@ use cadr_brep::{
 use cadr_predicates::{Orientation, orient2d};
 
 use crate::bvh::{
-    QuadricDomain, angle_in_domain, circle_segments, curve_arc_sampling, curve_radius_hint,
-    edge_endpoints, quadric_uv_bounds, signed_twice_area_2d,
+    QuadricDomain, angle_in_domain, circle_segments, for_each_loop_sample_3d, quadric_uv_bounds,
+    signed_twice_area_2d,
 };
 use crate::error::HlrError;
 use crate::projection::{
@@ -147,9 +147,11 @@ fn slice_face(
             slice_sphere_face(model, face_id, face, plane, plane_surf, chord_tol, out)
         }
         Surface::Cone { .. } => slice_cone_face(model, face_id, face, plane, chord_tol, out),
-        Surface::Torus { .. } => Err(HlrError::Brep(BrepError::UnsupportedSurface(
-            "analytic plane-torus section slicing is not supported".to_string(),
-        ))),
+        Surface::Torus { .. } | Surface::Nurbs(_) => {
+            Err(HlrError::Brep(BrepError::UnsupportedSurface(
+                "analytic plane-torus or plane-NURBS section slicing is not supported".to_string(),
+            )))
+        }
     }
 }
 
@@ -203,40 +205,7 @@ fn extract_planar_loop(
     }
 
     let mut pts3: Vec<([f64; 3], Option<EdgeId>)> = Vec::with_capacity(coedges.len());
-    for ce_id in coedges {
-        let ce = model
-            .coedges
-            .get(ce_id)
-            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
-        let edge = model
-            .edges
-            .get(ce.edge)
-            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
-        let (p_start, p_end) = edge_endpoints(model, edge)?;
-
-        match curve_radius_hint(&edge.curve) {
-            None => {
-                pts3.push((if ce.sense { p_start } else { p_end }, Some(ce.edge)));
-            }
-            Some(radius) => {
-                let (t0, span, n_seg) =
-                    curve_arc_sampling(edge, p_start, p_end, radius, chord_tol)?;
-                for k in 0..n_seg {
-                    let pt = if k == 0 {
-                        if ce.sense { p_start } else { p_end }
-                    } else {
-                        let frac = if ce.sense {
-                            k as f64 / n_seg as f64
-                        } else {
-                            (n_seg - k) as f64 / n_seg as f64
-                        };
-                        edge.curve.eval(t0 + frac * span)
-                    };
-                    pts3.push((pt, None));
-                }
-            }
-        }
-    }
+    for_each_loop_sample_3d(model, loop_id, chord_tol, |pt, eid| pts3.push((pt, eid)))?;
 
     let mut pts2 = Vec::with_capacity(pts3.len());
     for (p3, _) in &pts3 {
@@ -347,7 +316,7 @@ fn intersect_3d_line_with_closed_conic(
             let s = disc.sqrt();
             Some(((-b - s) / a, (-b + s) / a))
         }
-        Curve::Line { .. } => None,
+        Curve::Line { .. } | Curve::Nurbs(_) => None,
     }
 }
 
@@ -378,7 +347,7 @@ fn point_inside_closed_conic(pt3: [f64; 3], curve: &Curve) -> bool {
             let y = dot3(rel, minor_dir) / *minor_radius;
             x * x + y * y < 1.0
         }
-        Curve::Line { .. } => false,
+        Curve::Line { .. } | Curve::Nurbs(_) => false,
     }
 }
 
@@ -507,17 +476,9 @@ fn slice_planar_face(
         return Ok(());
     }
     t_hits.sort_by(f64::total_cmp);
-    let mut unique_t: Vec<f64> = Vec::with_capacity(t_hits.len());
-    for t in t_hits {
-        if let Some(&last) = unique_t.last()
-            && (t - last).abs() <= 1e-9
-        {
-            continue;
-        }
-        unique_t.push(t);
-    }
+    t_hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
 
-    for pair in unique_t.windows(2) {
+    for pair in t_hits.windows(2) {
         let t0 = pair[0];
         let t1 = pair[1];
         if t1 - t0 <= 1e-9 {
@@ -610,7 +571,6 @@ fn slice_cylinder_face(
     let Surface::Cylinder {
         origin: cyl_origin,
         axis: cyl_axis,
-        radius,
         ..
     } = face.surface
     else {
@@ -643,14 +603,9 @@ fn slice_cylinder_face(
             Ok(())
         }
         PlaneCylinderIntersection::Circle(curve) | PlaneCylinderIntersection::Ellipse(curve) => {
-            let max_r = match curve {
-                Curve::Circle { radius: cr, .. } => cr,
-                Curve::Ellipse { major_radius, .. } => major_radius,
-                Curve::Line { .. } => radius,
-            };
             // Express cylinder axial coordinate v(t) = v_c + k_cos * cos(t) + k_sin * sin(t)
             // and intersect against [dom.v_min, dom.v_max] in closed form.
-            let (v_c, k_cos, k_sin) = match &curve {
+            let (max_r, v_c, k_cos, k_sin) = match &curve {
                 Curve::Circle {
                     center,
                     axis,
@@ -660,6 +615,7 @@ fn slice_cylinder_face(
                     let v_dir = cross3(*axis, *ref_dir);
                     let vc = dot3(sub3(*center, cyl_origin), cyl_axis);
                     (
+                        *r,
                         vc,
                         *r * dot3(*ref_dir, cyl_axis),
                         *r * dot3(v_dir, cyl_axis),
@@ -675,12 +631,13 @@ fn slice_cylinder_face(
                     let minor_dir = cross3(*axis, *major_dir);
                     let vc = dot3(sub3(*center, cyl_origin), cyl_axis);
                     (
+                        *major_radius,
                         vc,
                         *major_radius * dot3(*major_dir, cyl_axis),
                         *minor_radius * dot3(minor_dir, cyl_axis),
                     )
                 }
-                Curve::Line { .. } => return Ok(()),
+                Curve::Line { .. } | Curve::Nurbs(_) => return Ok(()),
             };
             let t_intervals =
                 cosine_band_intervals(v_c, k_cos, k_sin, dom.v_min - 1e-11, dom.v_max + 1e-11);
@@ -1300,7 +1257,7 @@ pub(crate) fn point_strictly_inside_ring_2d(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::FRAC_PI_6;
+    use std::f64::consts::{FRAC_PI_6, TAU};
 
     use cadr_brep::{BooleanOp, BrepModel, Curve, Edge, Face, Solid, Surface, boolean_solids};
 
@@ -1441,12 +1398,14 @@ mod tests {
             start: v_bot,
             end: v_bot,
             curve: Curve::circle([0.0, 0.0, z_bot], axis, Some(u_dir), r_bot)?,
+            t_range: (0.0, TAU),
             radial_head: None,
         });
         let e_top = model.edges.insert(Edge {
             start: v_top,
             end: v_top,
             curve: Curve::circle([0.0, 0.0, z_top], axis, Some(u_dir), r_top)?,
+            t_range: (0.0, TAU),
             radial_head: None,
         });
         let seam_dir = sub3(p_top, p_bot);
@@ -1454,6 +1413,7 @@ mod tests {
             start: v_bot,
             end: v_top,
             curve: Curve::line(p_bot, seam_dir)?,
+            t_range: (0.0, norm3(seam_dir)),
             radial_head: None,
         });
 
@@ -1509,6 +1469,7 @@ mod tests {
                     edge: eid,
                     face_loop: ph_loop,
                     sense,
+                    pcurve: None,
                     next: ph_ce,
                     prev: ph_ce,
                     radial_next: ph_ce,

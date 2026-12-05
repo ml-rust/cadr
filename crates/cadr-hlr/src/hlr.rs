@@ -611,7 +611,7 @@ fn extract_analytic_silhouettes(
                             )?;
                         }
                     }
-                    Surface::Plane { .. } | Surface::Torus { .. } => {}
+                    Surface::Plane { .. } | Surface::Torus { .. } | Surface::Nurbs(_) => {}
                 }
             }
         }
@@ -762,16 +762,8 @@ fn collect_2d_splits(
     }
 
     ts.sort_by(f64::total_cmp);
-    let mut unique: Vec<f64> = Vec::with_capacity(ts.len());
-    for t in ts {
-        if let Some(&last) = unique.last()
-            && (t - last).abs() <= 1e-9
-        {
-            continue;
-        }
-        unique.push(t);
-    }
-    Ok(unique)
+    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    Ok(ts)
 }
 
 #[inline]
@@ -827,23 +819,34 @@ fn is_midpoint_occluded(
     let t_bias = (1e-6 * t_max).clamp(1e-9, 1e-4);
     let t_query_max = (t_max - t_bias).max(0.0);
 
-    let mut probe_ignore = Vec::with_capacity(ignore_faces.len());
-    for &fid in ignore_faces {
-        let Some(face) = model.faces.get(fid) else {
-            continue;
-        };
-        if face.surface.kind() == SurfaceKind::Plane {
-            probe_ignore.push(fid);
-        } else {
-            let (u, v) = face.surface.uv_project(p3_mid)?;
-            let n = face.face_normal_at(u, v);
-            if dot3(n, ray_dir) <= 1e-6 {
-                probe_ignore.push(fid);
+    let mut probe_ignore_buf = Vec::new();
+    let probe_ignore: &[FaceId] = if ignore_faces.iter().all(|&fid| {
+        model
+            .faces
+            .get(fid)
+            .is_some_and(|f| f.surface.kind() == SurfaceKind::Plane)
+    }) {
+        ignore_faces
+    } else {
+        probe_ignore_buf.reserve(ignore_faces.len());
+        for &fid in ignore_faces {
+            let Some(face) = model.faces.get(fid) else {
+                continue;
+            };
+            if face.surface.kind() == SurfaceKind::Plane {
+                probe_ignore_buf.push(fid);
+            } else {
+                let (u, v) = face.surface.uv_project(p3_mid)?;
+                let n = face.face_normal_at(u, v);
+                if dot3(n, ray_dir) <= 1e-6 {
+                    probe_ignore_buf.push(fid);
+                }
             }
         }
-    }
+        &probe_ignore_buf
+    };
 
-    if bvh.occludes(ray_origin, ray_dir, 0.0, t_query_max, &probe_ignore) {
+    if bvh.occludes(ray_origin, ray_dir, 0.0, t_query_max, probe_ignore) {
         return Ok(true);
     }
 

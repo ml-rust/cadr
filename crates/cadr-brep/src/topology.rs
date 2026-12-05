@@ -1,6 +1,6 @@
 //! Non-manifold Radial-Edge B-Rep topology, primitive builders, and manifold/Euler checks.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_predicates::{ExactPlane, ExactRational};
@@ -12,7 +12,7 @@ use crate::surface::{
     sub3,
 };
 
-type UvRect = ((f64, f64), (f64, f64));
+pub(crate) type UvRect = ((f64, f64), (f64, f64));
 
 /// Topological vertex holding a 3D position and optional exact rational coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +150,34 @@ pub struct TopologyReport {
     pub volume: f64,
     /// Total surface area across all faces of the solid.
     pub surface_area: f64,
+}
+
+/// Checked loop coedge lists for one face of a solid.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedFaceLoops {
+    /// Face handle.
+    pub(crate) face_id: FaceId,
+    /// Ordered coedges of `outer_loop`.
+    pub(crate) outer_ces: Vec<CoEdgeId>,
+    /// Ordered coedges for each loop in `inner_loops`.
+    pub(crate) inner_ces_list: Vec<Vec<CoEdgeId>>,
+}
+
+/// Manifoldness and connectivity summary returned by [`BrepModel::check_solid_topology`].
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedSolidTopology {
+    /// Distinct vertex handles across all shells of the solid.
+    pub(crate) vertices: BTreeSet<VertexId>,
+    /// Distinct edge handles across all shells of the solid.
+    pub(crate) edges: BTreeSet<EdgeId>,
+    /// Distinct face handles across all shells of the solid.
+    pub(crate) faces: BTreeSet<FaceId>,
+    /// Count of interior hole loops across all faces.
+    pub(crate) inner_loop_count: usize,
+    /// Count of shells (`1 + inner_shells.len()`).
+    pub(crate) shell_count: usize,
+    /// Checked faces grouped by shell.
+    pub(crate) shell_faces: Vec<Vec<CheckedFaceLoops>>,
 }
 
 /// Non-manifold Radial-Edge B-Rep model owning entity arenas.
@@ -1433,10 +1461,12 @@ impl BrepModel {
         }
     }
 
-    /// Checks closedness, edge radial degree `== 2`, opposite twin `sense`, loop non-degeneracy,
-    /// shell connectivity, and Euler-Poincare invariant `V - E + F - R = 2(S - G)`,
-    /// returning a [`TopologyReport`] with volume and surface area.
-    pub fn check_manifold_and_euler(&self, solid_id: SolidId) -> Result<TopologyReport, BrepError> {
+    /// Checks solid closedness, radial degree `== 2`, opposite twin `sense`, loop closure,
+    /// and single-component shell connectivity without integrating face areas or volumes.
+    pub(crate) fn check_solid_topology(
+        &self,
+        solid_id: SolidId,
+    ) -> Result<CheckedSolidTopology, BrepError> {
         let solid = self
             .solids
             .get(solid_id)
@@ -1446,7 +1476,7 @@ impl BrepModel {
         shell_ids.push(solid.outer_shell);
         shell_ids.extend_from_slice(&solid.inner_shells);
 
-        let mut unique_shells = HashSet::new();
+        let mut unique_shells = BTreeSet::new();
         for &sid in &shell_ids {
             if !unique_shells.insert(sid) {
                 return Err(BrepError::DegenerateTopology(format!(
@@ -1468,19 +1498,19 @@ impl BrepModel {
             }
         }
 
-        let mut solid_faces = HashSet::new();
-        let mut solid_edges = HashSet::new();
-        let mut solid_vertices = HashSet::new();
+        let mut solid_faces = BTreeSet::new();
+        let mut solid_edges = BTreeSet::new();
+        let mut solid_vertices = BTreeSet::new();
         let mut inner_loop_count = 0usize;
-        let mut total_volume = 0.0_f64;
-        let mut total_area = 0.0_f64;
+        let mut shell_faces = Vec::with_capacity(shell_ids.len());
 
         for &sid in &shell_ids {
             let sh = self
                 .shells
                 .get(sid)
                 .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {sid:?}")))?;
-            let mut shell_edge_to_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+            let mut shell_edge_to_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+            let mut checked_faces = Vec::with_capacity(sh.faces.len());
 
             for &fid in &sh.faces {
                 if !solid_faces.insert(fid) {
@@ -1498,7 +1528,7 @@ impl BrepModel {
                     )));
                 }
 
-                let mut seen_loops = HashSet::new();
+                let mut seen_loops = BTreeSet::new();
                 let mut check_loop = |lid: LoopId,
                                       expected_outer: bool|
                  -> Result<Vec<CoEdgeId>, BrepError> {
@@ -1522,8 +1552,7 @@ impl BrepModel {
 
                     let mut all_lines = true;
                     let len = ces.len();
-                    for i in 0..len {
-                        let ce_id = ces[i];
+                    for (i, &ce_id) in ces.iter().enumerate() {
                         let ce = self.coedges.get(ce_id).ok_or_else(|| {
                             BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
                         })?;
@@ -1558,12 +1587,14 @@ impl BrepModel {
                         solid_vertices.insert(e.end);
                         shell_edge_to_faces.entry(ce.edge).or_default().push(fid);
 
+                        let next_ce_id = ces.get((i + 1) % len).copied().ok_or_else(|| {
+                            BrepError::DegenerateTopology(format!("empty loop {lid:?}"))
+                        })?;
                         let (_, end_cur) = self.coedge_vertices(ce_id)?;
-                        let (start_next, _) = self.coedge_vertices(ces[(i + 1) % len])?;
+                        let (start_next, _) = self.coedge_vertices(next_ce_id)?;
                         if end_cur != start_next {
                             return Err(BrepError::DegenerateTopology(format!(
-                                "disconnected loop {lid:?} between coedges {ce_id:?} and {:?}",
-                                ces[(i + 1) % len]
+                                "disconnected loop {lid:?} between coedges {ce_id:?} and {next_ce_id:?}"
                             )));
                         }
                     }
@@ -1583,22 +1614,18 @@ impl BrepModel {
                 }
                 inner_loop_count += face.inner_loops.len();
 
-                let (area, vol_contrib) =
-                    self.face_area_and_volume(face, &outer_ces, &inner_ces_list)?;
-                if !area.is_finite() || area <= 0.0 {
-                    return Err(BrepError::DegenerateTopology(format!(
-                        "face {fid:?} has non-positive area {area}"
-                    )));
-                }
-                total_area += area;
-                total_volume += vol_contrib;
+                checked_faces.push(CheckedFaceLoops {
+                    face_id: fid,
+                    outer_ces,
+                    inner_ces_list,
+                });
             }
 
             // Check single-component shell connectivity via face-edge adjacency.
             let Some(&start_face) = sh.faces.first() else {
                 return Err(BrepError::OpenShell(format!("shell {sid:?} is empty")));
             };
-            let mut face_adj: HashMap<FaceId, Vec<FaceId>> = HashMap::new();
+            let mut face_adj: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
             for adj_faces in shell_edge_to_faces.values() {
                 for &fa in adj_faces {
                     for &fb in adj_faces {
@@ -1608,7 +1635,7 @@ impl BrepModel {
                     }
                 }
             }
-            let mut visited = HashSet::new();
+            let mut visited = BTreeSet::new();
             let mut queue = VecDeque::new();
             visited.insert(start_face);
             queue.push_back(start_face);
@@ -1628,23 +1655,27 @@ impl BrepModel {
                     sh.faces.len()
                 )));
             }
+            shell_faces.push(checked_faces);
         }
 
         // Check every edge in solid has radial degree == 2 and opposite twin senses.
         for &eid in &solid_edges {
             let ring = self.edge_coedges(eid)?;
-            if ring.len() < 2 {
-                return Err(BrepError::OpenShell(format!(
-                    "edge {eid:?} is a boundary edge with degree {}",
-                    ring.len()
-                )));
-            }
-            if ring.len() > 2 {
-                return Err(BrepError::NonManifoldEdge(format!(
-                    "edge {eid:?} is non-manifold with radial degree {}",
-                    ring.len()
-                )));
-            }
+            let (ce0, ce1) = match ring.as_slice() {
+                &[ce0, ce1] => (ce0, ce1),
+                s if s.len() < 2 => {
+                    return Err(BrepError::OpenShell(format!(
+                        "edge {eid:?} is a boundary edge with degree {}",
+                        s.len()
+                    )));
+                }
+                s => {
+                    return Err(BrepError::NonManifoldEdge(format!(
+                        "edge {eid:?} is non-manifold with radial degree {}",
+                        s.len()
+                    )));
+                }
+            };
             for &ce_id in &ring {
                 let ce = self.coedges.get(ce_id).ok_or_else(|| {
                     BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
@@ -1661,12 +1692,12 @@ impl BrepModel {
             }
             let s0 = self
                 .coedges
-                .get(ring[0])
+                .get(ce0)
                 .ok_or_else(|| BrepError::InvalidEntityId("missing coedge 0".to_string()))?
                 .sense;
             let s1 = self
                 .coedges
-                .get(ring[1])
+                .get(ce1)
                 .ok_or_else(|| BrepError::InvalidEntityId("missing coedge 1".to_string()))?
                 .sense;
             if s0 == s1 {
@@ -1676,17 +1707,53 @@ impl BrepModel {
             }
         }
 
+        Ok(CheckedSolidTopology {
+            vertices: solid_vertices,
+            edges: solid_edges,
+            faces: solid_faces,
+            inner_loop_count,
+            shell_count: shell_ids.len(),
+            shell_faces,
+        })
+    }
+
+    /// Checks closedness, edge radial degree `== 2`, opposite twin `sense`, loop non-degeneracy,
+    /// shell connectivity, and Euler-Poincare invariant `V - E + F - R = 2(S - G)`,
+    /// returning a [`TopologyReport`] with volume and surface area.
+    pub fn check_manifold_and_euler(&self, solid_id: SolidId) -> Result<TopologyReport, BrepError> {
+        let checked = self.check_solid_topology(solid_id)?;
+        let mut total_volume = 0.0_f64;
+        let mut total_area = 0.0_f64;
+
+        for faces_in_shell in &checked.shell_faces {
+            for fl in faces_in_shell {
+                let face = self.faces.get(fl.face_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing face {:?}", fl.face_id))
+                })?;
+                let (area, vol_contrib) =
+                    self.face_area_and_volume(face, &fl.outer_ces, &fl.inner_ces_list)?;
+                if !area.is_finite() || area <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "face {:?} has non-positive area {area}",
+                        fl.face_id
+                    )));
+                }
+                total_area += area;
+                total_volume += vol_contrib;
+            }
+        }
+
         if total_volume <= 0.0 || !total_volume.is_finite() {
             return Err(BrepError::DegenerateTopology(format!(
                 "solid {solid_id:?} has non-positive volume {total_volume}"
             )));
         }
 
-        let v_cnt = solid_vertices.len();
-        let e_cnt = solid_edges.len();
-        let f_cnt = solid_faces.len();
-        let r_cnt = inner_loop_count;
-        let s_cnt = shell_ids.len();
+        let v_cnt = checked.vertices.len();
+        let e_cnt = checked.edges.len();
+        let f_cnt = checked.faces.len();
+        let r_cnt = checked.inner_loop_count;
+        let s_cnt = checked.shell_count;
 
         let chi = (v_cnt as isize) - (e_cnt as isize) + (f_cnt as isize) - (r_cnt as isize);
         let diff = 2 * (s_cnt as isize) - chi;
@@ -1864,7 +1931,7 @@ impl BrepModel {
         Ok((area, (1.0 / 3.0) * sense_sign * vol_raw))
     }
 
-    fn extract_rect_uv_domain(
+    pub(crate) fn extract_rect_uv_domain(
         &self,
         face: &Face,
         outer_ces: &[CoEdgeId],
@@ -2354,7 +2421,12 @@ pub(crate) fn push_knot_panels(a: f64, b: f64, knots: &[f64], eps: f64, out: &mu
     out.push((prev, b));
 }
 
-fn push_surface_u_panels(surface: &Surface, u_min: f64, u_max: f64, out: &mut Vec<(f64, f64)>) {
+pub(crate) fn push_surface_u_panels(
+    surface: &Surface,
+    u_min: f64,
+    u_max: f64,
+    out: &mut Vec<(f64, f64)>,
+) {
     match surface {
         Surface::Nurbs(ns) => push_knot_panels(u_min, u_max, ns.knots_u(), 1e-14, out),
         Surface::Plane { .. } => {
@@ -2365,7 +2437,12 @@ fn push_surface_u_panels(surface: &Surface, u_min: f64, u_max: f64, out: &mut Ve
     }
 }
 
-fn push_surface_v_panels(surface: &Surface, v_min: f64, v_max: f64, out: &mut Vec<(f64, f64)>) {
+pub(crate) fn push_surface_v_panels(
+    surface: &Surface,
+    v_min: f64,
+    v_max: f64,
+    out: &mut Vec<(f64, f64)>,
+) {
     match surface {
         Surface::Nurbs(ns) => push_knot_panels(v_min, v_max, ns.knots_v(), 1e-14, out),
         Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => {

@@ -5,6 +5,7 @@ mod boolean;
 mod error;
 mod fillet;
 mod history;
+mod mass_props;
 mod sewing;
 mod ssi;
 mod surface;
@@ -23,6 +24,7 @@ pub use history::{
     VertexSignature, resolve_edge, resolve_edge_in_model, resolve_face, resolve_face_in_model,
     resolve_vertex, resolve_vertex_in_model,
 };
+pub use mass_props::{MassProperties, combine_mass_properties};
 pub use sewing::{SewConfig, SewReport, sew_faces};
 pub use ssi::{
     ParameterDomain2d, SsiBranch, intersect_cylinder_cylinder, intersect_plane_cone,

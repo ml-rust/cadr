@@ -266,8 +266,22 @@ fn curves_approx_sync(
 
 pub(crate) type UnwrappedFaceLoops = (Vec<Vec<[f64; 2]>>, ParameterDomain2d, bool);
 pub(crate) type ExtractedFaceUvLoops = (Vec<RawUvSeg>, Vec<Vec<RawUvSeg>>, bool);
+pub(crate) type SignedUvLoopEntry = (Vec<RawUvSeg>, f64);
 type SplitCurvePieces = Vec<(Curve, (f64, f64))>;
 type DcelCyclesResult = (Vec<Vec<(usize, bool)>>, Vec<usize>);
+
+/// Unwrapped 2D `(u, v)` boundary loops with orientation signs preserving original pcurves.
+#[derive(Debug, Clone)]
+pub(crate) struct SignedFaceUvLoops {
+    /// Outer loop UV segments in original traversal order.
+    pub(crate) outer: Vec<RawUvSeg>,
+    /// Multiplier (`+1.0` if CCW in UV, `-1.0` if CW) to orient `outer` counter-clockwise.
+    pub(crate) outer_sign: f64,
+    /// Interior hole loops paired with orientation sign (`+1.0` if CW in UV, `-1.0` if CCW).
+    pub(crate) inners: Vec<SignedUvLoopEntry>,
+    /// 2D parameter-space bounding domain of the outer loop.
+    pub(crate) uv_bounds: ParameterDomain2d,
+}
 
 /// Returns unwrapped 2D boundary loops, 2D bounding domain, and original CCW orientation flag.
 pub(crate) fn face_uv_loops_unwrapped(
@@ -284,38 +298,63 @@ pub(crate) fn face_uv_loops_unwrapped(
     Ok((polys, dom, orig_ccw))
 }
 
-/// Extracts `outer_loop` and `inner_loops` normalized to CCW outer / CW inner in 2D `(u, v)`.
-pub(crate) fn extract_face_uv_segments(
+/// Extracts unwrapped 2D `(u, v)` loops for `face_id` with signed orientation multipliers
+/// so UV integrals keep original [`Curve2d`] segments without reversing circular pcurves.
+pub(crate) fn extract_face_uv_loops_signed(
     model: &BrepModel,
     face_id: FaceId,
-) -> Result<ExtractedFaceUvLoops, BrepError> {
+) -> Result<SignedFaceUvLoops, BrepError> {
     let face = model
         .faces
         .get(face_id)
         .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
 
-    let mut outer = extract_single_loop_uv_segments(model, &face.surface, face.outer_loop)?;
-    let area = loop_signed_area_raw(&outer)?;
-    if area.abs() <= 1e-14 {
-        return Err(BrepError::DegenerateTopology(format!(
-            "face {face_id:?} has degenerate zero-area UV outer loop"
-        )));
+    let extract_checked_loop =
+        |lid: LoopId, label: &str| -> Result<(Vec<RawUvSeg>, f64), BrepError> {
+            let segs = extract_single_loop_uv_segments(model, &face.surface, lid)?;
+            let area = loop_signed_area_raw(&segs)?;
+            if !area.is_finite() || area.abs() <= 1e-14 {
+                return Err(BrepError::DegenerateTopology(format!(
+                    "face {face_id:?} has degenerate zero-area UV {label} loop"
+                )));
+            }
+            Ok((segs, area))
+        };
+
+    let (outer, area) = extract_checked_loop(face.outer_loop, "outer")?;
+    let outer_sign = if area > 0.0 { 1.0 } else { -1.0 };
+
+    let mut inners = Vec::with_capacity(face.inner_loops.len());
+    for &in_lid in &face.inner_loops {
+        let (inner, in_area) = extract_checked_loop(in_lid, "inner")?;
+        let in_sign = if in_area < 0.0 { 1.0 } else { -1.0 };
+        inners.push((inner, in_sign));
     }
-    let orig_uv_is_ccw = area > 0.0;
+
+    let uv_bounds = compute_uv_bounds(&outer)?;
+    Ok(SignedFaceUvLoops {
+        outer,
+        outer_sign,
+        inners,
+        uv_bounds,
+    })
+}
+
+/// Extracts `outer_loop` and `inner_loops` normalized to CCW outer / CW inner in 2D `(u, v)`.
+pub(crate) fn extract_face_uv_segments(
+    model: &BrepModel,
+    face_id: FaceId,
+) -> Result<ExtractedFaceUvLoops, BrepError> {
+    let signed = extract_face_uv_loops_signed(model, face_id)?;
+    let mut outer = signed.outer;
+    let orig_uv_is_ccw = signed.outer_sign > 0.0;
     if !orig_uv_is_ccw {
         reverse_raw_loop(&mut outer)?;
     }
 
-    let mut inners = Vec::with_capacity(face.inner_loops.len());
-    for &in_lid in &face.inner_loops {
-        let mut inner = extract_single_loop_uv_segments(model, &face.surface, in_lid)?;
-        let in_area = loop_signed_area_raw(&inner)?;
-        if in_area.abs() <= 1e-14 {
-            return Err(BrepError::DegenerateTopology(format!(
-                "face {face_id:?} has degenerate zero-area UV inner loop"
-            )));
-        }
-        if in_area > 0.0 {
+    let mut inners = Vec::with_capacity(signed.inners.len());
+    for (mut inner, in_sign) in signed.inners {
+        if in_sign < 0.0 {
             reverse_raw_loop(&mut inner)?;
         }
         inners.push(inner);
@@ -1139,7 +1178,7 @@ fn compute_uv_bounds(segs: &[RawUvSeg]) -> Result<ParameterDomain2d, BrepError> 
     Ok(((u0, u1), (v0, v1)))
 }
 
-fn sample_uv_segs_polygon(segs: &[RawUvSeg]) -> Result<Vec<[f64; 2]>, BrepError> {
+pub(crate) fn sample_uv_segs_polygon(segs: &[RawUvSeg]) -> Result<Vec<[f64; 2]>, BrepError> {
     let mut pts = Vec::new();
     for seg in segs {
         let n = match seg.pcurve {

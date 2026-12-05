@@ -138,6 +138,7 @@ dependencies = [
 name = "cadr-brep"
 version = "0.1.0"
 dependencies = [
+ "cadr-nurbs",
  "cadr-predicates",
  "thiserror",
 ]

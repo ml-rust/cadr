@@ -1,5 +1,6 @@
 //! Error types for Radial-Edge B-Rep topology, analytic surfaces, and Booleans.
 
+use cadr_nurbs::NurbsError;
 use cadr_predicates::PredicateError;
 use thiserror::Error;
 
@@ -9,6 +10,9 @@ pub enum BrepError {
     /// Exact geometric predicate or rational arithmetic error.
     #[error("exact geometric predicate error: {0}")]
     Predicate(#[from] PredicateError),
+    /// NURBS evaluation, interpolation, or projection error.
+    #[error("NURBS geometry error: {0}")]
+    Nurbs(String),
     /// Entity handle is missing, out of bounds, or stale due to generation mismatch.
     #[error("invalid or stale entity handle: {0}")]
     InvalidEntityId(String),
@@ -30,6 +34,12 @@ pub enum BrepError {
     /// Exact planar Boolean operation encountered inconsistent topology or classification.
     #[error("Boolean operation error: {0}")]
     BooleanError(String),
+}
+
+impl From<NurbsError> for BrepError {
+    fn from(err: NurbsError) -> Self {
+        Self::Nurbs(err.to_string())
+    }
 }
 
 #[cfg(test)]

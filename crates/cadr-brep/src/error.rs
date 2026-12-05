@@ -34,6 +34,9 @@ pub enum BrepError {
     /// Exact planar Boolean operation encountered inconsistent topology or classification.
     #[error("Boolean operation error: {0}")]
     BooleanError(String),
+    /// Tolerant B-Rep hierarchy or geometric deviation violation.
+    #[error("tolerance violation: {0}")]
+    ToleranceViolation(String),
 }
 
 impl From<NurbsError> for BrepError {

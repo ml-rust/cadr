@@ -5,8 +5,10 @@ mod boolean;
 mod error;
 mod fillet;
 mod history;
+mod sewing;
 mod ssi;
 mod surface;
+mod tolerant;
 mod topology;
 mod trim;
 
@@ -21,6 +23,7 @@ pub use history::{
     VertexSignature, resolve_edge, resolve_edge_in_model, resolve_face, resolve_face_in_model,
     resolve_vertex, resolve_vertex_in_model,
 };
+pub use sewing::{SewConfig, SewReport, sew_faces};
 pub use ssi::{
     ParameterDomain2d, SsiBranch, intersect_cylinder_cylinder, intersect_plane_cone,
     intersect_sphere_cylinder, intersect_sphere_sphere, intersect_surfaces,
@@ -31,6 +34,9 @@ pub use surface::{
     PlaneCylinderIntersection, PlanePlaneIntersection, PlaneSphereIntersection, Surface,
     SurfaceDerivatives, SurfaceKind, intersect_line_cylinder, intersect_line_plane,
     intersect_line_sphere, intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere,
+};
+pub use tolerant::{
+    DEFAULT_EXACT_TOL, DEFAULT_SEWING_MAX_TOL, ToleranceReport, ToleranceViolation,
 };
 pub use topology::{
     BrepModel, CoEdge, Edge, Face, Loop, Shell, Solid, TopologyReport, Vertex, make_cone,

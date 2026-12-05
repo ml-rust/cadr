@@ -1,6 +1,6 @@
 //! Non-manifold Radial-Edge B-Rep topology, primitive builders, and manifold/Euler checks.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_predicates::{ExactPlane, ExactRational};
@@ -169,13 +169,30 @@ pub struct BrepModel {
     pub shells: GenArena<Shell>,
     /// Solid storage.
     pub solids: GenArena<Solid>,
+    /// Sparse per-vertex tolerance envelopes (`> DEFAULT_EXACT_TOL`).
+    pub(crate) vertex_tolerances: BTreeMap<VertexId, f64>,
+    /// Sparse per-edge tolerance envelopes (`> DEFAULT_EXACT_TOL`).
+    pub(crate) edge_tolerances: BTreeMap<EdgeId, f64>,
+    /// Sparse per-face tolerance envelopes (`> DEFAULT_EXACT_TOL`).
+    pub(crate) face_tolerances: BTreeMap<FaceId, f64>,
 }
 
 impl BrepModel {
     /// Creates an empty [`BrepModel`].
     #[inline]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            vertices: GenArena::new(),
+            edges: GenArena::new(),
+            coedges: GenArena::new(),
+            loops: GenArena::new(),
+            faces: GenArena::new(),
+            shells: GenArena::new(),
+            solids: GenArena::new(),
+            vertex_tolerances: BTreeMap::new(),
+            edge_tolerances: BTreeMap::new(),
+            face_tolerances: BTreeMap::new(),
+        }
     }
 
     /// Inserts a vertex at `point` with exact rational coordinates converted via [`ExactRational::from_f64`].
@@ -506,6 +523,8 @@ impl BrepModel {
             }
         };
 
+        let edge_tol = self.edge_tolerance(edge);
+        let mid_tol = crate::tolerant::DEFAULT_EXACT_TOL.max(edge_tol);
         let mid_v = self.vertices.insert(Vertex {
             point: split_point,
             exact,
@@ -525,6 +544,8 @@ impl BrepModel {
             t_range: range2,
             radial_head: None,
         });
+        self.set_edge_tolerance(edge2, edge_tol)?;
+        self.set_vertex_tolerance(mid_v, mid_tol)?;
 
         for ce_id in ring {
             let (face_loop, sense, prev_id, next_id, orig_pcurve) = {
@@ -1689,7 +1710,7 @@ impl BrepModel {
         })
     }
 
-    fn face_area_and_volume(
+    pub(crate) fn face_area_and_volume(
         &self,
         face: &Face,
         outer_ces: &[CoEdgeId],
@@ -2013,7 +2034,7 @@ impl BrepModel {
         Ok(pts)
     }
 
-    fn planar_loop_signed_area(
+    pub(crate) fn planar_loop_signed_area(
         &self,
         face: &Face,
         ces: &[CoEdgeId],

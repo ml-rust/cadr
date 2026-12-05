@@ -129,6 +129,19 @@ fn project_orthogonal_unit(
     normalize3(proj, label)
 }
 
+/// Classification tag for [`Curve`] variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CurveKind {
+    /// Infinite 3D line.
+    Line,
+    /// 3D circular curve.
+    Circle,
+    /// 3D elliptical curve.
+    Ellipse,
+    /// Clamped 3D rational B-spline (NURBS) curve.
+    Nurbs,
+}
+
 /// Analytic 3D curve primitives.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Curve {
@@ -244,6 +257,17 @@ impl Curve {
     #[inline]
     pub const fn nurbs(curve: NurbsCurve) -> Self {
         Self::Nurbs(curve)
+    }
+
+    /// Returns the [`CurveKind`] tag of this curve.
+    #[inline]
+    pub const fn kind(&self) -> CurveKind {
+        match self {
+            Self::Line { .. } => CurveKind::Line,
+            Self::Circle { .. } => CurveKind::Circle,
+            Self::Ellipse { .. } => CurveKind::Ellipse,
+            Self::Nurbs(_) => CurveKind::Nurbs,
+        }
     }
 
     /// Evaluates the 3D point on the curve at parameter `t`.
@@ -589,7 +613,7 @@ fn project_point_to_ellipse_2d(x: f64, y: f64, a: f64, b: f64) -> f64 {
 }
 
 /// Classification tag for [`Surface`] variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SurfaceKind {
     /// Planar surface.
     Plane,

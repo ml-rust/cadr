@@ -1,7 +1,7 @@
 //! Exact planar Constructive Solid Geometry (CSG) Booleans using rational arithmetic.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr_predicates::{ExactInt, ExactPlane, ExactRational, intersect_line_plane_exact};
@@ -1638,7 +1638,7 @@ fn populate_history(
     op: BooleanOp,
     history: &mut EvolutionHistory,
 ) -> Result<(), BrepError> {
-    let mut face_results: HashMap<(u32, FaceId), (EvolutionKind, Vec<FaceId>)> = HashMap::new();
+    let mut face_results: BTreeMap<(u32, FaceId), (EvolutionKind, Vec<FaceId>)> = BTreeMap::new();
     for (idx, sf) in surviving.iter().enumerate() {
         let out_fid = face_map[idx];
         let entry = face_results
@@ -1665,7 +1665,7 @@ fn populate_history(
         }
     }
 
-    let mut matched_out_edges: HashSet<EdgeId> = HashSet::new();
+    let mut matched_out_edges: BTreeSet<EdgeId> = BTreeSet::new();
     for (edges, src_kind) in [
         (edges_a, EvolutionKind::Modified),
         (
@@ -1698,19 +1698,21 @@ fn populate_history(
                     source: ie.tag,
                     kind: EvolutionKind::Deleted,
                     results: Vec::new(),
+                    signature: None,
                 });
             } else {
                 history.push_edge(EdgeEvolution {
                     source: ie.tag,
                     kind: src_kind,
                     results,
+                    signature: None,
                 });
             }
         }
     }
 
     // Track newly generated intersection edges not derived from any existing edge.
-    let mut generated_by_face: HashMap<TopoTag, Vec<EdgeId>> = HashMap::new();
+    let mut generated_by_face: BTreeMap<TopoTag, Vec<EdgeId>> = BTreeMap::new();
     for (eid, oa, ob) in out_edges {
         if matched_out_edges.contains(eid) {
             continue;
@@ -1723,6 +1725,7 @@ fn populate_history(
             source: tag,
             kind: EvolutionKind::Generated,
             results,
+            signature: None,
         });
     }
 
@@ -1756,6 +1759,7 @@ fn record_all_deleted(faces: &[InputFace], edges: &[InputEdge], history: &mut Ev
             source: e.tag,
             kind: EvolutionKind::Deleted,
             results: Vec::new(),
+            signature: None,
         });
     }
 }
@@ -3692,7 +3696,7 @@ fn populate_curved_history(
     op: BooleanOp,
     history: &mut EvolutionHistory,
 ) -> Result<(), BrepError> {
-    let mut face_results: HashMap<TopoTag, (EvolutionKind, Vec<FaceId>)> = HashMap::new();
+    let mut face_results: BTreeMap<TopoTag, (EvolutionKind, Vec<FaceId>)> = BTreeMap::new();
     for (idx, sf) in surviving.iter().enumerate() {
         let entry = face_results
             .entry(sf.evo_tag)
@@ -3718,7 +3722,7 @@ fn populate_curved_history(
         }
     }
 
-    let mut matched_out: HashSet<EdgeId> = HashSet::new();
+    let mut matched_out: BTreeSet<EdgeId> = BTreeSet::new();
     for (edges, src_kind) in [
         (edges_a, EvolutionKind::Modified),
         (
@@ -3746,18 +3750,20 @@ fn populate_curved_history(
                     source: ie.tag,
                     kind: EvolutionKind::Deleted,
                     results: Vec::new(),
+                    signature: None,
                 });
             } else {
                 history.push_edge(EdgeEvolution {
                     source: ie.tag,
                     kind: src_kind,
                     results,
+                    signature: None,
                 });
             }
         }
     }
 
-    let mut gen_by_face: HashMap<TopoTag, Vec<EdgeId>> = HashMap::new();
+    let mut gen_by_face: BTreeMap<TopoTag, Vec<EdgeId>> = BTreeMap::new();
     for &(eid, ps, pm, pe) in out_edges {
         if matched_out.contains(&eid) {
             continue;
@@ -3770,6 +3776,7 @@ fn populate_curved_history(
             source: tag,
             kind: EvolutionKind::Generated,
             results,
+            signature: None,
         });
     }
 
@@ -3840,6 +3847,7 @@ fn record_all_deleted_curved(
             source: e.tag,
             kind: EvolutionKind::Deleted,
             results: Vec::new(),
+            signature: None,
         });
     }
 }

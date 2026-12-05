@@ -1,7 +1,7 @@
 //! Constant-radius rolling-ball edge fillets (`Cylinder`, `Torus`, `Sphere` corners, NURBS)
 //! and planar/analytic edge chamfers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_nurbs::{NurbsCurve, NurbsSurface, basis_funs, find_span};
@@ -30,12 +30,12 @@ use crate::trim::{
 #[derive(Debug, Clone)]
 struct SolidTopologyInfo {
     faces: Vec<FaceId>,
-    face_sigs: HashMap<FaceId, FaceSignature>,
+    face_sigs: BTreeMap<FaceId, FaceSignature>,
     edges: Vec<EdgeId>,
     input_edges: Vec<CurvedInputEdge>,
-    edge_adj: HashMap<EdgeId, [(FaceId, CoEdgeId, bool); 2]>,
-    vertex_edges: HashMap<VertexId, Vec<EdgeId>>,
-    vertex_faces: HashMap<VertexId, Vec<FaceId>>,
+    edge_adj: BTreeMap<EdgeId, [(FaceId, CoEdgeId, bool); 2]>,
+    vertex_edges: BTreeMap<VertexId, Vec<EdgeId>>,
+    vertex_faces: BTreeMap<VertexId, Vec<FaceId>>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,13 +296,13 @@ fn collect_solid_topology_info(
     shell_ids.extend_from_slice(&solid.inner_shells);
 
     let mut faces = Vec::new();
-    let mut face_sigs = HashMap::new();
-    let mut seen_edges = HashSet::new();
+    let mut face_sigs = BTreeMap::new();
+    let mut seen_edges = BTreeSet::new();
     let mut edges = Vec::new();
     let mut input_edges = Vec::new();
-    let mut edge_coedge_map: HashMap<EdgeId, Vec<(FaceId, CoEdgeId, bool)>> = HashMap::new();
-    let mut vertex_edges: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
-    let mut vertex_faces: HashMap<VertexId, Vec<FaceId>> = HashMap::new();
+    let mut edge_coedge_map: BTreeMap<EdgeId, Vec<(FaceId, CoEdgeId, bool)>> = BTreeMap::new();
+    let mut vertex_edges: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+    let mut vertex_faces: BTreeMap<VertexId, Vec<FaceId>> = BTreeMap::new();
 
     for sid in shell_ids {
         let sh = model
@@ -360,7 +360,7 @@ fn collect_solid_topology_info(
         }
     }
 
-    let mut edge_adj = HashMap::new();
+    let mut edge_adj = BTreeMap::new();
     for (eid, list) in edge_coedge_map {
         if list.len() == 2 {
             edge_adj.insert(eid, [list[0], list[1]]);
@@ -1300,7 +1300,7 @@ fn detect_3edge_planar_corners(
             center: c_sph,
             edges: [tgs[0].edge_id, tgs[1].edge_id, tgs[2].edge_id],
             face: SurvivingCurvedFace {
-                evo_tag: TopoTag::new(0, vid.index(), vid.generation()),
+                evo_tag: TopoTag::from_vertex(0, vid),
                 evo_kind: EvolutionKind::Generated,
                 surface: sph_surf,
                 sense: sph_sense,
@@ -1703,7 +1703,7 @@ fn group_plane_cylinder_rings(
     model: &BrepModel,
     target_geoms: &[TargetEdgeGeom],
 ) -> Result<(Vec<PlaneCylinderRingGroup>, Vec<usize>), BrepError> {
-    let mut by_pair: HashMap<(FaceId, FaceId, bool), Vec<usize>> = HashMap::new();
+    let mut by_pair: BTreeMap<(FaceId, FaceId, bool), Vec<usize>> = BTreeMap::new();
     let mut remaining = Vec::new();
 
     for (idx, tg) in target_geoms.iter().enumerate() {
@@ -2524,8 +2524,8 @@ fn build_feature_history(
     out_edges: &[EdgeSummary],
 ) -> Result<EvolutionHistory, BrepError> {
     let mut history = EvolutionHistory::new();
-    let mut modified_results: HashMap<TopoTag, (EvolutionKind, Vec<FaceId>)> = HashMap::new();
-    let mut generated_results: HashMap<TopoTag, Vec<FaceId>> = HashMap::new();
+    let mut modified_results: BTreeMap<TopoTag, (EvolutionKind, Vec<FaceId>)> = BTreeMap::new();
+    let mut generated_results: BTreeMap<TopoTag, Vec<FaceId>> = BTreeMap::new();
     for (idx, sf) in surviving.iter().enumerate() {
         if sf.evo_kind == EvolutionKind::Generated {
             generated_results
@@ -2575,8 +2575,8 @@ fn build_feature_history(
         });
     }
 
-    let target_set: HashSet<EdgeId> = target_edges.iter().copied().collect();
-    let mut matched_out: HashSet<EdgeId> = HashSet::new();
+    let target_set: BTreeSet<EdgeId> = target_edges.iter().copied().collect();
+    let mut matched_out: BTreeSet<EdgeId> = BTreeSet::new();
     for (idx, ie) in info.input_edges.iter().enumerate() {
         let orig_eid = info.edges[idx];
         if target_set.contains(&orig_eid) {
@@ -2584,6 +2584,7 @@ fn build_feature_history(
                 source: ie.tag,
                 kind: EvolutionKind::Deleted,
                 results: Vec::new(),
+                signature: None,
             });
             continue;
         }
@@ -2602,12 +2603,14 @@ fn build_feature_history(
                 source: ie.tag,
                 kind: EvolutionKind::Deleted,
                 results: Vec::new(),
+                signature: None,
             });
         } else {
             history.push_edge(EdgeEvolution {
                 source: ie.tag,
                 kind: EvolutionKind::Modified,
                 results,
+                signature: None,
             });
         }
     }
@@ -2626,6 +2629,7 @@ fn build_feature_history(
             source: src_tag,
             kind: EvolutionKind::Generated,
             results: generated_edges,
+            signature: None,
         });
     }
 

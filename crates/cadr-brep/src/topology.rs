@@ -2265,7 +2265,7 @@ pub fn make_torus(major_radius: f64, minor_radius: f64) -> Result<(BrepModel, So
     Ok((model, solid))
 }
 
-fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
+pub(crate) fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
     const N: usize = 16;
     let mut nodes = [0.0_f64; N];
     let mut weights = [0.0_f64; N];

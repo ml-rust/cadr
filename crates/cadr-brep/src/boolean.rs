@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr_predicates::{ExactInt, ExactPlane, ExactRational, intersect_line_plane_exact};
 
@@ -10,10 +11,20 @@ use crate::error::BrepError;
 use crate::history::{
     EdgeEvolution, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature, TopoTag,
 };
-use crate::surface::{Curve, Surface, SurfaceKind, dot3, norm3, sub3};
+use crate::ssi::{ParameterDomain2d, SsiBranch, intersect_surfaces_bounded};
+use crate::surface::{
+    Curve, Curve2d, LinePlaneIntersection, LineQuadricIntersection, Surface, SurfaceKind, add3,
+    cross3, dot3, intersect_line_cylinder, intersect_line_plane, intersect_line_sphere, norm_sq3,
+    norm3, normalize3, scale3, sub3,
+};
 use crate::topology::{
     BrepModel, Edge, Face, Shell, Solid, cross3_rat, in_bbox_2d_rat, orient2d_rat,
     signed_twice_area_2d_exact, sub3_rat,
+};
+use crate::trim::{
+    PointInUv, TrimCurveInput, TrimmedEdgeSegment, add_loop_with_pcurves,
+    build_synchronized_pcurve, classify_uv_point_in_face, face_uv_loops_unwrapped,
+    reverse_trimmed_loop, split_face_in_uv, surface_periodicity,
 };
 
 /// Boolean set operation between two closed B-Rep solids.
@@ -144,8 +155,12 @@ struct SurvivingFace {
     inners: Vec<Vec<ExactPoint3>>,
 }
 
-/// Computes an exact Boolean operation (`Union`, `Difference`, or `Intersection`) between two
-/// closed planar B-Rep solids, returning the resulting [`BrepModel`] and [`EvolutionHistory`].
+/// Computes a Boolean operation (`Union`, `Difference`, or `Intersection`) between two
+/// closed B-Rep solids, returning the resulting [`BrepModel`] and [`EvolutionHistory`].
+///
+/// Purely planar solids with straight edges run on the exact rational pipeline; solids
+/// containing curved surfaces (`Cylinder`, `Cone`, `Sphere`, `Torus`, `Nurbs`) or curved
+/// edges run on the hybrid SSI + `(u, v)` trimming + ray-casting Boolean pipeline.
 pub fn boolean_solids(
     model_a: &BrepModel,
     solid_a: SolidId,
@@ -156,6 +171,60 @@ pub fn boolean_solids(
     let _ = model_a.check_manifold_and_euler(solid_a)?;
     let _ = model_b.check_manifold_and_euler(solid_b)?;
 
+    if is_pure_planar_linear(model_a, solid_a)? && is_pure_planar_linear(model_b, solid_b)? {
+        return boolean_solids_planar(model_a, solid_a, model_b, solid_b, op);
+    }
+
+    boolean_solids_curved(model_a, solid_a, model_b, solid_b, op)
+}
+
+fn is_pure_planar_linear(model: &BrepModel, solid_id: SolidId) -> Result<bool, BrepError> {
+    let solid = model
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing solid {solid_id:?}")))?;
+    let mut shell_ids = Vec::with_capacity(1 + solid.inner_shells.len());
+    shell_ids.push(solid.outer_shell);
+    shell_ids.extend_from_slice(&solid.inner_shells);
+
+    for sid in shell_ids {
+        let sh = model
+            .shells
+            .get(sid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {sid:?}")))?;
+        for &fid in &sh.faces {
+            let face = model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+            if face.surface.kind() != SurfaceKind::Plane {
+                return Ok(false);
+            }
+            for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+                for ce_id in model.loop_coedges(lid)? {
+                    let ce = model.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    let e = model.edges.get(ce.edge).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                    })?;
+                    if !matches!(e.curve, Curve::Line { .. }) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn boolean_solids_planar(
+    model_a: &BrepModel,
+    solid_a: SolidId,
+    model_b: &BrepModel,
+    solid_b: SolidId,
+    op: BooleanOp,
+) -> Result<(BrepModel, EvolutionHistory), BrepError> {
     let (faces_a, edges_a) = extract_solid_data(model_a, solid_a, 0)?;
     let (faces_b, edges_b) = extract_solid_data(model_b, solid_b, 1)?;
 
@@ -754,8 +823,9 @@ fn build_cells_from_segments(
 }
 
 fn prune_degree_one_edges(num_verts: usize, mut edges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut deg = vec![0usize; num_verts];
     loop {
-        let mut deg = vec![0usize; num_verts];
+        deg.fill(0);
         for &(u, v) in &edges {
             deg[u] += 1;
             deg[v] += 1;
@@ -1362,38 +1432,7 @@ fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, B
     }
 
     // Group faces into connected components -> shells.
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); surviving.len()];
-    for f_list in edge_to_faces.values() {
-        for &fa in f_list {
-            for &fb in f_list {
-                if fa != fb {
-                    adj[fa].push(fb);
-                }
-            }
-        }
-    }
-
-    let mut visited = vec![false; surviving.len()];
-    let mut components: Vec<Vec<usize>> = Vec::new();
-    for start in 0..surviving.len() {
-        if visited[start] {
-            continue;
-        }
-        let mut comp = Vec::new();
-        let mut q = VecDeque::new();
-        visited[start] = true;
-        q.push_back(start);
-        while let Some(cur) = q.pop_front() {
-            comp.push(cur);
-            for &nb in &adj[cur] {
-                if !visited[nb] {
-                    visited[nb] = true;
-                    q.push_back(nb);
-                }
-            }
-        }
-        components.push(comp);
-    }
+    let components = group_face_components(surviving.len(), &edge_to_faces);
 
     // Remove placeholder shell and allocate real shells/solids.
     model.shells.remove(placeholder_shell);
@@ -1416,40 +1455,10 @@ fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, B
             comp_faces.push(fid);
         }
 
-        if vol > 0.0 {
-            let solid_id = model.solids.insert(Solid {
-                outer_shell: ShellId::new(0, 0),
-                inner_shells: Vec::new(),
-            });
-            let sh_id = model.shells.insert(Shell {
-                solid: solid_id,
-                faces: Vec::new(),
-            });
-            if let Some(s) = model.solids.get_mut(solid_id) {
-                s.outer_shell = sh_id;
-            }
-            for &fid in &comp_faces {
-                if let Some(f) = model.faces.get_mut(fid) {
-                    f.shell = sh_id;
-                }
-            }
-            if let Some(sh) = model.shells.get_mut(sh_id) {
-                sh.faces = comp_faces;
-            }
+        let (solid_opt, sh_id) = insert_shell_component(&mut model, comp_faces, vol > 0.0);
+        if let Some(solid_id) = solid_opt {
             positive_solids.push((solid_id, vol));
         } else {
-            let sh_id = model.shells.insert(Shell {
-                solid: SolidId::new(0, 0),
-                faces: Vec::new(),
-            });
-            for &fid in &comp_faces {
-                if let Some(f) = model.faces.get_mut(fid) {
-                    f.shell = sh_id;
-                }
-            }
-            if let Some(sh) = model.shells.get_mut(sh_id) {
-                sh.faces = comp_faces;
-            }
             let sample = surviving[comp[0]].outer[0].clone();
             cavity_shells.push((sh_id, sample));
         }
@@ -1487,6 +1496,76 @@ fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, B
     }
 
     Ok((model, face_ids, edge_records))
+}
+
+fn group_face_components(
+    num_faces: usize,
+    edge_to_faces: &HashMap<EdgeId, Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_faces];
+    for f_list in edge_to_faces.values() {
+        for &fa in f_list {
+            for &fb in f_list {
+                if fa != fb {
+                    adj[fa].push(fb);
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; num_faces];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for start in 0..num_faces {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(cur) = q.pop_front() {
+            comp.push(cur);
+            for &nb in &adj[cur] {
+                if !visited[nb] {
+                    visited[nb] = true;
+                    q.push_back(nb);
+                }
+            }
+        }
+        components.push(comp);
+    }
+    components
+}
+
+fn insert_shell_component(
+    model: &mut BrepModel,
+    comp_faces: Vec<FaceId>,
+    is_positive: bool,
+) -> (Option<SolidId>, ShellId) {
+    let solid_opt = is_positive.then(|| {
+        model.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        })
+    });
+    let sh_id = model.shells.insert(Shell {
+        solid: solid_opt.unwrap_or_else(|| SolidId::new(0, 0)),
+        faces: Vec::new(),
+    });
+    if let Some(solid_id) = solid_opt
+        && let Some(s) = model.solids.get_mut(solid_id)
+    {
+        s.outer_shell = sh_id;
+    }
+    for &fid in &comp_faces {
+        if let Some(f) = model.faces.get_mut(fid) {
+            f.shell = sh_id;
+        }
+    }
+    if let Some(sh) = model.shells.get_mut(sh_id) {
+        sh.faces = comp_faces;
+    }
+    (solid_opt, sh_id)
 }
 
 fn get_or_insert_model_vertex(
@@ -1847,6 +1926,1924 @@ fn bboxes_overlap(
     true
 }
 
+// ===========================================================================
+// Curved B-Rep Boolean Pipeline (SSI + 2D UV Trimming + Ray Classification)
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct TriPatch {
+    p: [[f64; 3]; 3],
+    uv: [[f64; 2]; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+struct CurvedInputFace {
+    source: u32,
+    face_id: FaceId,
+    surface: Surface,
+    sense: bool,
+    uv_loops: Vec<Vec<[f64; 2]>>,
+    uv_dom: ParameterDomain2d,
+    ssi_dom: ParameterDomain2d,
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    tris: Vec<TriPatch>,
+    signature: FaceSignature,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CurvedInputEdge {
+    pub(crate) tag: TopoTag,
+    pub(crate) curve: Curve,
+    pub(crate) t_range: (f64, f64),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SurvivingCurvedFace {
+    pub(crate) evo_tag: TopoTag,
+    pub(crate) evo_kind: EvolutionKind,
+    pub(crate) surface: Surface,
+    pub(crate) sense: bool,
+    pub(crate) outer: Vec<TrimmedEdgeSegment>,
+    pub(crate) inners: Vec<Vec<TrimmedEdgeSegment>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RayStatus {
+    Clear(usize),
+    Graze,
+}
+
+fn boolean_solids_curved(
+    model_a: &BrepModel,
+    solid_a: SolidId,
+    model_b: &BrepModel,
+    solid_b: SolidId,
+    op: BooleanOp,
+) -> Result<(BrepModel, EvolutionHistory), BrepError> {
+    let (faces_a, edges_a) = extract_curved_solid_data(model_a, solid_a, 0)?;
+    let (faces_b, edges_b) = extract_curved_solid_data(model_b, solid_b, 1)?;
+
+    let mut trims_a: Vec<Vec<TrimCurveInput>> = vec![Vec::new(); faces_a.len()];
+    let mut trims_b: Vec<Vec<TrimCurveInput>> = vec![Vec::new(); faces_b.len()];
+
+    for (ia, fa) in faces_a.iter().enumerate() {
+        for (ib, fb) in faces_b.iter().enumerate() {
+            if !aabb_overlap3(fa.bbox_min, fa.bbox_max, fb.bbox_min, fb.bbox_max, 1e-4) {
+                continue;
+            }
+            let branches = intersect_surfaces_bounded(
+                &fa.surface,
+                Some(fa.ssi_dom),
+                &fb.surface,
+                Some(fb.ssi_dom),
+                1e-9,
+            )?;
+
+            for branch in branches {
+                match branch {
+                    SsiBranch::Point(_) => {}
+                    SsiBranch::Coincident => {
+                        collect_face_boundary_trims(model_b, fb.face_id, &mut trims_a[ia])?;
+                        collect_face_boundary_trims(model_a, fa.face_id, &mut trims_b[ib])?;
+                    }
+                    SsiBranch::Curve3d {
+                        curve,
+                        t_range,
+                        pcurve1,
+                        pcurve2,
+                    } => {
+                        let clipped_range = match t_range {
+                            Some(tr) if tr.0 < tr.1 && tr.0.is_finite() && tr.1.is_finite() => tr,
+                            _ => {
+                                let Some(tr) = clip_curve_to_aabbs(
+                                    &curve,
+                                    (fa.bbox_min, fa.bbox_max),
+                                    (fb.bbox_min, fb.bbox_max),
+                                ) else {
+                                    continue;
+                                };
+                                tr
+                            }
+                        };
+                        trims_a[ia].push(TrimCurveInput {
+                            curve3d: curve.clone(),
+                            t_range: clipped_range,
+                            pcurve_hint: pcurve1,
+                        });
+                        trims_b[ib].push(TrimCurveInput {
+                            curve3d: curve,
+                            t_range: clipped_range,
+                            pcurve_hint: pcurve2,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut surviving = Vec::new();
+    process_curved_operand(model_a, &faces_a, &trims_a, &faces_b, 0, op, &mut surviving)?;
+    process_curved_operand(model_b, &faces_b, &trims_b, &faces_a, 1, op, &mut surviving)?;
+
+    let mut history = EvolutionHistory::new();
+    if surviving.is_empty() {
+        record_all_deleted_curved(&faces_a, &edges_a, &mut history);
+        record_all_deleted_curved(&faces_b, &edges_b, &mut history);
+        return Ok((BrepModel::new(), history));
+    }
+
+    let (out_model, face_map, out_edges) = stitch_curved_faces(&surviving)?;
+    populate_curved_history(
+        &faces_a,
+        &faces_b,
+        &edges_a,
+        &edges_b,
+        &surviving,
+        &face_map,
+        &out_edges,
+        op,
+        &mut history,
+    )?;
+
+    for (sid, _) in out_model.solids.iter() {
+        let _ = out_model.check_manifold_and_euler(sid)?;
+    }
+
+    Ok((out_model, history))
+}
+
+fn extract_curved_solid_data(
+    model: &BrepModel,
+    solid_id: SolidId,
+    source: u32,
+) -> Result<(Vec<CurvedInputFace>, Vec<CurvedInputEdge>), BrepError> {
+    let solid = model
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing solid {solid_id:?}")))?;
+    let mut shell_ids = Vec::with_capacity(1 + solid.inner_shells.len());
+    shell_ids.push(solid.outer_shell);
+    shell_ids.extend_from_slice(&solid.inner_shells);
+
+    let mut faces = Vec::new();
+    let mut seen_edges = HashSet::new();
+    let mut edges = Vec::new();
+
+    for sid in shell_ids {
+        let sh = model
+            .shells
+            .get(sid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {sid:?}")))?;
+        for &fid in &sh.faces {
+            let face = model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+            let (uv_loops, uv_dom, _) = face_uv_loops_unwrapped(model, fid)?;
+            let (bbox_min, bbox_max) = compute_face_3d_bbox(model, face, &uv_loops, uv_dom)?;
+            let ssi_dom = compute_ssi_domain(&face.surface, uv_dom, (bbox_min, bbox_max));
+            let tris = build_ray_triangles(&face.surface, uv_dom)?;
+            let (kind, normal, centroid, area) = model.face_centroid_and_area(fid)?;
+
+            for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+                for ce_id in model.loop_coedges(lid)? {
+                    let ce = model.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    if seen_edges.insert(ce.edge) {
+                        let e = model.edges.get(ce.edge).ok_or_else(|| {
+                            BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                        })?;
+                        edges.push(CurvedInputEdge {
+                            tag: TopoTag::from_edge(source, ce.edge),
+                            curve: e.curve.clone(),
+                            t_range: e.t_range,
+                        });
+                    }
+                }
+            }
+
+            faces.push(CurvedInputFace {
+                source,
+                face_id: fid,
+                surface: face.surface.clone(),
+                sense: face.sense,
+                uv_loops,
+                uv_dom,
+                ssi_dom,
+                bbox_min,
+                bbox_max,
+                tris,
+                signature: FaceSignature {
+                    kind,
+                    normal,
+                    centroid,
+                    area,
+                },
+            });
+        }
+    }
+
+    Ok((faces, edges))
+}
+
+fn compute_face_3d_bbox(
+    model: &BrepModel,
+    face: &Face,
+    uv_loops: &[Vec<[f64; 2]>],
+    uv_dom: ParameterDomain2d,
+) -> Result<([f64; 3], [f64; 3]), BrepError> {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut expand = |p: [f64; 3]| {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+        }
+    };
+
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        for ce_id in model.loop_coedges(lid)? {
+            let ce = model
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = model
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            let n = if matches!(e.curve, Curve::Line { .. }) {
+                2usize
+            } else {
+                24usize
+            };
+            for k in 0..=n {
+                let t = e.t_range.0 + (e.t_range.1 - e.t_range.0) * ((k as f64) / (n as f64));
+                expand(e.curve.try_eval(t)?);
+            }
+        }
+    }
+
+    if face.surface.kind() != SurfaceKind::Plane {
+        let ((u0, u1), (v0, v1)) = uv_dom;
+        for iu in 0..=10 {
+            let u = u0 + (u1 - u0) * ((iu as f64) / 10.0);
+            for iv in 0..=10 {
+                let v = v0 + (v1 - v0) * ((iv as f64) / 10.0);
+                if classify_uv_point_in_face(&face.surface, [u, v], uv_loops, uv_dom, 1e-6)
+                    != PointInUv::Outside
+                {
+                    expand(face.surface.try_eval(u, v)?);
+                }
+            }
+        }
+    }
+
+    Ok((bmin, bmax))
+}
+
+fn compute_ssi_domain(
+    surf: &Surface,
+    uv_dom: ParameterDomain2d,
+    bbox: ([f64; 3], [f64; 3]),
+) -> ParameterDomain2d {
+    let diag = norm3(sub3(bbox.1, bbox.0)).max(1.0);
+    let pad = 0.05 * diag;
+    let ((u0, u1), (v0, v1)) = uv_dom;
+    match surf {
+        Surface::Plane { .. } => ((u0 - pad, u1 + pad), (v0 - pad, v1 + pad)),
+        Surface::Cylinder { .. } => {
+            let u_dom = if (u1 - u0 - TAU).abs() <= 1e-4 {
+                (u0, u0 + TAU)
+            } else {
+                (u0 - 0.05, u1 + 0.05)
+            };
+            (u_dom, (v0 - pad, v1 + pad))
+        }
+        Surface::Cone { .. } => {
+            let u_dom = if (u1 - u0 - TAU).abs() <= 1e-4 {
+                (u0, u0 + TAU)
+            } else {
+                (u0 - 0.05, u1 + 0.05)
+            };
+            let va = if v0 >= 0.0 {
+                (v0 - pad).max(1e-7)
+            } else {
+                v0 - pad
+            };
+            (u_dom, (va, v1 + pad))
+        }
+        Surface::Sphere { .. } => {
+            let u_dom = if (u1 - u0 - TAU).abs() <= 1e-4 {
+                (u0, u0 + TAU)
+            } else {
+                (u0 - 0.05, u1 + 0.05)
+            };
+            let va = (v0 - 0.05).max(-FRAC_PI_2 + 1e-7);
+            let vb = (v1 + 0.05).min(FRAC_PI_2 - 1e-7);
+            (u_dom, (va, vb.max(va + 1e-5)))
+        }
+        Surface::Torus { .. } => {
+            let u_dom = if (u1 - u0 - TAU).abs() <= 1e-4 {
+                (u0, u0 + TAU)
+            } else {
+                (u0 - 0.05, u1 + 0.05)
+            };
+            let v_dom = if (v1 - v0 - TAU).abs() <= 1e-4 {
+                (v0, v0 + TAU)
+            } else {
+                (v0 - 0.05, v1 + 0.05)
+            };
+            (u_dom, v_dom)
+        }
+        Surface::Nurbs(ns) => {
+            let (du0, du1) = ns.domain_u();
+            let (dv0, dv1) = ns.domain_v();
+            ((u0.max(du0), u1.min(du1)), (v0.max(dv0), v1.min(dv1)))
+        }
+    }
+}
+
+fn build_ray_triangles(
+    surf: &Surface,
+    uv_dom: ParameterDomain2d,
+) -> Result<Vec<TriPatch>, BrepError> {
+    let (nu, nv) = match surf {
+        Surface::Torus { .. } => (24usize, 24usize),
+        Surface::Nurbs(ns) => (
+            (ns.num_u() * 3).clamp(16, 28),
+            (ns.num_v() * 3).clamp(16, 28),
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    let ((u0, u1), (v0, v1)) = uv_dom;
+    let mut pts = Vec::with_capacity((nu + 1) * (nv + 1));
+    let mut uvs = Vec::with_capacity((nu + 1) * (nv + 1));
+    for i in 0..=nu {
+        let u = u0 + (u1 - u0) * ((i as f64) / (nu as f64));
+        for j in 0..=nv {
+            let v = v0 + (v1 - v0) * ((j as f64) / (nv as f64));
+            pts.push(surf.try_eval(u, v)?);
+            uvs.push([u, v]);
+        }
+    }
+    let stride = nv + 1;
+    let mut tris = Vec::with_capacity(nu * nv * 2);
+    for i in 0..nu {
+        for j in 0..nv {
+            let i00 = i * stride + j;
+            let i10 = (i + 1) * stride + j;
+            let i01 = i * stride + (j + 1);
+            let i11 = (i + 1) * stride + (j + 1);
+            for tri in [[i00, i10, i11], [i00, i11, i01]] {
+                let p = [pts[tri[0]], pts[tri[1]], pts[tri[2]]];
+                let uv = [uvs[tri[0]], uvs[tri[1]], uvs[tri[2]]];
+                let mut bmin = p[0];
+                let mut bmax = p[0];
+                for q in &p[1..] {
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(q[k]);
+                        bmax[k] = bmax[k].max(q[k]);
+                    }
+                }
+                for k in 0..3 {
+                    bmin[k] -= 1e-5;
+                    bmax[k] += 1e-5;
+                }
+                tris.push(TriPatch { p, uv, bmin, bmax });
+            }
+        }
+    }
+    Ok(tris)
+}
+
+fn collect_face_boundary_trims(
+    model: &BrepModel,
+    face_id: FaceId,
+    out: &mut Vec<TrimCurveInput>,
+) -> Result<(), BrepError> {
+    let face = model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        for ce_id in model.loop_coedges(lid)? {
+            let ce = model
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = model
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            out.push(TrimCurveInput {
+                curve3d: e.curve.clone(),
+                t_range: e.t_range,
+                pcurve_hint: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn clip_curve_to_aabbs(
+    curve: &Curve,
+    ba: ([f64; 3], [f64; 3]),
+    bb: ([f64; 3], [f64; 3]),
+) -> Option<(f64, f64)> {
+    let (origin, dir) = match curve {
+        Curve::Line { origin, dir } => (origin, dir),
+        Curve::Circle { .. } | Curve::Ellipse { .. } => return Some((0.0, TAU)),
+        Curve::Nurbs(nc) => return Some(nc.domain()),
+    };
+    let mut cmin = [
+        ba.0[0].max(bb.0[0]),
+        ba.0[1].max(bb.0[1]),
+        ba.0[2].max(bb.0[2]),
+    ];
+    let mut cmax = [
+        ba.1[0].min(bb.1[0]),
+        ba.1[1].min(bb.1[1]),
+        ba.1[2].min(bb.1[2]),
+    ];
+    let diag = norm3(sub3(cmax, cmin)).max(1.0);
+    let pad = 0.05 * diag + 0.05;
+    for k in 0..3 {
+        cmin[k] -= pad;
+        cmax[k] += pad;
+    }
+
+    let mut t_lo = f64::NEG_INFINITY;
+    let mut t_hi = f64::INFINITY;
+    for k in 0..3 {
+        if dir[k].abs() <= 1e-14 {
+            if origin[k] < cmin[k] || origin[k] > cmax[k] {
+                return None;
+            }
+        } else {
+            let t0 = (cmin[k] - origin[k]) / dir[k];
+            let t1 = (cmax[k] - origin[k]) / dir[k];
+            t_lo = t_lo.max(t0.min(t1));
+            t_hi = t_hi.min(t0.max(t1));
+        }
+    }
+    if t_lo.is_finite() && t_hi.is_finite() && t_hi > t_lo + 1e-9 {
+        Some((t_lo, t_hi))
+    } else {
+        None
+    }
+}
+
+fn process_curved_operand(
+    model: &BrepModel,
+    own_faces: &[CurvedInputFace],
+    trims: &[Vec<TrimCurveInput>],
+    other_faces: &[CurvedInputFace],
+    source: u32,
+    op: BooleanOp,
+    surviving: &mut Vec<SurvivingCurvedFace>,
+) -> Result<(), BrepError> {
+    for (face, face_trims) in own_faces.iter().zip(trims.iter()) {
+        let regions = split_face_in_uv(model, face.face_id, face_trims)?;
+        let evo_kind = if source == 1 && op == BooleanOp::Difference {
+            EvolutionKind::Generated
+        } else {
+            EvolutionKind::Modified
+        };
+
+        for mut reg in regions {
+            let class = classify_curved_region(face, reg.interior_uv, other_faces)?;
+            let keep_flip = match (source, op, class) {
+                (0, BooleanOp::Union, CellClass::Outside | CellClass::CoplanarSame)
+                | (0, BooleanOp::Intersection, CellClass::Inside | CellClass::CoplanarSame)
+                | (0, BooleanOp::Difference, CellClass::Outside | CellClass::CoplanarOpposite)
+                | (1, BooleanOp::Union, CellClass::Outside)
+                | (1, BooleanOp::Intersection, CellClass::Inside) => Some(false),
+                (1, BooleanOp::Difference, CellClass::Inside) => Some(true),
+                _ => None,
+            };
+            let Some(flip) = keep_flip else {
+                continue;
+            };
+
+            let want_ccw = reg.orig_uv_is_ccw ^ flip;
+            if !want_ccw {
+                reverse_trimmed_loop(&mut reg.outer);
+                for inner in &mut reg.inners {
+                    reverse_trimmed_loop(inner);
+                }
+            }
+
+            surviving.push(SurvivingCurvedFace {
+                evo_tag: TopoTag::from_face(face.source, face.face_id),
+                evo_kind,
+                surface: face.surface.clone(),
+                sense: face.sense ^ flip,
+                outer: reg.outer,
+                inners: reg.inners,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn classify_curved_region(
+    face: &CurvedInputFace,
+    interior_uv: [f64; 2],
+    other_faces: &[CurvedInputFace],
+) -> Result<CellClass, BrepError> {
+    let p3 = face.surface.try_eval(interior_uv[0], interior_uv[1])?;
+    let n_out = if face.sense {
+        face.surface.try_normal(interior_uv[0], interior_uv[1])?
+    } else {
+        scale3(
+            face.surface.try_normal(interior_uv[0], interior_uv[1])?,
+            -1.0,
+        )
+    };
+
+    for other in other_faces {
+        if !point_in_aabb3(p3, other.bbox_min, other.bbox_max, 1e-5) {
+            continue;
+        }
+        let Ok((ou, ov)) = other.surface.uv_project(p3) else {
+            continue;
+        };
+        let Ok(q3) = other.surface.try_eval(ou, ov) else {
+            continue;
+        };
+        if norm3(sub3(p3, q3)) > 1e-6 {
+            continue;
+        }
+        let Ok(n_other_raw) = other.surface.try_normal(ou, ov) else {
+            continue;
+        };
+        let n_other = if other.sense {
+            n_other_raw
+        } else {
+            scale3(n_other_raw, -1.0)
+        };
+        let n_dot = dot3(n_out, n_other);
+        if n_dot.abs() < 1.0 - 1e-4 {
+            continue;
+        }
+        if classify_uv_point_in_face(
+            &other.surface,
+            [ou, ov],
+            &other.uv_loops,
+            other.uv_dom,
+            1e-6,
+        ) != PointInUv::Inside
+        {
+            continue;
+        }
+        // Check 2 nearby surface probes to distinguish coincident surfaces from isolated tangency.
+        let eps = 1e-3;
+        let mut coincident_probes = true;
+        for (du, dv) in [(eps, 0.0), (0.0, eps)] {
+            if let Ok(p_probe) = face
+                .surface
+                .try_eval(interior_uv[0] + du, interior_uv[1] + dv)
+                && let Ok((pu, pv)) = other.surface.uv_project(p_probe)
+                && let Ok(q_probe) = other.surface.try_eval(pu, pv)
+                && norm3(sub3(p_probe, q_probe)) > 1e-5
+            {
+                coincident_probes = false;
+                break;
+            }
+        }
+        if coincident_probes {
+            return Ok(if n_dot > 0.0 {
+                CellClass::CoplanarSame
+            } else {
+                CellClass::CoplanarOpposite
+            });
+        }
+    }
+
+    let inside = ray_cast_inside_curved_faces(p3, other_faces)?;
+    Ok(if inside {
+        CellClass::Inside
+    } else {
+        CellClass::Outside
+    })
+}
+
+fn ray_cast_inside_curved_faces(
+    origin: [f64; 3],
+    faces: &[CurvedInputFace],
+) -> Result<bool, BrepError> {
+    const MAX_RAYS: usize = 192;
+    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653_3;
+
+    for k in 0..MAX_RAYS {
+        let z = 1.0 - 2.0 * (((k as f64) + 0.37) / (MAX_RAYS as f64));
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = (k as f64) * GOLDEN_ANGLE;
+        let dir = normalize3([r * phi.cos(), r * phi.sin(), z], "ray dir")?;
+        let ray = Curve::Line { origin, dir };
+
+        let mut total_hits = 0usize;
+        let mut grazed = false;
+        for f in faces {
+            match count_ray_hits_on_face(&ray, origin, dir, f)? {
+                RayStatus::Graze => {
+                    grazed = true;
+                    break;
+                }
+                RayStatus::Clear(n) => total_hits += n,
+            }
+        }
+        if !grazed {
+            return Ok((total_hits & 1) == 1);
+        }
+    }
+
+    Err(BrepError::BooleanError(
+        "curved ray-cast parity search grazed on all deterministic ray directions".to_string(),
+    ))
+}
+
+fn count_ray_hits_on_face(
+    ray: &Curve,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    face: &CurvedInputFace,
+) -> Result<RayStatus, BrepError> {
+    if !ray_hits_aabb3(origin, dir, face.bbox_min, face.bbox_max, 1e-4) {
+        return Ok(RayStatus::Clear(0));
+    }
+
+    let cand_hits: Vec<(f64, [f64; 2], [f64; 3])> = match &face.surface {
+        Surface::Plane { .. } => match intersect_line_plane(ray, &face.surface)? {
+            LinePlaneIntersection::None => Vec::new(),
+            LinePlaneIntersection::Coincident => return Ok(RayStatus::Graze),
+            LinePlaneIntersection::Point { t, point } => {
+                let (u, v) = face.surface.uv_project(point)?;
+                let n = face.surface.try_normal(u, v)?;
+                vec![(t, [u, v], n)]
+            }
+        },
+        Surface::Sphere { .. } | Surface::Cylinder { .. } => {
+            let hit = match &face.surface {
+                Surface::Sphere { .. } => intersect_line_sphere(ray, &face.surface)?,
+                _ => intersect_line_cylinder(ray, &face.surface)?,
+            };
+            match hit {
+                LineQuadricIntersection::None => Vec::new(),
+                LineQuadricIntersection::Coincident => return Ok(RayStatus::Graze),
+                LineQuadricIntersection::Tangent { t, point } => {
+                    if t > -1e-6 {
+                        let (u, v) = face.surface.uv_project(point)?;
+                        if classify_uv_point_in_face(
+                            &face.surface,
+                            [u, v],
+                            &face.uv_loops,
+                            face.uv_dom,
+                            1e-4,
+                        ) != PointInUv::Outside
+                        {
+                            return Ok(RayStatus::Graze);
+                        }
+                    }
+                    Vec::new()
+                }
+                LineQuadricIntersection::TwoPoints { t1, p1, t2, p2 } => {
+                    let (u1, v1) = face.surface.uv_project(p1)?;
+                    let (u2, v2) = face.surface.uv_project(p2)?;
+                    vec![
+                        (t1, [u1, v1], face.surface.try_normal(u1, v1)?),
+                        (t2, [u2, v2], face.surface.try_normal(u2, v2)?),
+                    ]
+                }
+            }
+        }
+        Surface::Cone { .. } => match intersect_line_cone(origin, dir, &face.surface)? {
+            ConeRayHits::None => Vec::new(),
+            ConeRayHits::Graze => return Ok(RayStatus::Graze),
+            ConeRayHits::Points(pts) => {
+                let mut out = Vec::with_capacity(pts.len());
+                for (t, p) in pts {
+                    let (u, v) = face.surface.uv_project(p)?;
+                    if let Ok(n) = face.surface.try_normal(u, v) {
+                        out.push((t, [u, v], n));
+                    } else if t > -1e-6 {
+                        return Ok(RayStatus::Graze);
+                    }
+                }
+                out
+            }
+        },
+        Surface::Torus { .. } | Surface::Nurbs(_) => {
+            match intersect_ray_subdiv_newton(origin, dir, face)? {
+                SubdivRayHits::Graze => return Ok(RayStatus::Graze),
+                SubdivRayHits::Hits(list) => list,
+            }
+        }
+    };
+
+    let mut count = 0usize;
+    for (t, uv, n_surf) in cand_hits {
+        if t < -1e-7 {
+            continue;
+        }
+        if t.abs() <= 1e-7 {
+            return Ok(RayStatus::Graze);
+        }
+        match classify_uv_point_in_face(&face.surface, uv, &face.uv_loops, face.uv_dom, 1e-5) {
+            PointInUv::OnBoundary => return Ok(RayStatus::Graze),
+            PointInUv::Inside => {
+                if dot3(n_surf, dir).abs() < 1e-3 {
+                    return Ok(RayStatus::Graze);
+                }
+                count += 1;
+            }
+            PointInUv::Outside => {}
+        }
+    }
+    Ok(RayStatus::Clear(count))
+}
+
+enum ConeRayHits {
+    None,
+    Graze,
+    Points(Vec<(f64, [f64; 3])>),
+}
+
+fn intersect_line_cone(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    cone: &Surface,
+) -> Result<ConeRayHits, BrepError> {
+    let Surface::Cone {
+        apex,
+        axis,
+        half_angle,
+        ..
+    } = cone
+    else {
+        return Err(BrepError::UnsupportedSurface(
+            "intersect_line_cone requires Cone surface".to_string(),
+        ));
+    };
+
+    let m = sub3(origin, *apex);
+    let ca = half_angle.cos();
+    let ca2 = ca * ca;
+    let da = dot3(dir, *axis);
+    let ma = dot3(m, *axis);
+    let dd = norm_sq3(dir);
+    let md = dot3(m, dir);
+    let mm = norm_sq3(m);
+
+    let a = da * da - ca2 * dd;
+    let b_half = da * ma - ca2 * md;
+    let c = ma * ma - ca2 * mm;
+    let scale_m = mm.max(1.0);
+
+    if a.abs() <= 1e-12 * dd {
+        if b_half.abs() <= 1e-12 * scale_m.sqrt() {
+            if c.abs() <= 1e-12 * scale_m {
+                return Ok(ConeRayHits::Graze);
+            }
+            return Ok(ConeRayHits::None);
+        }
+        let t = -c / (2.0 * b_half);
+        let p = add3(origin, scale3(dir, t));
+        if norm3(sub3(p, *apex)) <= 1e-7 {
+            return Ok(ConeRayHits::Graze);
+        }
+        return Ok(ConeRayHits::Points(vec![(t, p)]));
+    }
+
+    let disc = b_half * b_half - a * c;
+    let tol_d = 1e-11 * dd * scale_m;
+    if disc < -tol_d {
+        return Ok(ConeRayHits::None);
+    }
+    if disc.abs() <= tol_d {
+        return Ok(ConeRayHits::Graze);
+    }
+    let sd = disc.sqrt();
+    let t1 = (-b_half - sd) / a;
+    let t2 = (-b_half + sd) / a;
+    let p1 = add3(origin, scale3(dir, t1));
+    let p2 = add3(origin, scale3(dir, t2));
+    if norm3(sub3(p1, *apex)) <= 1e-7 || norm3(sub3(p2, *apex)) <= 1e-7 {
+        return Ok(ConeRayHits::Graze);
+    }
+    Ok(ConeRayHits::Points(vec![(t1, p1), (t2, p2)]))
+}
+
+enum SubdivRayHits {
+    Graze,
+    Hits(Vec<(f64, [f64; 2], [f64; 3])>),
+}
+
+fn intersect_ray_subdiv_newton(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    face: &CurvedInputFace,
+) -> Result<SubdivRayHits, BrepError> {
+    let (per_u, per_v) = surface_periodicity(&face.surface);
+    let mut hits: Vec<(f64, [f64; 2], [f64; 3])> = Vec::new();
+
+    for tri in &face.tris {
+        if !ray_hits_aabb3(origin, dir, tri.bmin, tri.bmax, 1e-4) {
+            continue;
+        }
+        let Some((t0, b1, b2)) = ray_tri_hit(origin, dir, &tri.p) else {
+            continue;
+        };
+        let b0 = 1.0 - b1 - b2;
+        let u0 = b0 * tri.uv[0][0] + b1 * tri.uv[1][0] + b2 * tri.uv[2][0];
+        let v0 = b0 * tri.uv[0][1] + b1 * tri.uv[1][1] + b2 * tri.uv[2][1];
+
+        match polish_ray_surface_3x3(
+            &face.surface,
+            face.uv_dom,
+            per_u,
+            per_v,
+            origin,
+            dir,
+            u0,
+            v0,
+            t0,
+        )? {
+            PolishHit::None => {}
+            PolishHit::Graze => return Ok(SubdivRayHits::Graze),
+            PolishHit::Root(t, uv, n) => {
+                if !hits.iter().any(|&(et, _, _)| (et - t).abs() <= 1e-5) {
+                    hits.push((t, uv, n));
+                }
+            }
+        }
+    }
+
+    Ok(SubdivRayHits::Hits(hits))
+}
+
+fn ray_tri_hit(origin: [f64; 3], dir: [f64; 3], tri: &[[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
+    let e1 = sub3(tri[1], tri[0]);
+    let e2 = sub3(tri[2], tri[0]);
+    let h = cross3(dir, e2);
+    let a = dot3(e1, h);
+    if a.abs() <= 1e-14 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = sub3(origin, tri[0]);
+    let u = f * dot3(s, h);
+    if !(-1e-3..=1.0 + 1e-3).contains(&u) {
+        return None;
+    }
+    let q = cross3(s, e1);
+    let v = f * dot3(dir, q);
+    if v < -1e-3 || u + v > 1.0 + 1e-3 {
+        return None;
+    }
+    let t = f * dot3(e2, q);
+    if t >= -1e-2 { Some((t, u, v)) } else { None }
+}
+
+enum PolishHit {
+    None,
+    Graze,
+    Root(f64, [f64; 2], [f64; 3]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn polish_ray_surface_3x3(
+    surf: &Surface,
+    uv_dom: ParameterDomain2d,
+    per_u: bool,
+    per_v: bool,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    init_u: f64,
+    init_v: f64,
+    init_t: f64,
+) -> Result<PolishHit, BrepError> {
+    let ((u_min, u_max), (v_min, v_max)) = uv_dom;
+    let clamp_uv = |u: f64, v: f64| -> (f64, f64) {
+        (
+            if per_u { u } else { u.clamp(u_min, u_max) },
+            if per_v { v } else { v.clamp(v_min, v_max) },
+        )
+    };
+    let (mut u, mut v) = clamp_uv(init_u, init_v);
+    let mut t = init_t;
+
+    for _ in 0..24 {
+        let Ok(d) = surf.derivatives(u, v) else {
+            return Ok(PolishHit::None);
+        };
+        let ray_pt = add3(origin, scale3(dir, t));
+        let f = sub3(d.p, ray_pt);
+        let res = norm3(f);
+        if res <= 1e-11 {
+            let Ok(n) = surf.try_normal(u, v) else {
+                return Ok(PolishHit::Graze);
+            };
+            return Ok(PolishHit::Root(t, [u, v], n));
+        }
+
+        let j = [
+            [d.du[0], d.dv[0], -dir[0]],
+            [d.du[1], d.dv[1], -dir[1]],
+            [d.du[2], d.dv[2], -dir[2]],
+        ];
+        let Some(dx) = solve_3x3(j, [-f[0], -f[1], -f[2]]) else {
+            return Ok(if res <= 1e-3 && t > -1e-5 {
+                PolishHit::Graze
+            } else {
+                PolishHit::None
+            });
+        };
+
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let (nu, nv) = clamp_uv(u + alpha * dx[0], v + alpha * dx[1]);
+            let nt = t + alpha * dx[2];
+            if let Ok(p_try) = surf.try_eval(nu, nv) {
+                let r_try = norm3(sub3(p_try, add3(origin, scale3(dir, nt))));
+                if r_try < res || alpha <= 0.03125 {
+                    u = nu;
+                    v = nv;
+                    t = nt;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    if let Ok(p_fin) = surf.try_eval(u, v) {
+        let res = norm3(sub3(p_fin, add3(origin, scale3(dir, t))));
+        if res <= 1e-8
+            && let Ok(n) = surf.try_normal(u, v)
+        {
+            return Ok(PolishHit::Root(t, [u, v], n));
+        }
+    }
+    Ok(PolishHit::None)
+}
+
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
+            let v = r_vals[col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = row;
+            }
+        }
+        if !max_v.is_finite() || max_v <= 1e-13 {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0; 3];
+    for i in (0..3).rev() {
+        let mut sum = b[i];
+        for j in (i + 1)..3 {
+            sum -= a[i][j] * x[j];
+        }
+        x[i] = sum / a[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+#[inline]
+fn aabb_overlap3(amin: [f64; 3], amax: [f64; 3], bmin: [f64; 3], bmax: [f64; 3], pad: f64) -> bool {
+    amin[0] - pad <= bmax[0]
+        && amax[0] + pad >= bmin[0]
+        && amin[1] - pad <= bmax[1]
+        && amax[1] + pad >= bmin[1]
+        && amin[2] - pad <= bmax[2]
+        && amax[2] + pad >= bmin[2]
+}
+
+#[inline]
+fn point_in_aabb3(p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3], pad: f64) -> bool {
+    p[0] >= bmin[0] - pad
+        && p[0] <= bmax[0] + pad
+        && p[1] >= bmin[1] - pad
+        && p[1] <= bmax[1] + pad
+        && p[2] >= bmin[2] - pad
+        && p[2] <= bmax[2] + pad
+}
+
+fn ray_hits_aabb3(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    pad: f64,
+) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = f64::INFINITY;
+    for k in 0..3 {
+        let lo = bmin[k] - pad;
+        let hi = bmax[k] + pad;
+        if dir[k].abs() <= 1e-15 {
+            if origin[k] < lo || origin[k] > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir[k];
+            let mut t0 = (lo - origin[k]) * inv;
+            let mut t1 = (hi - origin[k]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// Curved Manifold Solid Stitching, Cavity Nesting & History
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+struct IndexedSeg {
+    v_t0: VertexId,
+    v_t1: VertexId,
+    curve3d: Curve,
+    t_range: (f64, f64),
+    pcurve: Curve2d,
+    uv_t0: [f64; 2],
+    uv_t1: [f64; 2],
+    sense: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CanonicalEdgeRecord {
+    edge_id: EdgeId,
+    v_start: VertexId,
+    v_end: VertexId,
+    curve: Curve,
+    t_range: (f64, f64),
+    mid: [f64; 3],
+    q1: [f64; 3],
+    q3: [f64; 3],
+}
+
+pub(crate) type EdgeSummary = (EdgeId, [f64; 3], [f64; 3], [f64; 3]);
+
+pub(crate) type CurvedBuildResult = (BrepModel, Vec<FaceId>, Vec<EdgeSummary>);
+
+pub(crate) type CurvedIntoResult = (Vec<SolidId>, Vec<FaceId>, Vec<EdgeSummary>);
+
+pub(crate) fn stitch_curved_faces(
+    surviving: &[SurvivingCurvedFace],
+) -> Result<CurvedBuildResult, BrepError> {
+    let mut model = BrepModel::new();
+    let (_, face_ids, edge_summaries) = stitch_curved_faces_into(&mut model, surviving)?;
+    Ok((model, face_ids, edge_summaries))
+}
+
+pub(crate) fn stitch_curved_faces_into(
+    model: &mut BrepModel,
+    surviving: &[SurvivingCurvedFace],
+) -> Result<CurvedIntoResult, BrepError> {
+    // 1. Estimate adaptive vertex merge tolerance and cluster all loop vertices.
+    let mut min_seg_len = f64::INFINITY;
+    for sf in surviving {
+        for lp in std::iter::once(&sf.outer).chain(sf.inners.iter()) {
+            for seg in lp {
+                if seg.is_virtual_pole {
+                    continue;
+                }
+                let Some(c3) = &seg.curve3d else {
+                    continue;
+                };
+                let tm = 0.5 * (seg.t_range.0 + seg.t_range.1);
+                let pm = c3.try_eval(tm)?;
+                let len = norm3(sub3(pm, seg.start_p3)) + norm3(sub3(seg.end_p3, pm));
+                if len > 1e-12 {
+                    min_seg_len = min_seg_len.min(len);
+                }
+            }
+        }
+    }
+    let vert_tol = if min_seg_len.is_finite() {
+        (1e-6_f64).min(0.05 * min_seg_len).max(1e-9)
+    } else {
+        1e-6
+    };
+
+    let mut clustered_verts: Vec<(VertexId, [f64; 3])> = Vec::new();
+    let mut intern_vertex = |p: [f64; 3]| -> Result<VertexId, BrepError> {
+        for &(vid, q) in &clustered_verts {
+            if norm3(sub3(p, q)) <= vert_tol {
+                return Ok(vid);
+            }
+        }
+        let vid = model.add_vertex(p)?;
+        clustered_verts.push((vid, p));
+        Ok(vid)
+    };
+
+    struct FaceSegLoops {
+        outer: Vec<IndexedSeg>,
+        inners: Vec<Vec<IndexedSeg>>,
+    }
+
+    let mut face_loops: Vec<FaceSegLoops> = Vec::with_capacity(surviving.len());
+    for sf in surviving {
+        let mut to_indexed = |segs: &[TrimmedEdgeSegment]| -> Result<Vec<IndexedSeg>, BrepError> {
+            let mut out = Vec::with_capacity(segs.len());
+            for seg in segs {
+                if seg.is_virtual_pole {
+                    continue;
+                }
+                let Some(c3) = &seg.curve3d else {
+                    continue;
+                };
+                let (p_t0, p_t1, uv_t0, uv_t1) = if seg.sense {
+                    (seg.start_p3, seg.end_p3, seg.start_uv, seg.end_uv)
+                } else {
+                    (seg.end_p3, seg.start_p3, seg.end_uv, seg.start_uv)
+                };
+                let v_t0 = intern_vertex(p_t0)?;
+                let v_t1 = intern_vertex(p_t1)?;
+                out.push(IndexedSeg {
+                    v_t0,
+                    v_t1,
+                    curve3d: c3.clone(),
+                    t_range: seg.t_range,
+                    pcurve: seg.pcurve.clone(),
+                    uv_t0,
+                    uv_t1,
+                    sense: seg.sense,
+                });
+            }
+            Ok(out)
+        };
+        let outer = to_indexed(&sf.outer)?;
+        let mut inners = Vec::with_capacity(sf.inners.len());
+        for inn in &sf.inners {
+            inners.push(to_indexed(inn)?);
+        }
+        face_loops.push(FaceSegLoops { outer, inners });
+    }
+
+    // 2. 3D T-junction splitting pass across all vertices in the surviving solid.
+    let split_tol = (vert_tol * 5.0).max(1e-6);
+    for fl in &mut face_loops {
+        split_indexed_loop_t_junctions(&mut fl.outer, &clustered_verts, split_tol)?;
+        for inn in &mut fl.inners {
+            split_indexed_loop_t_junctions(inn, &clustered_verts, split_tol)?;
+        }
+    }
+
+    // 3. Two-pass edge canonicalization: register edges preferring analytic curves over NURBS.
+    let edge_tol = 1e-5_f64;
+    let mut edge_buckets: HashMap<(VertexId, VertexId), Vec<usize>> = HashMap::new();
+    let mut canonical_edges: Vec<CanonicalEdgeRecord> = Vec::new();
+
+    for fl in &face_loops {
+        for seg in fl
+            .outer
+            .iter()
+            .chain(fl.inners.iter().flat_map(|v| v.iter()))
+        {
+            register_canonical_edge(
+                model,
+                seg,
+                edge_tol,
+                &mut edge_buckets,
+                &mut canonical_edges,
+            )?;
+        }
+    }
+
+    // 4. Create Face / Loop / CoEdge entities with synchronized pcurves.
+    let placeholder_shell = model.shells.insert(Shell {
+        solid: SolidId::new(0, 0),
+        faces: Vec::new(),
+    });
+    let mut face_ids = Vec::with_capacity(surviving.len());
+    let mut edge_to_faces: HashMap<EdgeId, Vec<usize>> = HashMap::new();
+
+    for (f_idx, (sf, fl)) in surviving.iter().zip(face_loops.iter()).enumerate() {
+        let fid = model.faces.insert(Face {
+            shell: placeholder_shell,
+            surface: sf.surface.clone(),
+            exact_plane: None,
+            outer_loop: LoopId::new(0, 0),
+            inner_loops: Vec::new(),
+            sense: sf.sense,
+        });
+
+        let mut outer_ces = match_loop_coedges(
+            &sf.surface,
+            &fl.outer,
+            edge_tol,
+            &edge_buckets,
+            &canonical_edges,
+            &mut edge_to_faces,
+            f_idx,
+        )?;
+        if sf.surface.kind() != SurfaceKind::Plane && fl.inners.is_empty() {
+            ensure_non_rect_curved_bypass(model, &mut outer_ces)?;
+        }
+        let outer_lid = add_loop_with_pcurves(model, fid, true, &outer_ces)?;
+
+        let mut inner_lids = Vec::with_capacity(fl.inners.len());
+        for inn in &fl.inners {
+            let in_ces = match_loop_coedges(
+                &sf.surface,
+                inn,
+                edge_tol,
+                &edge_buckets,
+                &canonical_edges,
+                &mut edge_to_faces,
+                f_idx,
+            )?;
+            inner_lids.push(add_loop_with_pcurves(model, fid, false, &in_ces)?);
+        }
+
+        if let Some(f) = model.faces.get_mut(fid) {
+            f.outer_loop = outer_lid;
+            f.inner_loops = inner_lids;
+        }
+        face_ids.push(fid);
+    }
+
+    // 5. Group faces into connected shell components, separate outer solids vs cavities, and nest.
+    let components = group_face_components(surviving.len(), &edge_to_faces);
+
+    model.shells.remove(placeholder_shell);
+
+    let mut positive_solids: Vec<(SolidId, f64)> = Vec::new();
+    let mut cavity_shells: Vec<(ShellId, [f64; 3])> = Vec::new();
+
+    for comp in components {
+        let mut vol = 0.0_f64;
+        let mut comp_faces = Vec::with_capacity(comp.len());
+        for &f_idx in &comp {
+            let fid = face_ids[f_idx];
+            vol += signed_face_volume_contrib(model, fid)?;
+            comp_faces.push(fid);
+        }
+
+        let (solid_opt, sh_id) = insert_shell_component(model, comp_faces, vol >= 0.0);
+        if let Some(solid_id) = solid_opt {
+            positive_solids.push((solid_id, vol));
+        } else {
+            let sample_fid = face_ids[comp[0]];
+            let sample_pt = sample_face_point(model, sample_fid)?;
+            cavity_shells.push((sh_id, sample_pt));
+        }
+    }
+
+    let mut created_solids: Vec<SolidId> = Vec::with_capacity(positive_solids.len());
+    for &(sid, _) in &positive_solids {
+        created_solids.push(sid);
+    }
+
+    if !cavity_shells.is_empty() {
+        let mut positive_faces: Vec<(SolidId, f64, Vec<CurvedInputFace>)> =
+            Vec::with_capacity(positive_solids.len());
+        for (solid_id, vol) in positive_solids {
+            let (shell_faces, _) = extract_curved_solid_data(model, solid_id, 0)?;
+            positive_faces.push((solid_id, vol, shell_faces));
+        }
+
+        for (cav_sh, sample_pt) in cavity_shells {
+            let mut best: Option<(usize, f64)> = None;
+            for (idx, (_, vol, faces)) in positive_faces.iter().enumerate() {
+                if ray_cast_inside_curved_faces(sample_pt, faces)?
+                    && best.is_none_or(|(_, bv)| *vol < bv)
+                {
+                    best = Some((idx, *vol));
+                }
+            }
+            let Some((parent_idx, _)) = best else {
+                return Err(BrepError::BooleanError(
+                    "negative-volume curved cavity shell is not enclosed by any positive shell"
+                        .to_string(),
+                ));
+            };
+            let parent_solid = positive_faces[parent_idx].0;
+            if let Some(sh) = model.shells.get_mut(cav_sh) {
+                sh.solid = parent_solid;
+            }
+            if let Some(s) = model.solids.get_mut(parent_solid) {
+                s.inner_shells.push(cav_sh);
+            }
+        }
+    }
+
+    let mut edge_summaries = Vec::with_capacity(canonical_edges.len());
+    for rec in canonical_edges {
+        let ps = rec.curve.try_eval(rec.t_range.0)?;
+        let pe = rec.curve.try_eval(rec.t_range.1)?;
+        edge_summaries.push((rec.edge_id, ps, rec.mid, pe));
+    }
+
+    Ok((created_solids, face_ids, edge_summaries))
+}
+
+fn ensure_non_rect_curved_bypass(
+    model: &BrepModel,
+    outer_ces: &mut [(EdgeId, bool, Option<Curve2d>)],
+) -> Result<(), BrepError> {
+    if outer_ces.is_empty() {
+        return Ok(());
+    }
+    let mut all_axis_lines = true;
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut area = 0.0_f64;
+    let mut first_start: Option<[f64; 2]> = None;
+    let mut prev_end: Option<[f64; 2]> = None;
+
+    for &(eid, sense, ref pc_opt) in outer_ces.iter() {
+        let Some(Curve2d::Line { origin, dir }) = pc_opt else {
+            all_axis_lines = false;
+            break;
+        };
+        if dir[0].abs() > 1e-12 && dir[1].abs() > 1e-12 {
+            all_axis_lines = false;
+            break;
+        }
+        let e = model
+            .edges
+            .get(eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {eid:?}")))?;
+        let p0 = [
+            origin[0] + e.t_range.0 * dir[0],
+            origin[1] + e.t_range.0 * dir[1],
+        ];
+        let p1 = [
+            origin[0] + e.t_range.1 * dir[0],
+            origin[1] + e.t_range.1 * dir[1],
+        ];
+        u_min = u_min.min(p0[0]).min(p1[0]);
+        u_max = u_max.max(p0[0]).max(p1[0]);
+        v_min = v_min.min(p0[1]).min(p1[1]);
+        v_max = v_max.max(p0[1]).max(p1[1]);
+        let (a, b) = if sense { (p0, p1) } else { (p1, p0) };
+        if first_start.is_none() {
+            first_start = Some(a);
+        }
+        if let Some(pe) = prev_end
+            && (pe[0] - a[0]).hypot(pe[1] - a[1]) > 1e-10
+        {
+            area += 0.5 * (pe[0] * a[1] - pe[1] * a[0]);
+        }
+        area += 0.5 * (a[0] * b[1] - a[1] * b[0]);
+        prev_end = Some(b);
+    }
+
+    if !all_axis_lines {
+        return Ok(());
+    }
+    if let (Some(fs), Some(pe)) = (first_start, prev_end)
+        && (pe[0] - fs[0]).hypot(pe[1] - fs[1]) > 1e-10
+    {
+        area += 0.5 * (pe[0] * fs[1] - pe[1] * fs[0]);
+    }
+    let bbox_area = (u_max - u_min) * (v_max - v_min);
+    if bbox_area <= 0.0 || area.abs() >= 0.999 * bbox_area {
+        return Ok(());
+    }
+    // Non-rectangular axis-aligned UV region (e.g. L-shaped notch): represent one edge as a
+    // degree-1 NURBS line so topology integration uses scanline quadrature instead of bbox.
+    if let Some((eid, _, pc_slot)) = outer_ces.first_mut()
+        && let Some(Curve2d::Line { origin, dir }) = pc_slot
+    {
+        let e = model
+            .edges
+            .get(*eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {eid:?}")))?;
+        let (t0, t1) = e.t_range;
+        let p0 = [origin[0] + t0 * dir[0], origin[1] + t0 * dir[1]];
+        let p1 = [origin[0] + t1 * dir[0], origin[1] + t1 * dir[1]];
+        let nc = cadr_nurbs::NurbsCurve2d::from_cartesian_weights(
+            1,
+            vec![t0, t0, t1, t1],
+            &[p0, p1],
+            &[1.0, 1.0],
+        )?;
+        *pc_slot = Some(Curve2d::Nurbs(nc));
+    }
+    Ok(())
+}
+
+fn split_indexed_loop_t_junctions(
+    segs: &mut Vec<IndexedSeg>,
+    verts: &[(VertexId, [f64; 3])],
+    tol: f64,
+) -> Result<(), BrepError> {
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs.iter() {
+        let (t0, t1) = seg.t_range;
+        let span = t1 - t0;
+        let is_periodic = matches!(seg.curve3d, Curve::Circle { .. } | Curve::Ellipse { .. });
+
+        let mut split_pts: Vec<(f64, VertexId)> = Vec::new();
+        for &(vid, pt) in verts {
+            if vid == seg.v_t0 || vid == seg.v_t1 {
+                continue;
+            }
+            let Ok((mut t_proj, q)) = seg.curve3d.project(pt) else {
+                continue;
+            };
+            if is_periodic {
+                while t_proj < t0 - 1e-6 * span {
+                    t_proj += TAU;
+                }
+                while t_proj >= t1 + 1e-6 * span {
+                    t_proj -= TAU;
+                }
+            }
+            if norm3(sub3(pt, q)) <= tol && t_proj > t0 + 1e-5 * span && t_proj < t1 - 1e-5 * span {
+                split_pts.push((t_proj, vid));
+            }
+        }
+
+        if split_pts.is_empty() {
+            out.push(seg.clone());
+            continue;
+        }
+
+        split_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        split_pts.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-6 * span);
+
+        let mut nodes: Vec<(f64, VertexId)> = Vec::with_capacity(split_pts.len() + 2);
+        nodes.push((t0, seg.v_t0));
+        nodes.extend(split_pts);
+        nodes.push((t1, seg.v_t1));
+
+        let mut pieces = Vec::with_capacity(nodes.len() - 1);
+        for w in nodes.windows(2) {
+            let (ta, va) = w[0];
+            let (tb, vb) = w[1];
+            if tb - ta <= 1e-9 * span {
+                continue;
+            }
+            let sub_c3 = crate::trim::subsegment_curve3d(&seg.curve3d, ta, tb)?;
+            let sub_pc = crate::trim::subsegment_curve2d(&seg.pcurve, ta, tb)?;
+            let uv_a = sub_pc.eval(ta)?;
+            let uv_b = sub_pc.eval(tb)?;
+            pieces.push(IndexedSeg {
+                v_t0: va,
+                v_t1: vb,
+                curve3d: sub_c3,
+                t_range: (ta, tb),
+                pcurve: sub_pc,
+                uv_t0: uv_a,
+                uv_t1: uv_b,
+                sense: seg.sense,
+            });
+        }
+        if !seg.sense {
+            pieces.reverse();
+        }
+        out.extend(pieces);
+    }
+    *segs = out;
+    Ok(())
+}
+
+fn edge_bucket_key(a: VertexId, b: VertexId) -> (VertexId, VertexId) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+#[inline]
+fn is_analytic_curve(c: &Curve) -> bool {
+    !matches!(c, Curve::Nurbs(_))
+}
+
+fn register_canonical_edge(
+    model: &mut BrepModel,
+    seg: &IndexedSeg,
+    edge_tol: f64,
+    buckets: &mut HashMap<(VertexId, VertexId), Vec<usize>>,
+    records: &mut Vec<CanonicalEdgeRecord>,
+) -> Result<(), BrepError> {
+    let (t0, t1) = seg.t_range;
+    let mid = seg.curve3d.try_eval(0.5 * (t0 + t1))?;
+    let q1 = seg.curve3d.try_eval(t0 + 0.25 * (t1 - t0))?;
+    let q3 = seg.curve3d.try_eval(t0 + 0.75 * (t1 - t0))?;
+    let key = edge_bucket_key(seg.v_t0, seg.v_t1);
+
+    if let Some(cands) = buckets.get(&key) {
+        for &rec_idx in cands {
+            let rec = &mut records[rec_idx];
+            if norm3(sub3(mid, rec.mid)) > edge_tol {
+                continue;
+            }
+            let fwd_match = seg.v_t0 == rec.v_start
+                && seg.v_t1 == rec.v_end
+                && norm3(sub3(q1, rec.q1)) <= edge_tol
+                && norm3(sub3(q3, rec.q3)) <= edge_tol;
+            let rev_match = seg.v_t0 == rec.v_end
+                && seg.v_t1 == rec.v_start
+                && norm3(sub3(q1, rec.q3)) <= edge_tol
+                && norm3(sub3(q3, rec.q1)) <= edge_tol;
+            if fwd_match || rev_match {
+                if !is_analytic_curve(&rec.curve) && is_analytic_curve(&seg.curve3d) {
+                    rec.curve = seg.curve3d.clone();
+                    rec.t_range = seg.t_range;
+                    rec.v_start = seg.v_t0;
+                    rec.v_end = seg.v_t1;
+                    rec.mid = mid;
+                    rec.q1 = q1;
+                    rec.q3 = q3;
+                    if let Some(e) = model.edges.get_mut(rec.edge_id) {
+                        e.start = seg.v_t0;
+                        e.end = seg.v_t1;
+                        e.curve = seg.curve3d.clone();
+                        e.t_range = seg.t_range;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let eid = model.edges.insert(Edge {
+        start: seg.v_t0,
+        end: seg.v_t1,
+        curve: seg.curve3d.clone(),
+        t_range: seg.t_range,
+        radial_head: None,
+    });
+    let idx = records.len();
+    records.push(CanonicalEdgeRecord {
+        edge_id: eid,
+        v_start: seg.v_t0,
+        v_end: seg.v_t1,
+        curve: seg.curve3d.clone(),
+        t_range: seg.t_range,
+        mid,
+        q1,
+        q3,
+    });
+    buckets.entry(key).or_default().push(idx);
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+fn match_loop_coedges(
+    surface: &Surface,
+    segs: &[IndexedSeg],
+    edge_tol: f64,
+    buckets: &HashMap<(VertexId, VertexId), Vec<usize>>,
+    records: &[CanonicalEdgeRecord],
+    edge_to_faces: &mut HashMap<EdgeId, Vec<usize>>,
+    f_idx: usize,
+) -> Result<Vec<(EdgeId, bool, Option<Curve2d>)>, BrepError> {
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs {
+        let (t0, t1) = seg.t_range;
+        let mid = seg.curve3d.try_eval(0.5 * (t0 + t1))?;
+        let q1 = seg.curve3d.try_eval(t0 + 0.25 * (t1 - t0))?;
+        let q3 = seg.curve3d.try_eval(t0 + 0.75 * (t1 - t0))?;
+        let key = edge_bucket_key(seg.v_t0, seg.v_t1);
+
+        let mut found: Option<(usize, bool)> = None;
+        if let Some(cands) = buckets.get(&key) {
+            for &rec_idx in cands {
+                let rec = &records[rec_idx];
+                if norm3(sub3(mid, rec.mid)) > edge_tol {
+                    continue;
+                }
+                if seg.v_t0 == rec.v_start
+                    && seg.v_t1 == rec.v_end
+                    && norm3(sub3(q1, rec.q1)) <= edge_tol
+                    && norm3(sub3(q3, rec.q3)) <= edge_tol
+                {
+                    found = Some((rec_idx, true));
+                    break;
+                }
+                if seg.v_t0 == rec.v_end
+                    && seg.v_t1 == rec.v_start
+                    && norm3(sub3(q1, rec.q3)) <= edge_tol
+                    && norm3(sub3(q3, rec.q1)) <= edge_tol
+                {
+                    found = Some((rec_idx, false));
+                    break;
+                }
+            }
+        }
+        let Some((rec_idx, same_edge_dir)) = found else {
+            return Err(BrepError::BooleanError(
+                "failed to match stitched canonical edge during B-Rep assembly".to_string(),
+            ));
+        };
+        let rec = &records[rec_idx];
+        let coedge_sense = if same_edge_dir { seg.sense } else { !seg.sense };
+
+        let sync_pc = if seg.curve3d == rec.curve && seg.t_range == rec.t_range {
+            seg.pcurve.clone()
+        } else {
+            let hint_at_t0 = if same_edge_dir { seg.uv_t0 } else { seg.uv_t1 };
+            build_synchronized_pcurve(surface, &rec.curve, rec.t_range, Some(hint_at_t0))?
+        };
+
+        edge_to_faces.entry(rec.edge_id).or_default().push(f_idx);
+        out.push((rec.edge_id, coedge_sense, Some(sync_pc)));
+    }
+    Ok(out)
+}
+
+fn signed_face_volume_contrib(model: &BrepModel, face_id: FaceId) -> Result<f64, BrepError> {
+    let face = model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+    let (uv_loops, uv_dom, _) = face_uv_loops_unwrapped(model, face_id)?;
+    let (u0, u1) = uv_dom.0;
+    if u1 <= u0 {
+        return Ok(0.0);
+    }
+
+    let gl_nodes = [
+        -0.932_469_514_203_152,
+        -0.661_209_386_466_264_5,
+        -0.238_619_186_083_196_9,
+        0.238_619_186_083_196_9,
+        0.661_209_386_466_264_5,
+        0.932_469_514_203_152,
+    ];
+    let gl_weights = [
+        0.171_324_492_379_170_4,
+        0.360_761_573_048_138_6,
+        0.467_913_934_572_691_1,
+        0.467_913_934_572_691_1,
+        0.360_761_573_048_138_6,
+        0.171_324_492_379_170_4,
+    ];
+
+    let n_u = 8usize;
+    let du = (u1 - u0) / (n_u as f64);
+    let mut vol_raw = 0.0_f64;
+    let mut crossings = Vec::new();
+
+    for iu in 0..n_u {
+        let ua = u0 + (iu as f64) * du;
+        let ub = ua + du;
+        let hu = 0.5 * (ub - ua);
+        let cu = 0.5 * (ua + ub);
+        for (&xu, &wu) in gl_nodes.iter().zip(gl_weights.iter()) {
+            let u = cu + hu * xu;
+            let w_u = hu * wu;
+            crossings.clear();
+            for ring in &uv_loops {
+                let n = ring.len();
+                for i in 0..n {
+                    let a = ring[i];
+                    let b = ring[(i + 1) % n];
+                    if (a[0] < u && b[0] >= u) || (b[0] < u && a[0] >= u) {
+                        let frac = (u - a[0]) / (b[0] - a[0]);
+                        crossings.push(a[1] + frac * (b[1] - a[1]));
+                    }
+                }
+            }
+            crossings.sort_by(f64::total_cmp);
+            for pair in crossings.as_chunks::<2>().0 {
+                if pair[1] <= pair[0] {
+                    continue;
+                }
+                let hv = 0.5 * (pair[1] - pair[0]);
+                let cv = 0.5 * (pair[0] + pair[1]);
+                for (&xv, &wv) in gl_nodes.iter().zip(gl_weights.iter()) {
+                    let v = cv + hv * xv;
+                    let w_uv = w_u * hv * wv;
+                    let d = face.surface.derivatives(u, v)?;
+                    vol_raw += w_uv * dot3(d.p, cross3(d.du, d.dv));
+                }
+            }
+        }
+    }
+
+    let sense_sign = if face.sense { 1.0 } else { -1.0 };
+    Ok((1.0 / 3.0) * sense_sign * vol_raw)
+}
+
+fn sample_face_point(model: &BrepModel, face_id: FaceId) -> Result<[f64; 3], BrepError> {
+    let face = model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+    let ces = model.loop_coedges(face.outer_loop)?;
+    let Some(&ce_id) = ces.first() else {
+        return face.surface.try_eval(0.0, 0.0);
+    };
+    let ce = model
+        .coedges
+        .get(ce_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+    let e = model
+        .edges
+        .get(ce.edge)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+    e.curve.try_eval(0.5 * (e.t_range.0 + e.t_range.1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_curved_history(
+    faces_a: &[CurvedInputFace],
+    faces_b: &[CurvedInputFace],
+    edges_a: &[CurvedInputEdge],
+    edges_b: &[CurvedInputEdge],
+    surviving: &[SurvivingCurvedFace],
+    face_map: &[FaceId],
+    out_edges: &[EdgeSummary],
+    op: BooleanOp,
+    history: &mut EvolutionHistory,
+) -> Result<(), BrepError> {
+    let mut face_results: HashMap<TopoTag, (EvolutionKind, Vec<FaceId>)> = HashMap::new();
+    for (idx, sf) in surviving.iter().enumerate() {
+        let entry = face_results
+            .entry(sf.evo_tag)
+            .or_insert_with(|| (sf.evo_kind, Vec::new()));
+        entry.1.push(face_map[idx]);
+    }
+
+    for f in faces_a.iter().chain(faces_b.iter()) {
+        let tag = TopoTag::from_face(f.source, f.face_id);
+        match face_results.remove(&tag) {
+            Some((kind, results)) => history.push_face(FaceEvolution {
+                source: tag,
+                kind,
+                results,
+                signature: Some(f.signature.clone()),
+            }),
+            None => history.push_face(FaceEvolution {
+                source: tag,
+                kind: EvolutionKind::Deleted,
+                results: Vec::new(),
+                signature: Some(f.signature.clone()),
+            }),
+        }
+    }
+
+    let mut matched_out: HashSet<EdgeId> = HashSet::new();
+    for (edges, src_kind) in [
+        (edges_a, EvolutionKind::Modified),
+        (
+            edges_b,
+            if op == BooleanOp::Difference {
+                EvolutionKind::Generated
+            } else {
+                EvolutionKind::Modified
+            },
+        ),
+    ] {
+        for ie in edges {
+            let mut results = Vec::new();
+            for &(eid, ps, pm, pe) in out_edges {
+                if point_on_curve_range(&ie.curve, ie.t_range, ps, 1e-5)
+                    && point_on_curve_range(&ie.curve, ie.t_range, pm, 1e-5)
+                    && point_on_curve_range(&ie.curve, ie.t_range, pe, 1e-5)
+                {
+                    results.push(eid);
+                    matched_out.insert(eid);
+                }
+            }
+            if results.is_empty() {
+                history.push_edge(EdgeEvolution {
+                    source: ie.tag,
+                    kind: EvolutionKind::Deleted,
+                    results: Vec::new(),
+                });
+            } else {
+                history.push_edge(EdgeEvolution {
+                    source: ie.tag,
+                    kind: src_kind,
+                    results,
+                });
+            }
+        }
+    }
+
+    let mut gen_by_face: HashMap<TopoTag, Vec<EdgeId>> = HashMap::new();
+    for &(eid, ps, pm, pe) in out_edges {
+        if matched_out.contains(&eid) {
+            continue;
+        }
+        let owner = find_generating_curved_face_tag(surviving, ps, pm, pe);
+        gen_by_face.entry(owner).or_default().push(eid);
+    }
+    for (tag, results) in gen_by_face {
+        history.push_edge(EdgeEvolution {
+            source: tag,
+            kind: EvolutionKind::Generated,
+            results,
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn point_on_curve_range(
+    curve: &Curve,
+    t_range: (f64, f64),
+    p: [f64; 3],
+    tol: f64,
+) -> bool {
+    let Ok((mut t, q)) = curve.project(p) else {
+        return false;
+    };
+    if norm3(sub3(p, q)) > tol {
+        return false;
+    }
+    if matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
+        while t < t_range.0 - 1e-5 {
+            t += TAU;
+        }
+        while t > t_range.1 + 1e-5 {
+            t -= TAU;
+        }
+    }
+    t >= t_range.0 - 1e-4 && t <= t_range.1 + 1e-4
+}
+
+fn find_generating_curved_face_tag(
+    surviving: &[SurvivingCurvedFace],
+    ps: [f64; 3],
+    pm: [f64; 3],
+    pe: [f64; 3],
+) -> TopoTag {
+    for sf in surviving {
+        let on_pt = |p: [f64; 3]| -> bool {
+            let Ok((u, v)) = sf.surface.uv_project(p) else {
+                return false;
+            };
+            let Ok(q) = sf.surface.try_eval(u, v) else {
+                return false;
+            };
+            norm3(sub3(p, q)) <= 1e-5
+        };
+        if on_pt(ps) && on_pt(pm) && on_pt(pe) {
+            return sf.evo_tag;
+        }
+    }
+    TopoTag::new(0, 0, 0)
+}
+
+fn record_all_deleted_curved(
+    faces: &[CurvedInputFace],
+    edges: &[CurvedInputEdge],
+    history: &mut EvolutionHistory,
+) {
+    for f in faces {
+        history.push_face(FaceEvolution {
+            source: TopoTag::from_face(f.source, f.face_id),
+            kind: EvolutionKind::Deleted,
+            results: Vec::new(),
+            signature: Some(f.signature.clone()),
+        });
+    }
+    for e in edges {
+        history.push_edge(EdgeEvolution {
+            source: e.tag,
+            kind: EvolutionKind::Deleted,
+            results: Vec::new(),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BooleanOp, boolean_solids};
@@ -2050,6 +4047,102 @@ mod tests {
         // Box A (1.0) + Box B ((1 + eps) * 1 * 1) - Overlap ((1.0) * 0.5 * 1.0) = 1.5 + eps.
         let expected = 1.5 + f64::EPSILON;
         assert!((vu - expected).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn curved_boolean_box_minus_cylinder_through_hole_genus_one() -> Result<(), BrepError> {
+        let mut box_model = BrepModel::new();
+        let box_solid = box_model.make_box([0.0, 0.0, 0.0], [4.0, 4.0, 2.0])?;
+
+        let r = 1.0_f64;
+        let h = 2.0_f64;
+        let mut cyl_model = BrepModel::new();
+        let cyl_solid = cyl_model.make_cylinder([2.0, 2.0, -1.0], [0.0, 0.0, 1.0], r, 4.0)?;
+
+        let (diff_model, hist) = boolean_solids(
+            &box_model,
+            box_solid,
+            &cyl_model,
+            cyl_solid,
+            BooleanOp::Difference,
+        )?;
+        assert_eq!(diff_model.solids.len(), 1);
+        let Some((sid, _)) = diff_model.solids.iter().next() else {
+            return Err(BrepError::BooleanError("missing output solid".to_string()));
+        };
+        let rep = diff_model.check_manifold_and_euler(sid)?;
+        assert_eq!(rep.genus, 1);
+        assert_eq!(rep.inner_loops, 2);
+        let expected_vol = 4.0 * 4.0 * h - std::f64::consts::PI * r * r * h;
+        assert!(
+            (rep.volume - expected_vol).abs() < 1e-7,
+            "expected {expected_vol}, got {}",
+            rep.volume
+        );
+        assert!(
+            hist.faces
+                .iter()
+                .any(|fe| fe.kind == EvolutionKind::Generated)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn curved_boolean_box_sphere_inclusion_exclusion_and_euler() -> Result<(), BrepError> {
+        let mut box_model = BrepModel::new();
+        let box_solid = box_model.make_box([0.0, 0.0, 0.0], [3.0, 3.0, 3.0])?;
+        let mut sph_model = BrepModel::new();
+        let sph_solid = sph_model.make_sphere(1.8)?;
+
+        let v_a = box_model.check_manifold_and_euler(box_solid)?.volume;
+        let v_b = sph_model.check_manifold_and_euler(sph_solid)?.volume;
+
+        let (u_model, _) = boolean_solids(
+            &box_model,
+            box_solid,
+            &sph_model,
+            sph_solid,
+            BooleanOp::Union,
+        )?;
+        let (i_model, _) = boolean_solids(
+            &box_model,
+            box_solid,
+            &sph_model,
+            sph_solid,
+            BooleanOp::Intersection,
+        )?;
+        let (d_model, _) = boolean_solids(
+            &box_model,
+            box_solid,
+            &sph_model,
+            sph_solid,
+            BooleanOp::Difference,
+        )?;
+
+        assert_eq!(u_model.solids.len(), 1);
+        assert_eq!(i_model.solids.len(), 1);
+        assert_eq!(d_model.solids.len(), 1);
+
+        let Some((su, _)) = u_model.solids.iter().next() else {
+            return Err(BrepError::BooleanError("missing union solid".to_string()));
+        };
+        let Some((si, _)) = i_model.solids.iter().next() else {
+            return Err(BrepError::BooleanError("missing inter solid".to_string()));
+        };
+        let Some((sd, _)) = d_model.solids.iter().next() else {
+            return Err(BrepError::BooleanError("missing diff solid".to_string()));
+        };
+
+        let rep_u = u_model.check_manifold_and_euler(su)?;
+        let rep_i = i_model.check_manifold_and_euler(si)?;
+        let rep_d = d_model.check_manifold_and_euler(sd)?;
+
+        assert_eq!(rep_u.euler_characteristic, 2);
+        assert_eq!(rep_i.euler_characteristic, 2);
+        assert_eq!(rep_d.euler_characteristic, 2);
+        assert!((rep_u.volume + rep_i.volume - (v_a + v_b)).abs() < 1e-6);
+        assert!((rep_d.volume - (v_a - rep_i.volume)).abs() < 1e-6);
         Ok(())
     }
 }

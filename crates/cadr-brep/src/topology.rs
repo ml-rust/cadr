@@ -608,7 +608,7 @@ impl BrepModel {
         )
     }
 
-    fn add_loop_from_iter<I>(
+    pub(crate) fn add_loop_from_iter<I>(
         &mut self,
         face: FaceId,
         is_outer: bool,
@@ -1742,12 +1742,15 @@ impl BrepModel {
         let (nodes, weights) = gauss_legendre_16();
         let sense_sign = if face.sense { 1.0 } else { -1.0 };
 
+        let mut u_panels = Vec::new();
+        let mut v_panels = Vec::new();
+
         if inner_ces_list.is_empty()
             && let Some(((u_min, u_max), (v_min, v_max))) =
                 self.extract_rect_uv_domain(face, outer_ces)?
         {
-            let u_panels = surface_u_panels(&face.surface, u_min, u_max);
-            let v_panels = surface_v_panels(&face.surface, v_min, v_max);
+            push_surface_u_panels(&face.surface, u_min, u_max, &mut u_panels);
+            push_surface_v_panels(&face.surface, v_min, v_max, &mut v_panels);
             let mut area = 0.0_f64;
             let mut vol_raw = 0.0_f64;
 
@@ -1793,7 +1796,7 @@ impl BrepModel {
             ));
         }
 
-        let u_panels = surface_u_panels(&face.surface, u_min, u_max);
+        push_surface_u_panels(&face.surface, u_min, u_max, &mut u_panels);
         let mut area = 0.0_f64;
         let mut vol_raw = 0.0_f64;
         let mut crossings = Vec::new();
@@ -1821,7 +1824,7 @@ impl BrepModel {
                     if vb0 <= va0 {
                         continue;
                     }
-                    let v_panels = surface_v_panels(&face.surface, va0, vb0);
+                    push_surface_v_panels(&face.surface, va0, vb0, &mut v_panels);
                     for &(va, vb) in &v_panels {
                         let hv = 0.5 * (vb - va);
                         let cv = 0.5 * (va + vb);
@@ -1905,75 +1908,54 @@ impl BrepModel {
 
         match &face.surface {
             Surface::Cylinder { origin, axis, .. } => {
-                let mut vmin = f64::INFINITY;
-                let mut vmax = f64::NEG_INFINITY;
-                let mut has_full_circle = false;
-                let mut all_iso = !outer_ces.is_empty();
-                for &ce_id in outer_ces {
-                    let ce = self.coedges.get(ce_id).ok_or_else(|| {
-                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
-                    })?;
-                    let e = self.edges.get(ce.edge).ok_or_else(|| {
-                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
-                    })?;
-                    if !matches!(e.curve, Curve::Circle { .. } | Curve::Line { .. }) {
-                        all_iso = false;
-                        break;
-                    }
-                    if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
-                        has_full_circle = true;
-                    }
-                    for vid in [e.start, e.end] {
-                        let p = self.vertex_point(vid)?;
-                        let vc = dot3(sub3(p, *origin), *axis);
-                        vmin = vmin.min(vc);
-                        vmax = vmax.max(vc);
-                    }
-                }
-                if all_iso && has_full_circle && vmin.is_finite() && vmax.is_finite() && vmax > vmin
-                {
-                    Ok(Some(((0.0, TAU), (vmin, vmax))))
-                } else {
-                    Ok(None)
-                }
+                self.extract_iso_quadric_v_domain(outer_ces, |p| Ok(dot3(sub3(p, *origin), *axis)))
             }
             Surface::Cone { .. } => {
-                let mut vmin = f64::INFINITY;
-                let mut vmax = f64::NEG_INFINITY;
-                let mut has_full_circle = false;
-                let mut all_iso = !outer_ces.is_empty();
-                for &ce_id in outer_ces {
-                    let ce = self.coedges.get(ce_id).ok_or_else(|| {
-                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
-                    })?;
-                    let e = self.edges.get(ce.edge).ok_or_else(|| {
-                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
-                    })?;
-                    if !matches!(e.curve, Curve::Circle { .. } | Curve::Line { .. }) {
-                        all_iso = false;
-                        break;
-                    }
-                    if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
-                        has_full_circle = true;
-                    }
-                    for vid in [e.start, e.end] {
-                        let p = self.vertex_point(vid)?;
-                        let (_, vc) = face.surface.uv_project(p)?;
-                        vmin = vmin.min(vc);
-                        vmax = vmax.max(vc);
-                    }
-                }
-                if all_iso && has_full_circle && vmin.is_finite() && vmax.is_finite() && vmax > vmin
-                {
-                    Ok(Some(((0.0, TAU), (vmin, vmax))))
-                } else {
-                    Ok(None)
-                }
+                self.extract_iso_quadric_v_domain(outer_ces, |p| Ok(face.surface.uv_project(p)?.1))
             }
             Surface::Sphere { .. } => Ok(Some(((0.0, TAU), (-FRAC_PI_2, FRAC_PI_2)))),
             Surface::Torus { .. } => Ok(Some(((0.0, TAU), (0.0, TAU)))),
             Surface::Nurbs(ns) => Ok(Some((ns.domain_u(), ns.domain_v()))),
             Surface::Plane { .. } => Ok(None),
+        }
+    }
+
+    fn extract_iso_quadric_v_domain(
+        &self,
+        outer_ces: &[CoEdgeId],
+        v_of_point: impl Fn([f64; 3]) -> Result<f64, BrepError>,
+    ) -> Result<Option<UvRect>, BrepError> {
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        let mut has_full_circle = false;
+        let mut all_iso = !outer_ces.is_empty();
+        for &ce_id in outer_ces {
+            let ce = self
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let e = self
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            if !matches!(e.curve, Curve::Circle { .. } | Curve::Line { .. }) {
+                all_iso = false;
+                break;
+            }
+            if e.start == e.end && matches!(e.curve, Curve::Circle { .. }) {
+                has_full_circle = true;
+            }
+            for vid in [e.start, e.end] {
+                let p = self.vertex_point(vid)?;
+                let vc = v_of_point(p)?;
+                vmin = vmin.min(vc);
+                vmax = vmax.max(vc);
+            }
+        }
+        if all_iso && has_full_circle && vmin.is_finite() && vmax.is_finite() && vmax > vmin {
+            Ok(Some(((0.0, TAU), (vmin, vmax))))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1996,7 +1978,7 @@ impl BrepModel {
             let (t0, t1) = e.t_range;
             let n_sub = match (&ce.pcurve, &e.curve) {
                 (Some(Curve2d::Line { .. }), _) | (None, Curve::Line { .. }) => 1usize,
-                _ => 64usize,
+                _ => 1024usize,
             };
             for k in 0..n_sub {
                 let frac = (k as f64) / (n_sub as f64);
@@ -2179,6 +2161,7 @@ impl BrepModel {
         let (nodes, weights) = gauss_legendre_16();
         let mut sum_uv = 0.0_f64;
 
+        let mut panels = Vec::new();
         for &ce_id in ces {
             let ce = self
                 .coedges
@@ -2189,13 +2172,17 @@ impl BrepModel {
                 .get(ce.edge)
                 .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
             let (t0, t1) = e.t_range;
-            let panels = match (&ce.pcurve, &e.curve) {
-                (Some(Curve2d::Nurbs(nc)), _) => split_at_knots(t0, t1, nc.knots()),
-                (None, Curve::Nurbs(nc)) => split_at_knots(t0, t1, nc.knots()),
-                _ => split_uniform(t0, t1, FRAC_PI_2),
-            };
+            match (&ce.pcurve, &e.curve) {
+                (Some(Curve2d::Nurbs(nc)), _) => {
+                    push_knot_panels(t0, t1, nc.knots(), 1e-14, &mut panels);
+                }
+                (None, Curve::Nurbs(nc)) => {
+                    push_knot_panels(t0, t1, nc.knots(), 1e-14, &mut panels);
+                }
+                _ => push_uniform_panels(t0, t1, FRAC_PI_2, &mut panels),
+            }
             let dir_sign = if ce.sense { 1.0 } else { -1.0 };
-            for (ta, tb) in panels {
+            for &(ta, tb) in &panels {
                 let ht = 0.5 * (tb - ta);
                 let ct = 0.5 * (ta + tb);
                 for (&xt, &wt) in nodes.iter().zip(weights.iter()) {
@@ -2319,50 +2306,54 @@ fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
     (nodes, weights)
 }
 
-fn split_uniform(a: f64, b: f64, max_step: f64) -> Vec<(f64, f64)> {
+pub(crate) fn push_uniform_panels(a: f64, b: f64, max_step: f64, out: &mut Vec<(f64, f64)>) {
+    out.clear();
     let n = (((b - a).abs() / max_step).ceil() as usize).max(1);
     let step = (b - a) / (n as f64);
-    (0..n)
-        .map(|i| {
-            let lo = a + (i as f64) * step;
-            let hi = if i + 1 == n {
-                b
-            } else {
-                a + ((i + 1) as f64) * step
-            };
-            (lo, hi)
-        })
-        .collect()
+    for i in 0..n {
+        let lo = a + (i as f64) * step;
+        let hi = if i + 1 == n {
+            b
+        } else {
+            a + ((i + 1) as f64) * step
+        };
+        out.push((lo, hi));
+    }
 }
 
-fn split_at_knots(a: f64, b: f64, knots: &[f64]) -> Vec<(f64, f64)> {
-    let mut pts = Vec::new();
-    pts.push(a);
+pub(crate) fn push_knot_panels(a: f64, b: f64, knots: &[f64], eps: f64, out: &mut Vec<(f64, f64)>) {
+    out.clear();
+    let mut prev = a;
     for &k in knots {
-        if k > a + 1e-14 && k < b - 1e-14 && pts.last().is_none_or(|&prev| (k - prev).abs() > 1e-14)
-        {
-            pts.push(k);
+        if k > a + eps && k < b - eps && (k - prev).abs() > eps {
+            out.push((prev, k));
+            prev = k;
         }
     }
-    pts.push(b);
-    pts.windows(2).map(|w| (w[0], w[1])).collect()
+    out.push((prev, b));
 }
 
-fn surface_u_panels(surface: &Surface, u_min: f64, u_max: f64) -> Vec<(f64, f64)> {
+fn push_surface_u_panels(surface: &Surface, u_min: f64, u_max: f64, out: &mut Vec<(f64, f64)>) {
     match surface {
-        Surface::Nurbs(ns) => split_at_knots(u_min, u_max, ns.knots_u()),
-        Surface::Plane { .. } => vec![(u_min, u_max)],
-        _ => split_uniform(u_min, u_max, FRAC_PI_2),
+        Surface::Nurbs(ns) => push_knot_panels(u_min, u_max, ns.knots_u(), 1e-14, out),
+        Surface::Plane { .. } => {
+            out.clear();
+            out.push((u_min, u_max));
+        }
+        _ => push_uniform_panels(u_min, u_max, FRAC_PI_2, out),
     }
 }
 
-fn surface_v_panels(surface: &Surface, v_min: f64, v_max: f64) -> Vec<(f64, f64)> {
+fn push_surface_v_panels(surface: &Surface, v_min: f64, v_max: f64, out: &mut Vec<(f64, f64)>) {
     match surface {
-        Surface::Nurbs(ns) => split_at_knots(v_min, v_max, ns.knots_v()),
+        Surface::Nurbs(ns) => push_knot_panels(v_min, v_max, ns.knots_v(), 1e-14, out),
         Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => {
-            vec![(v_min, v_max)]
+            out.clear();
+            out.push((v_min, v_max));
         }
-        Surface::Sphere { .. } | Surface::Torus { .. } => split_uniform(v_min, v_max, FRAC_PI_2),
+        Surface::Sphere { .. } | Surface::Torus { .. } => {
+            push_uniform_panels(v_min, v_max, FRAC_PI_2, out);
+        }
     }
 }
 

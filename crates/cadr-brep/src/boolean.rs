@@ -1,7 +1,7 @@
 //! Exact planar Constructive Solid Geometry (CSG) Booleans using rational arithmetic.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr_predicates::{ExactInt, ExactPlane, ExactRational, intersect_line_plane_exact};
@@ -275,7 +275,7 @@ fn extract_solid_data(
     shell_ids.extend_from_slice(&solid.inner_shells);
 
     let mut out_faces = Vec::new();
-    let mut seen_edges = HashSet::new();
+    let mut seen_edges = BTreeSet::new();
     let mut out_edges = Vec::new();
 
     for sid in shell_ids {
@@ -377,7 +377,7 @@ fn extract_solid_data(
 fn extract_loop_exact(
     model: &BrepModel,
     loop_id: LoopId,
-    seen_edges: &mut HashSet<EdgeId>,
+    seen_edges: &mut BTreeSet<EdgeId>,
     out_edges: &mut Vec<InputEdge>,
     source: u32,
 ) -> Result<Vec<ExactPoint3>, BrepError> {
@@ -750,7 +750,7 @@ fn split_and_filter_segments_2d(
         }
     }
 
-    let mut dedup_set = HashSet::new();
+    let mut dedup_set = BTreeSet::new();
     let mut out = Vec::new();
     for ((a, b), seg_splits) in segments.iter().zip(splits) {
         let mut pts = Vec::with_capacity(seg_splits.len() + 2);
@@ -789,7 +789,7 @@ fn build_cells_from_segments(
     face_outer: &[ExactPoint2],
     face_inners: &[Vec<ExactPoint2>],
 ) -> Result<Vec<Cell2D>, BrepError> {
-    let mut vert_map: HashMap<ExactPoint2, usize> = HashMap::new();
+    let mut vert_map: BTreeMap<ExactPoint2, usize> = BTreeMap::new();
     let mut verts: Vec<ExactPoint2> = Vec::new();
     let mut edges: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
 
@@ -809,7 +809,7 @@ fn build_cells_from_segments(
 
         let (cycles, bridge_edges) = extract_dcel_cycles(&verts, &edges)?;
         if !bridge_edges.is_empty() {
-            let bridge_set: HashSet<usize> = bridge_edges.into_iter().collect();
+            let bridge_set: BTreeSet<usize> = bridge_edges.into_iter().collect();
             edges = edges
                 .into_iter()
                 .enumerate()
@@ -944,20 +944,22 @@ fn assemble_cells_from_cycles(
         let pts: Vec<ExactPoint2> = cyc.iter().map(|&idx| verts[idx].clone()).collect();
         let ta = signed_twice_area_2d_exact(&pts);
         match ta.signum() {
-            1 => {
-                let sample = find_interior_point_2d(&pts, &[])?;
-                if classify_point_in_polygon(&sample, face_outer, face_inners)
-                    == PointInPoly::Inside
-                {
-                    ccw_cycles.push((pts, ta));
-                }
-            }
+            1 => ccw_cycles.push((pts, ta)),
             -1 => cw_cycles.push((pts, -ta)),
             _ => {}
         }
     }
 
-    nest_cw_holes(ccw_cycles, cw_cycles)
+    // Nest CW hole cycles before interior sampling so hole-covered midpoints are avoided.
+    let cells = nest_cw_holes(ccw_cycles, cw_cycles)?;
+    let mut valid = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let sample = find_interior_point_2d(&cell.outer, &cell.inners)?;
+        if classify_point_in_polygon(&sample, face_outer, face_inners) == PointInPoly::Inside {
+            valid.push(cell);
+        }
+    }
+    Ok(valid)
 }
 
 fn nest_cw_holes(
@@ -1008,9 +1010,9 @@ fn merge_adjacent_cells_2d(cells: &[Cell2D]) -> Result<Vec<Cell2D>, BrepError> {
         return Ok(cells.to_vec());
     }
 
-    let mut vert_map: HashMap<ExactPoint2, usize> = HashMap::new();
+    let mut vert_map: BTreeMap<ExactPoint2, usize> = BTreeMap::new();
     let mut verts: Vec<ExactPoint2> = Vec::new();
-    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut edge_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for cell in cells {
         count_directed_loop(&cell.outer, &mut vert_map, &mut verts, &mut edge_counts);
         for inner in &cell.inners {
@@ -1033,9 +1035,9 @@ fn merge_adjacent_cells_2d(cells: &[Cell2D]) -> Result<Vec<Cell2D>, BrepError> {
 
 fn count_directed_loop(
     pts: &[ExactPoint2],
-    vert_map: &mut HashMap<ExactPoint2, usize>,
+    vert_map: &mut BTreeMap<ExactPoint2, usize>,
     verts: &mut Vec<ExactPoint2>,
-    counts: &mut HashMap<(usize, usize), usize>,
+    counts: &mut BTreeMap<(usize, usize), usize>,
 ) {
     let n = pts.len();
     for i in 0..n {
@@ -1154,9 +1156,11 @@ fn find_interior_point_2d(
             collect_scanline_x_crossings(inner, &y_mid, &mut xs)?;
         }
         xs.sort();
-        if xs.len() >= 2 && xs[0] < xs[1] {
-            let x_mid = &(&xs[0] + &xs[1]) * &half;
-            return Ok([x_mid, y_mid]);
+        for pair in xs.as_chunks::<2>().0 {
+            if pair[0] < pair[1] {
+                let x_mid = &(&pair[0] + &pair[1]) * &half;
+                return Ok([x_mid, y_mid]);
+            }
         }
     }
 
@@ -1289,7 +1293,7 @@ fn ray_cast_inside_faces(pt: &ExactPoint3, faces: &[InputFace]) -> Result<bool, 
 }
 
 fn resolve_t_junctions(faces: &mut [SurvivingFace]) -> Result<(), BrepError> {
-    let mut all_verts_set: HashSet<ExactPoint3> = HashSet::new();
+    let mut all_verts_set: BTreeSet<ExactPoint3> = BTreeSet::new();
     for f in faces.iter() {
         for v in &f.outer {
             all_verts_set.insert(v.clone());
@@ -1301,7 +1305,11 @@ fn resolve_t_junctions(faces: &mut [SurvivingFace]) -> Result<(), BrepError> {
         }
     }
     let mut all_verts: Vec<ExactPoint3> = all_verts_set.into_iter().collect();
-    all_verts.sort_by(|a, b| a[0].cmp(&b[0]));
+    all_verts.sort_by(|a, b| {
+        a[0].cmp(&b[0])
+            .then_with(|| a[1].cmp(&b[1]))
+            .then_with(|| a[2].cmp(&b[2]))
+    });
 
     for f in faces {
         split_loop_t_junctions(&mut f.outer, &all_verts);
@@ -1368,8 +1376,8 @@ type OutputModelBuild = (
 
 fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, BrepError> {
     let mut model = BrepModel::new();
-    let mut vert_map: HashMap<ExactPoint3, VertexId> = HashMap::new();
-    let mut edge_map: HashMap<(VertexId, VertexId), EdgeId> = HashMap::new();
+    let mut vert_map: BTreeMap<ExactPoint3, VertexId> = BTreeMap::new();
+    let mut edge_map: BTreeMap<(VertexId, VertexId), EdgeId> = BTreeMap::new();
     let mut edge_records: Vec<(EdgeId, ExactPoint3, ExactPoint3)> = Vec::new();
 
     let placeholder_shell = model.shells.insert(Shell {
@@ -1378,7 +1386,7 @@ fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, B
     });
 
     let mut face_ids = Vec::with_capacity(surviving.len());
-    let mut edge_to_faces: HashMap<EdgeId, Vec<usize>> = HashMap::new();
+    let mut edge_to_faces: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
 
     for (f_idx, sf) in surviving.iter().enumerate() {
         let outer_dir = build_loop_directed_edges(
@@ -1500,7 +1508,7 @@ fn build_output_model(surviving: &[SurvivingFace]) -> Result<OutputModelBuild, B
 
 fn group_face_components(
     num_faces: usize,
-    edge_to_faces: &HashMap<EdgeId, Vec<usize>>,
+    edge_to_faces: &BTreeMap<EdgeId, Vec<usize>>,
 ) -> Vec<Vec<usize>> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_faces];
     for f_list in edge_to_faces.values() {
@@ -1570,7 +1578,7 @@ fn insert_shell_component(
 
 fn get_or_insert_model_vertex(
     model: &mut BrepModel,
-    vert_map: &mut HashMap<ExactPoint3, VertexId>,
+    vert_map: &mut BTreeMap<ExactPoint3, VertexId>,
     pt: &ExactPoint3,
 ) -> VertexId {
     if let Some(&id) = vert_map.get(pt) {
@@ -1584,10 +1592,10 @@ fn get_or_insert_model_vertex(
 
 fn build_loop_directed_edges(
     model: &mut BrepModel,
-    vert_map: &mut HashMap<ExactPoint3, VertexId>,
-    edge_map: &mut HashMap<(VertexId, VertexId), EdgeId>,
+    vert_map: &mut BTreeMap<ExactPoint3, VertexId>,
+    edge_map: &mut BTreeMap<(VertexId, VertexId), EdgeId>,
     edge_records: &mut Vec<(EdgeId, ExactPoint3, ExactPoint3)>,
-    edge_to_faces: &mut HashMap<EdgeId, Vec<usize>>,
+    edge_to_faces: &mut BTreeMap<EdgeId, Vec<usize>>,
     f_idx: usize,
     pts: &[ExactPoint3],
 ) -> Result<Vec<(EdgeId, bool)>, BrepError> {
@@ -1608,12 +1616,39 @@ fn build_loop_directed_edges(
         } else {
             let ps_f64 = model.vertex_point(key.0)?;
             let pe_f64 = model.vertex_point(key.1)?;
-            let dir = sub3(pe_f64, ps_f64);
+            let diff_f64 = sub3(pe_f64, ps_f64);
+            let len_f64 = norm3(diff_f64);
+            let (dir, edge_len) = if len_f64 > 1e-15 {
+                (diff_f64, len_f64)
+            } else {
+                if key.0 == key.1 {
+                    return Err(BrepError::DegenerateTopology(
+                        "zero-length edge with identical vertices".to_string(),
+                    ));
+                }
+                let diff_rat = sub3_rat(p_end, p_start);
+                let max_abs = diff_rat[0]
+                    .abs()
+                    .max(diff_rat[1].abs())
+                    .max(diff_rat[2].abs());
+                if max_abs.is_zero() {
+                    return Err(BrepError::DegenerateTopology(
+                        "zero-length exact edge".to_string(),
+                    ));
+                }
+                let dir_f64 = [
+                    diff_rat[0].checked_div(&max_abs)?.to_f64_nearest(),
+                    diff_rat[1].checked_div(&max_abs)?.to_f64_nearest(),
+                    diff_rat[2].checked_div(&max_abs)?.to_f64_nearest(),
+                ];
+                let exact_len = (max_abs.to_f64_nearest() * norm3(dir_f64)).max(f64::MIN_POSITIVE);
+                (dir_f64, exact_len)
+            };
             let eid = model.edges.insert(Edge {
                 start: key.0,
                 end: key.1,
                 curve: Curve::line(ps_f64, dir)?,
-                t_range: (0.0, norm3(dir)),
+                t_range: (0.0, edge_len),
                 radial_head: None,
             });
             edge_map.insert(key, eid);
@@ -1766,7 +1801,7 @@ fn record_all_deleted(faces: &[InputFace], edges: &[InputEdge], history: &mut Ev
 
 fn get_or_insert_vert(
     pt: &ExactPoint2,
-    map: &mut HashMap<ExactPoint2, usize>,
+    map: &mut BTreeMap<ExactPoint2, usize>,
     verts: &mut Vec<ExactPoint2>,
 ) -> usize {
     if let Some(&idx) = map.get(pt) {
@@ -2093,7 +2128,7 @@ fn extract_curved_solid_data(
     shell_ids.extend_from_slice(&solid.inner_shells);
 
     let mut faces = Vec::new();
-    let mut seen_edges = HashSet::new();
+    let mut seen_edges = BTreeSet::new();
     let mut edges = Vec::new();
 
     for sid in shell_ids {
@@ -3147,7 +3182,7 @@ pub(crate) fn stitch_curved_faces_into(
 
     // 3. Two-pass edge canonicalization: register edges preferring analytic curves over NURBS.
     let edge_tol = 1e-5_f64;
-    let mut edge_buckets: HashMap<(VertexId, VertexId), Vec<usize>> = HashMap::new();
+    let mut edge_buckets: BTreeMap<(VertexId, VertexId), Vec<usize>> = BTreeMap::new();
     let mut canonical_edges: Vec<CanonicalEdgeRecord> = Vec::new();
 
     for fl in &face_loops {
@@ -3172,7 +3207,7 @@ pub(crate) fn stitch_curved_faces_into(
         faces: Vec::new(),
     });
     let mut face_ids = Vec::with_capacity(surviving.len());
-    let mut edge_to_faces: HashMap<EdgeId, Vec<usize>> = HashMap::new();
+    let mut edge_to_faces: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
 
     for (f_idx, (sf, fl)) in surviving.iter().zip(face_loops.iter()).enumerate() {
         let fid = model.faces.insert(Face {
@@ -3472,7 +3507,7 @@ fn register_canonical_edge(
     model: &mut BrepModel,
     seg: &IndexedSeg,
     edge_tol: f64,
-    buckets: &mut HashMap<(VertexId, VertexId), Vec<usize>>,
+    buckets: &mut BTreeMap<(VertexId, VertexId), Vec<usize>>,
     records: &mut Vec<CanonicalEdgeRecord>,
 ) -> Result<(), BrepError> {
     let (t0, t1) = seg.t_range;
@@ -3543,9 +3578,9 @@ fn match_loop_coedges(
     surface: &Surface,
     segs: &[IndexedSeg],
     edge_tol: f64,
-    buckets: &HashMap<(VertexId, VertexId), Vec<usize>>,
+    buckets: &BTreeMap<(VertexId, VertexId), Vec<usize>>,
     records: &[CanonicalEdgeRecord],
-    edge_to_faces: &mut HashMap<EdgeId, Vec<usize>>,
+    edge_to_faces: &mut BTreeMap<EdgeId, Vec<usize>>,
     f_idx: usize,
 ) -> Result<Vec<(EdgeId, bool, Option<Curve2d>)>, BrepError> {
     let mut out = Vec::with_capacity(segs.len());
@@ -3866,10 +3901,104 @@ fn record_all_deleted_curved(
 
 #[cfg(test)]
 mod tests {
+    use cadr_predicates::{ExactInt, ExactPlane, ExactRational};
+
     use super::{BooleanOp, boolean_solids};
+    use crate::arena::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
     use crate::error::BrepError;
     use crate::history::{EvolutionKind, TopoTag};
+    use crate::mass_props::MassProperties;
+    use crate::surface::{norm3, sub3};
     use crate::topology::BrepModel;
+
+    fn first_solid(model: &BrepModel) -> Result<SolidId, BrepError> {
+        let Some((sid, _)) = model.solids.iter().next() else {
+            return Err(BrepError::BooleanError("missing output solid".to_string()));
+        };
+        Ok(sid)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FaceSnapshot {
+        id: FaceId,
+        shell: ShellId,
+        sense: bool,
+        outer_loop: LoopId,
+        inner_loops: Vec<LoopId>,
+        exact_plane: Option<ExactPlane>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DeterminismSnapshot {
+        mass_volume: u64,
+        mass_surface_area: u64,
+        mass_mass: u64,
+        mass_density: u64,
+        mass_centroid: [u64; 3],
+        mass_inertia_origin: [[u64; 3]; 3],
+        mass_inertia_centroid: [[u64; 3]; 3],
+        mass_principal_moments: [u64; 3],
+        mass_principal_axes: [[u64; 3]; 3],
+        mass_bbox_min: [u64; 3],
+        mass_bbox_max: [u64; 3],
+        shells: Vec<(ShellId, SolidId, Vec<FaceId>)>,
+        faces: Vec<FaceSnapshot>,
+        edges: Vec<(EdgeId, VertexId, VertexId, u64, u64)>,
+        vertices: Vec<(VertexId, [u64; 3], Option<[ExactRational; 3]>)>,
+    }
+
+    fn snapshot_model(model: &BrepModel, sid: SolidId) -> Result<DeterminismSnapshot, BrepError> {
+        let mp: MassProperties = model.mass_properties(sid, 1.0)?;
+        let mat_bits = |m: [[f64; 3]; 3]| m.map(|r| r.map(f64::to_bits));
+        Ok(DeterminismSnapshot {
+            mass_volume: mp.volume.to_bits(),
+            mass_surface_area: mp.surface_area.to_bits(),
+            mass_mass: mp.mass.to_bits(),
+            mass_density: mp.density.to_bits(),
+            mass_centroid: mp.centroid.map(f64::to_bits),
+            mass_inertia_origin: mat_bits(mp.inertia_origin),
+            mass_inertia_centroid: mat_bits(mp.inertia_centroid),
+            mass_principal_moments: mp.principal_moments.map(f64::to_bits),
+            mass_principal_axes: mat_bits(mp.principal_axes),
+            mass_bbox_min: mp.bounding_box.0.map(f64::to_bits),
+            mass_bbox_max: mp.bounding_box.1.map(f64::to_bits),
+            shells: model
+                .shells
+                .iter()
+                .map(|(sh_id, sh)| (sh_id, sh.solid, sh.faces.clone()))
+                .collect(),
+            faces: model
+                .faces
+                .iter()
+                .map(|(fid, f)| FaceSnapshot {
+                    id: fid,
+                    shell: f.shell,
+                    sense: f.sense,
+                    outer_loop: f.outer_loop,
+                    inner_loops: f.inner_loops.clone(),
+                    exact_plane: f.exact_plane.clone(),
+                })
+                .collect(),
+            edges: model
+                .edges
+                .iter()
+                .map(|(eid, e)| {
+                    (
+                        eid,
+                        e.start,
+                        e.end,
+                        e.t_range.0.to_bits(),
+                        e.t_range.1.to_bits(),
+                    )
+                })
+                .collect(),
+            vertices: model
+                .vertices
+                .iter()
+                .map(|(vid, v)| (vid, v.point.map(f64::to_bits), v.exact.clone()))
+                .collect(),
+        })
+    }
 
     fn total_volume_and_check(model: &BrepModel) -> Result<(f64, usize, usize), BrepError> {
         let mut total_vol = 0.0;
@@ -4163,6 +4292,175 @@ mod tests {
         assert_eq!(rep_d.euler_characteristic, 2);
         assert!((rep_u.volume + rep_i.volume - (v_a + v_b)).abs() < 1e-6);
         assert!((rep_d.volume - (v_a - rep_i.volume)).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_repeated_runs_bit_identical_mass_props_and_ordering() -> Result<(), BrepError> {
+        let mut ma = BrepModel::new();
+        let sa = ma.make_box([0.0, 0.0, 0.0], [10.0, 6.0, 2.0])?;
+        let mut mb = BrepModel::new();
+        let sb = mb.make_box([2.0, 2.0, 1.0], [6.0, 2.0, 3.0])?;
+        let mut mc = BrepModel::new();
+        let sc = mc.make_box([4.0, -1.0, -1.0], [2.0, 8.0, 5.0])?;
+
+        for op in [
+            BooleanOp::Union,
+            BooleanOp::Difference,
+            BooleanOp::Intersection,
+        ] {
+            let mut baseline: Option<DeterminismSnapshot> = None;
+            for _ in 0..8 {
+                let (m1, _) = boolean_solids(&ma, sa, &mb, sb, op)?;
+                let s1 = first_solid(&m1)?;
+                let (m2, _) = boolean_solids(&m1, s1, &mc, sc, BooleanOp::Union)?;
+                let s2 = first_solid(&m2)?;
+                let snap = snapshot_model(&m2, s2)?;
+                if let Some(ref base) = baseline {
+                    assert_eq!(&snap, base);
+                } else {
+                    baseline = Some(snap);
+                }
+            }
+        }
+
+        let mut cyl_model = BrepModel::new();
+        let cyl_solid = cyl_model.make_cylinder([5.0, 3.0, -1.0], [0.0, 0.0, 1.0], 1.25, 4.0)?;
+        let mut curved_baseline: Option<DeterminismSnapshot> = None;
+        for _ in 0..5 {
+            let (diff_model, _) =
+                boolean_solids(&ma, sa, &cyl_model, cyl_solid, BooleanOp::Difference)?;
+            let sid = first_solid(&diff_model)?;
+            let snap = snapshot_model(&diff_model, sid)?;
+            if let Some(ref base) = curved_baseline {
+                assert_eq!(&snap, base);
+            } else {
+                curved_baseline = Some(snap);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_centered_boss_and_linear_pattern_bosses_on_plate() -> Result<(), BrepError> {
+        // 1. Plate with centered boss merged onto top face (creates inner loop covering midpoint),
+        // followed by a second boss merged onto the same plate face.
+        let mut acc_model = BrepModel::new();
+        let mut acc_solid = acc_model.make_box([-10.0, -5.0, 0.0], [20.0, 10.0, 2.0])?;
+
+        let mut boss_center_model = BrepModel::new();
+        let boss_center = boss_center_model.make_box([-1.0, -1.0, 2.0], [2.0, 2.0, 3.0])?;
+        (acc_model, _) = boolean_solids(
+            &acc_model,
+            acc_solid,
+            &boss_center_model,
+            boss_center,
+            BooleanOp::Union,
+        )?;
+        acc_solid = first_solid(&acc_model)?;
+
+        let mut boss_side_model = BrepModel::new();
+        let boss_side = boss_side_model.make_box([4.0, -1.0, 2.0], [2.0, 2.0, 3.0])?;
+        (acc_model, _) = boolean_solids(
+            &acc_model,
+            acc_solid,
+            &boss_side_model,
+            boss_side,
+            BooleanOp::Union,
+        )?;
+        acc_solid = first_solid(&acc_model)?;
+
+        assert_eq!(acc_model.solids.len(), 1);
+        let rep_two = acc_model.check_manifold_and_euler(acc_solid)?;
+        assert_eq!(rep_two.genus, 0);
+        assert_eq!(rep_two.euler_characteristic, 2);
+        assert_eq!(rep_two.inner_loops, 2);
+        assert_eq!(rep_two.faces, 16);
+        assert_eq!(rep_two.vertices, 24);
+        assert_eq!(rep_two.edges, 36);
+        assert!((rep_two.volume - 424.0).abs() < 1e-12);
+        let mp_two = acc_model.mass_properties(acc_solid, 1.0)?;
+        assert!((mp_two.volume - 424.0).abs() < 1e-12);
+
+        // 2. Linear pattern of 5 bosses crossing the plate midpoint (x = -6, -3, 0, 3, 6).
+        let mut pat_model = BrepModel::new();
+        let mut pat_solid = pat_model.make_box([-10.0, -5.0, 0.0], [20.0, 10.0, 2.0])?;
+        for xc in [-6.0, -3.0, 0.0, 3.0, 6.0] {
+            let mut boss_m = BrepModel::new();
+            let boss_s = boss_m.make_box([xc - 1.0, -1.0, 1.0], [2.0, 2.0, 4.0])?;
+            (pat_model, _) =
+                boolean_solids(&pat_model, pat_solid, &boss_m, boss_s, BooleanOp::Union)?;
+            pat_solid = first_solid(&pat_model)?;
+        }
+
+        assert_eq!(pat_model.solids.len(), 1);
+        let rep_pat = pat_model.check_manifold_and_euler(pat_solid)?;
+        assert_eq!(rep_pat.genus, 0);
+        assert_eq!(rep_pat.euler_characteristic, 2);
+        assert_eq!(rep_pat.inner_loops, 5);
+        assert_eq!(rep_pat.faces, 31);
+        assert_eq!(rep_pat.vertices, 48);
+        assert_eq!(rep_pat.edges, 72);
+        assert!((rep_pat.volume - 460.0).abs() < 1e-12);
+        let mp_pat = pat_model.mass_properties(pat_solid, 1.0)?;
+        assert!((mp_pat.volume - 460.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_sub_ulp_exact_vertex_edge_guard() -> Result<(), BrepError> {
+        let mut ma = BrepModel::new();
+        let sa = ma.make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+
+        let mut mb = BrepModel::new();
+        let sb = mb.make_box([0.0, 0.25, 0.0], [1.0, 0.5, 1.0])?;
+
+        // Shift the +X face of solid B by 1e-17 (sub-ULP at x = 1.0 so f64 rounds to 1.0).
+        let x_shift = ExactRational::one()
+            + ExactRational::new(ExactInt::one(), ExactInt::from_i64(100_000_000_000_000_000))?;
+        for (_, v) in mb.vertices.iter_mut() {
+            if let Some(ex) = &mut v.exact
+                && ex[0] == ExactRational::one()
+            {
+                ex[0] = x_shift.clone();
+                v.point[0] = x_shift.to_f64_nearest();
+            }
+        }
+        for (_, f) in mb.faces.iter_mut() {
+            if let Some(ep) = &mut f.exact_plane
+                && ep.normal[0].signum() > 0
+                && ep.normal[1].is_zero()
+                && ep.normal[2].is_zero()
+            {
+                *ep = ExactPlane::from_point_normal(
+                    &[
+                        x_shift.clone(),
+                        ExactRational::zero(),
+                        ExactRational::zero(),
+                    ],
+                    &ep.normal,
+                )?;
+            }
+        }
+
+        let (u_model, _) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Union)?;
+        assert_eq!(u_model.solids.len(), 1);
+        let sid = first_solid(&u_model)?;
+        let rep = u_model.check_manifold_and_euler(sid)?;
+        assert_eq!(rep.genus, 0);
+        assert_eq!(rep.euler_characteristic, 2);
+
+        let mut has_sub_ulp_edge = false;
+        for (_, e) in u_model.edges.iter() {
+            let p0 = u_model.vertex_point(e.start)?;
+            let p1 = u_model.vertex_point(e.end)?;
+            if e.start != e.end && norm3(sub3(p1, p0)) <= 1e-15 && e.t_range.1 > 0.0 {
+                has_sub_ulp_edge = true;
+                break;
+            }
+        }
+        assert!(has_sub_ulp_edge);
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ mod trim;
 pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 pub use boolean::{BooleanOp, boolean_solids};
 pub use error::BrepError;
-pub use fillet::{chamfer_edges, fillet_edges};
+pub use fillet::{RadiusLaw, chamfer_edges, fillet_edges, fillet_edges_variable};
 pub use generators::{
     ExtrudeConfig, HOLE_BOTTOM_ROLE, HOLE_CBORE_WALL_ROLE, HOLE_SEAT_ROLE, HOLE_TIP_ROLE,
     HOLE_WALL_ROLE, HoleKind, HoleSpec, Profile2d, ProfileLoop2d, ProfileSegment2d, RevolveConfig,

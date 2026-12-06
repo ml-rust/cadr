@@ -1,6 +1,6 @@
 //! Flat-array 12-bin SAH BVH and B-Rep solid tessellation for analytic occlusion queries.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_brep::{
@@ -684,7 +684,7 @@ pub(crate) fn quadric_uv_bounds(
     chord_tol: f64,
 ) -> Result<QuadricDomain, HlrError> {
     let ces = model.loop_coedges(face.outer_loop)?;
-    let mut edge_senses: HashMap<EdgeId, (bool, bool)> = HashMap::new();
+    let mut edge_senses: BTreeMap<EdgeId, (bool, bool)> = BTreeMap::new();
     let mut has_closed_circle = false;
 
     for &ce_id in &ces {
@@ -821,9 +821,25 @@ fn tessellate_face(
             tessellate_uv_grid(face, solid_id, face_id, dom, n_u, n_v, clip, out);
             Ok(())
         }
-        Surface::Nurbs(_) => Err(HlrError::Brep(BrepError::UnsupportedSurface(
-            "NURBS face tessellation is not supported in HLR".to_string(),
-        ))),
+        Surface::Nurbs(ns) => {
+            let (u_min, u_max) = ns.domain_u();
+            let (v_min, v_max) = ns.domain_v();
+            let (bb_min, bb_max) = ns.bounding_box();
+            let diag = norm3(sub3(bb_max, bb_min)).max(chord_tol);
+            let target_n = ((diag / chord_tol).sqrt().ceil() as usize).clamp(8, 32);
+            let n_u = target_n.max(ns.num_u().saturating_mul(2)).min(48);
+            let n_v = target_n.max(ns.num_v().saturating_mul(2)).min(48);
+            let dom = QuadricDomain {
+                u_min,
+                u_max,
+                is_full_u: false,
+                v_min,
+                v_max,
+                is_full_v: false,
+            };
+            tessellate_uv_grid(face, solid_id, face_id, dom, n_u, n_v, clip, out);
+            Ok(())
+        }
     }
 }
 

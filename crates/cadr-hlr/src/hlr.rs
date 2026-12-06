@@ -1,7 +1,7 @@
 //! Analytic Hidden Line Removal (HLR), 2D crossing splitting, and visibility classification.
 
-use std::collections::{HashMap, HashSet};
-use std::f64::consts::TAU;
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_brep::{BrepError, BrepModel, Curve, EdgeId, FaceId, SolidId, Surface, SurfaceKind};
 use cadr_predicates::{Orientation, orient2d, segments_intersect_2d};
@@ -18,7 +18,7 @@ use crate::projection::{
 use crate::section::{CutLoop, point_strictly_inside_ring_2d, slice_solids};
 
 /// Visibility classification of a projected 2D vector segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SegmentVisibility {
     /// Segment lies on the active section cut plane.
     Cut,
@@ -32,7 +32,7 @@ pub enum SegmentVisibility {
 pub type LineVisibility = SegmentVisibility;
 
 /// Topological or analytic origin of a projected 2D drawing segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeOrigin {
     /// Segment originated from a topological B-Rep edge.
     BrepEdge(EdgeId),
@@ -170,13 +170,18 @@ pub fn compute_hlr(
     extract_brep_edges(model, solids, view, section, config, &mut candidates)?;
     extract_analytic_silhouettes(model, solids, view, section, config, &mut candidates)?;
 
-    // 5. Split non-cut projected segments at all 2D crossings / T-junctions.
+    // 5. Split non-cut projected segments at all 2D crossings / T-junctions using a 2D spatial grid.
     // 6. Classify every split sub-segment midpoint via BVH + section cap occlusion.
     let mut classified = Vec::with_capacity(candidates.len());
-    let mut cut_loops_by_solid: HashMap<SolidId, Vec<&CutLoop>> = HashMap::new();
+    let mut cut_loops_by_solid: BTreeMap<SolidId, Vec<&CutLoop>> = BTreeMap::new();
     for lp in &cut_loops {
         cut_loops_by_solid.entry(lp.solid).or_default().push(lp);
     }
+
+    let spatial_grid = SpatialGrid2d::build(&candidates, 1e-11);
+    let mut visit_stamps = vec![0_u32; candidates.len()];
+    let mut current_stamp = 0_u32;
+    let mut query_buf = Vec::new();
 
     for (idx, seg) in candidates.iter().enumerate() {
         if seg.is_cut {
@@ -190,7 +195,20 @@ pub fn compute_hlr(
             continue;
         }
 
-        let split_ts = collect_2d_splits(idx, seg, &candidates)?;
+        current_stamp = current_stamp.wrapping_add(1);
+        if current_stamp == 0 {
+            visit_stamps.fill(0);
+            current_stamp = 1;
+        }
+        let split_ts = collect_2d_splits(
+            idx,
+            seg,
+            &candidates,
+            &spatial_grid,
+            &mut visit_stamps,
+            current_stamp,
+            &mut query_buf,
+        )?;
         for pair in split_ts.windows(2) {
             let t0 = pair[0];
             let t1 = pair[1];
@@ -375,7 +393,7 @@ fn extract_brep_edges(
     config: &HlrConfig,
     out: &mut Vec<CandidateSegment>,
 ) -> Result<(), HlrError> {
-    let mut seen_edges = HashSet::new();
+    let mut seen_edges = BTreeSet::new();
     for &solid_id in solids {
         let solid = model
             .solids
@@ -611,7 +629,32 @@ fn extract_analytic_silhouettes(
                             )?;
                         }
                     }
-                    Surface::Plane { .. } | Surface::Torus { .. } | Surface::Nurbs(_) => {}
+                    Surface::Torus {
+                        center,
+                        axis,
+                        ref_dir,
+                        major_radius,
+                        minor_radius,
+                    } => {
+                        extract_torus_silhouettes(
+                            model,
+                            face_id,
+                            face,
+                            *center,
+                            *axis,
+                            *ref_dir,
+                            *major_radius,
+                            *minor_radius,
+                            view,
+                            section,
+                            config,
+                            out,
+                        )?;
+                    }
+                    Surface::Nurbs(ns) => {
+                        extract_nurbs_silhouettes(face_id, ns, view, section, config, out)?;
+                    }
+                    Surface::Plane { .. } => {}
                 }
             }
         }
@@ -711,10 +754,519 @@ fn cone_silhouette_angles(
     vec![phi - delta, phi + delta]
 }
 
+struct SpatialGrid2d {
+    min_x: f64,
+    min_y: f64,
+    inv_cell_w: f64,
+    inv_cell_h: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<usize>>,
+}
+
+impl SpatialGrid2d {
+    fn build(candidates: &[CandidateSegment], pad: f64) -> Self {
+        let mut global = Aabb2::EMPTY;
+        for seg in candidates {
+            global.expand_point([seg.aabb2.min[0] - pad, seg.aabb2.min[1] - pad]);
+            global.expand_point([seg.aabb2.max[0] + pad, seg.aabb2.max[1] + pad]);
+        }
+        let n = candidates.len();
+        if n <= 16 || global.is_empty() {
+            let mut cells = vec![Vec::with_capacity(n)];
+            for idx in 0..n {
+                cells[0].push(idx);
+            }
+            return Self {
+                min_x: if global.is_empty() {
+                    0.0
+                } else {
+                    global.min[0]
+                },
+                min_y: if global.is_empty() {
+                    0.0
+                } else {
+                    global.min[1]
+                },
+                inv_cell_w: 0.0,
+                inv_cell_h: 0.0,
+                nx: 1,
+                ny: 1,
+                cells,
+            };
+        }
+
+        let w = (global.max[0] - global.min[0]).max(1e-12);
+        let h = (global.max[1] - global.min[1]).max(1e-12);
+        let target_cells = (n.clamp(16, 4096)) as f64;
+        let aspect = (w / h).clamp(1.0 / 64.0, 64.0);
+        let nx = ((target_cells * aspect).sqrt().round() as usize).clamp(1, 128);
+        let ny = ((target_cells / aspect).sqrt().round() as usize).clamp(1, 128);
+        let inv_cell_w = (nx as f64) / w;
+        let inv_cell_h = (ny as f64) / h;
+
+        let mut cells = vec![Vec::new(); nx * ny];
+        let grid = Self {
+            min_x: global.min[0],
+            min_y: global.min[1],
+            inv_cell_w,
+            inv_cell_h,
+            nx,
+            ny,
+            cells: Vec::new(),
+        };
+
+        for (idx, seg) in candidates.iter().enumerate() {
+            let padded = Aabb2 {
+                min: [seg.aabb2.min[0] - pad, seg.aabb2.min[1] - pad],
+                max: [seg.aabb2.max[0] + pad, seg.aabb2.max[1] + pad],
+            };
+            let (ix0, ix1, iy0, iy1) = grid.cell_range(padded);
+            for iy in iy0..=iy1 {
+                let row = iy * nx;
+                for ix in ix0..=ix1 {
+                    cells[row + ix].push(idx);
+                }
+            }
+        }
+
+        Self { cells, ..grid }
+    }
+
+    #[inline]
+    fn cell_range(&self, aabb: Aabb2) -> (usize, usize, usize, usize) {
+        if self.nx == 1 && self.ny == 1 {
+            return (0, 0, 0, 0);
+        }
+        let fx0 = ((aabb.min[0] - self.min_x) * self.inv_cell_w).floor();
+        let fx1 = ((aabb.max[0] - self.min_x) * self.inv_cell_w).floor();
+        let fy0 = ((aabb.min[1] - self.min_y) * self.inv_cell_h).floor();
+        let fy1 = ((aabb.max[1] - self.min_y) * self.inv_cell_h).floor();
+        let ix0 = (fx0 as isize).clamp(0, (self.nx - 1) as isize) as usize;
+        let ix1 = (fx1 as isize).clamp(0, (self.nx - 1) as isize) as usize;
+        let iy0 = (fy0 as isize).clamp(0, (self.ny - 1) as isize) as usize;
+        let iy1 = (fy1 as isize).clamp(0, (self.ny - 1) as isize) as usize;
+        (ix0, ix1, iy0, iy1)
+    }
+
+    fn query(&self, aabb: Aabb2, stamps: &mut [u32], stamp: u32, out: &mut Vec<usize>) {
+        out.clear();
+        let (ix0, ix1, iy0, iy1) = self.cell_range(aabb);
+        for iy in iy0..=iy1 {
+            let row = iy * self.nx;
+            for ix in ix0..=ix1 {
+                for &idx in &self.cells[row + ix] {
+                    if stamps[idx] != stamp {
+                        stamps[idx] = stamp;
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_torus_silhouettes(
+    model: &BrepModel,
+    face_id: FaceId,
+    face: &cadr_brep::Face,
+    center: [f64; 3],
+    axis: [f64; 3],
+    ref_dir: [f64; 3],
+    major_radius: f64,
+    minor_radius: f64,
+    view: &ViewProjection,
+    section: Option<&SectionVolume>,
+    config: &HlrConfig,
+    out: &mut Vec<CandidateSegment>,
+) -> Result<(), HlrError> {
+    let dom = quadric_uv_bounds(model, face, config.chord_tol)?;
+    let v_dir = cross3(axis, ref_dir);
+    let n_u = config.silhouette_samples.max(circle_segments(
+        major_radius + minor_radius,
+        config.chord_tol,
+    ));
+    let n_v = config
+        .silhouette_samples
+        .max(circle_segments(minor_radius, config.chord_tol));
+    let u_span = dom.u_max - dom.u_min;
+    let v_span = dom.v_max - dom.v_min;
+
+    let in_u = |u: f64| dom.is_full_u || angle_in_domain(u, dom.u_min, dom.u_max);
+    let in_v = |v: f64| dom.is_full_v || angle_in_domain(v, dom.v_min, dom.v_max);
+
+    if !view.is_perspective() {
+        let fwd = view.forward();
+        let v_a = dot3(fwd, axis);
+        let v_r = dot3(fwd, ref_dir);
+        let v_t = dot3(fwd, v_dir);
+
+        if v_a.abs() <= 1e-9 {
+            // Side view perpendicular to the torus axis: silhouette splits into the two
+            // extreme parallel rings (v = +/-pi/2) and the two profile meridian circles.
+            for v_const in [FRAC_PI_2, -FRAC_PI_2] {
+                if !in_v(v_const) {
+                    continue;
+                }
+                for k in 0..n_u {
+                    let u0 = dom.u_min + (k as f64 / n_u as f64) * u_span;
+                    let u1 = if dom.is_full_u && k + 1 == n_u {
+                        dom.u_min
+                    } else {
+                        dom.u_min + ((k + 1) as f64 / n_u as f64) * u_span
+                    };
+                    let pa = face.surface.eval(u0, v_const);
+                    let pb = face.surface.eval(u1, v_const);
+                    clip_and_push_edge_segment(
+                        view,
+                        pa,
+                        pb,
+                        section,
+                        EdgeOrigin::Silhouette(face_id),
+                        vec![face_id],
+                        out,
+                    )?;
+                }
+            }
+            let u_base = (-v_r).atan2(v_t);
+            for u_const in [u_base, u_base + PI] {
+                if !in_u(u_const) {
+                    continue;
+                }
+                for k in 0..n_v {
+                    let v0 = dom.v_min + (k as f64 / n_v as f64) * v_span;
+                    let v1 = if dom.is_full_v && k + 1 == n_v {
+                        dom.v_min
+                    } else {
+                        dom.v_min + ((k + 1) as f64 / n_v as f64) * v_span
+                    };
+                    let pa = face.surface.eval(u_const, v0);
+                    let pb = face.surface.eval(u_const, v1);
+                    clip_and_push_edge_segment(
+                        view,
+                        pa,
+                        pb,
+                        section,
+                        EdgeOrigin::Silhouette(face_id),
+                        vec![face_id],
+                        out,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        // General orthographic view: for each u, N(u, v) . fwd = 0 has two exact roots
+        // v1(u) = atan2(-A(u), v_a) and v2(u) = v1(u) + pi.
+        for branch in [0.0_f64, PI] {
+            let mut prev: Option<(f64, [f64; 3])> = None;
+            for k in 0..=n_u {
+                let u = if dom.is_full_u && k == n_u {
+                    dom.u_min
+                } else {
+                    dom.u_min + (k as f64 / n_u as f64) * u_span
+                };
+                let (su, cu) = u.sin_cos();
+                let a_u = v_r * cu + v_t * su;
+                let v = (-a_u).atan2(v_a) + branch;
+                if !in_v(v) {
+                    prev = None;
+                    continue;
+                }
+                let pt = face.surface.eval(u, v);
+                if let Some((prev_v, prev_pt)) = prev {
+                    let dv = (v - prev_v + PI).rem_euclid(TAU) - PI;
+                    if dv.abs() < FRAC_PI_2 {
+                        clip_and_push_edge_segment(
+                            view,
+                            prev_pt,
+                            pt,
+                            section,
+                            EdgeOrigin::Silhouette(face_id),
+                            vec![face_id],
+                            out,
+                        )?;
+                    }
+                }
+                prev = Some((v, pt));
+            }
+        }
+        return Ok(());
+    }
+
+    // Perspective view: N(u, v) . (P(u, v) - eye) = A_p(u) cos(v) + B_p(u) sin(v) + r = 0.
+    let eye = view.eye();
+    for sign in [1.0_f64, -1.0_f64] {
+        let mut prev: Option<(f64, [f64; 3])> = None;
+        for k in 0..=n_u {
+            let u = if dom.is_full_u && k == n_u {
+                dom.u_min
+            } else {
+                dom.u_min + (k as f64 / n_u as f64) * u_span
+            };
+            let (su, cu) = u.sin_cos();
+            let radial = add3(scale3(ref_dir, cu), scale3(v_dir, su));
+            let d_u = add3(sub3(center, eye), scale3(radial, major_radius));
+            let a_p = dot3(d_u, radial);
+            let b_p = dot3(d_u, axis);
+            let hyp = a_p.hypot(b_p);
+            if hyp <= minor_radius + 1e-9 {
+                prev = None;
+                continue;
+            }
+            let phi = b_p.atan2(a_p);
+            let delta = (-minor_radius / hyp).clamp(-1.0, 1.0).acos();
+            let mut v = phi + sign * delta;
+            for _ in 0..3 {
+                let (sv, cv) = v.sin_cos();
+                let f = a_p * cv + b_p * sv + minor_radius;
+                let df = -a_p * sv + b_p * cv;
+                if df.abs() <= 1e-14 {
+                    break;
+                }
+                v -= f / df;
+            }
+            if !in_v(v) {
+                prev = None;
+                continue;
+            }
+            let pt = face.surface.eval(u, v);
+            if let Some((prev_v, prev_pt)) = prev {
+                let dv = (v - prev_v + PI).rem_euclid(TAU) - PI;
+                if dv.abs() < FRAC_PI_2 {
+                    clip_and_push_edge_segment(
+                        view,
+                        prev_pt,
+                        pt,
+                        section,
+                        EdgeOrigin::Silhouette(face_id),
+                        vec![face_id],
+                        out,
+                    )?;
+                }
+            }
+            prev = Some((v, pt));
+        }
+    }
+    Ok(())
+}
+
+fn extract_nurbs_silhouettes(
+    face_id: FaceId,
+    ns: &cadr_nurbs::NurbsSurface,
+    view: &ViewProjection,
+    section: Option<&SectionVolume>,
+    config: &HlrConfig,
+    out: &mut Vec<CandidateSegment>,
+) -> Result<(), HlrError> {
+    let (u_min, u_max) = ns.domain_u();
+    let (v_min, v_max) = ns.domain_v();
+    if u_max - u_min <= 1e-12 || v_max - v_min <= 1e-12 {
+        return Ok(());
+    }
+
+    let n_grid = config.silhouette_samples.clamp(16, 64);
+    let du = (u_max - u_min) / (n_grid as f64);
+    let dv = (v_max - v_min) / (n_grid as f64);
+
+    let sil_val = |u: f64, v: f64| -> Option<f64> {
+        let u_c = u.clamp(u_min, u_max);
+        let v_c = v.clamp(v_min, v_max);
+        let n = ns.normal(u_c, v_c).ok()?;
+        let v_dir = if view.is_perspective() {
+            let p = ns.eval(u_c, v_c).ok()?;
+            sub3(p, view.eye())
+        } else {
+            view.forward()
+        };
+        let len = norm3(v_dir);
+        if !len.is_finite() || len <= 1e-14 {
+            return None;
+        }
+        let d = dot3(n, scale3(v_dir, 1.0 / len));
+        d.is_finite().then_some(d)
+    };
+
+    let polish_zero = |mut u: f64, mut v: f64| -> (f64, f64) {
+        let eps_u = (u_max - u_min) * 1e-6;
+        let eps_v = (v_max - v_min) * 1e-6;
+        for _ in 0..5 {
+            let Some(g) = sil_val(u, v) else {
+                break;
+            };
+            if g.abs() <= 1e-11 {
+                break;
+            }
+            let u_lo = (u - eps_u).max(u_min);
+            let u_hi = (u + eps_u).min(u_max);
+            let v_lo = (v - eps_v).max(v_min);
+            let v_hi = (v + eps_v).min(v_max);
+            let (Some(gu_lo), Some(gu_hi), Some(gv_lo), Some(gv_hi)) = (
+                sil_val(u_lo, v),
+                sil_val(u_hi, v),
+                sil_val(u, v_lo),
+                sil_val(u, v_hi),
+            ) else {
+                break;
+            };
+            let gu = if u_hi - u_lo > 1e-15 {
+                (gu_hi - gu_lo) / (u_hi - u_lo)
+            } else {
+                0.0
+            };
+            let gv = if v_hi - v_lo > 1e-15 {
+                (gv_hi - gv_lo) / (v_hi - v_lo)
+            } else {
+                0.0
+            };
+            let grad_sq = gu * gu + gv * gv;
+            if grad_sq <= 1e-18 {
+                break;
+            }
+            let step = g / grad_sq;
+            u = (u - step * gu).clamp(u_min, u_max);
+            v = (v - step * gv).clamp(v_min, v_max);
+        }
+        (u, v)
+    };
+
+    let refine_edge_crossing =
+        |u0: f64, v0: f64, g0: f64, u1: f64, v1: f64, g1: f64| -> (f64, f64) {
+            let mut a = 0.0_f64;
+            let mut b = 1.0_f64;
+            let mut fa = g0;
+            let mut fb = g1;
+            let mut t = if (fa - fb).abs() > 1e-15 {
+                (fa / (fa - fb)).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            for _ in 0..8 {
+                let u = u0 + (u1 - u0) * t;
+                let v = v0 + (v1 - v0) * t;
+                let Some(ft) = sil_val(u, v) else {
+                    break;
+                };
+                if ft.abs() <= 1e-11 {
+                    break;
+                }
+                if (fa >= 0.0) == (ft >= 0.0) {
+                    a = t;
+                    fa = ft;
+                } else {
+                    b = t;
+                    fb = ft;
+                }
+                let secant = if (fa - fb).abs() > 1e-15 {
+                    a + (b - a) * (fa / (fa - fb))
+                } else {
+                    0.5 * (a + b)
+                };
+                t = if secant > a && secant < b {
+                    secant
+                } else {
+                    0.5 * (a + b)
+                };
+            }
+            polish_zero(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t)
+        };
+
+    let stride = n_grid + 1;
+    let mut grid = vec![None; stride * stride];
+    for iu in 0..=n_grid {
+        let u = u_min + (iu as f64) * du;
+        for iv in 0..=n_grid {
+            let v = v_min + (iv as f64) * dv;
+            grid[iu * stride + iv] = sil_val(u, v);
+        }
+    }
+
+    for iu in 0..n_grid {
+        let u0 = u_min + (iu as f64) * du;
+        let u1 = u_min + ((iu + 1) as f64) * du;
+        for iv in 0..n_grid {
+            let v0 = v_min + (iv as f64) * dv;
+            let v1 = v_min + ((iv + 1) as f64) * dv;
+            let (Some(g00), Some(g10), Some(g11), Some(g01)) = (
+                grid[iu * stride + iv],
+                grid[(iu + 1) * stride + iv],
+                grid[(iu + 1) * stride + (iv + 1)],
+                grid[iu * stride + (iv + 1)],
+            ) else {
+                continue;
+            };
+
+            let s00 = g00 >= 0.0;
+            let s10 = g10 >= 0.0;
+            let s11 = g11 >= 0.0;
+            let s01 = g01 >= 0.0;
+            if s00 == s10 && s10 == s11 && s11 == s01 {
+                continue;
+            }
+
+            let mut crossings = Vec::with_capacity(4);
+            // Edge 0: bottom (u0, v0) -> (u1, v0)
+            if s00 != s10 {
+                crossings.push(refine_edge_crossing(u0, v0, g00, u1, v0, g10));
+            }
+            // Edge 1: right (u1, v0) -> (u1, v1)
+            if s10 != s11 {
+                crossings.push(refine_edge_crossing(u1, v0, g10, u1, v1, g11));
+            }
+            // Edge 2: top (u1, v1) -> (u0, v1)
+            if s11 != s01 {
+                crossings.push(refine_edge_crossing(u1, v1, g11, u0, v1, g01));
+            }
+            // Edge 3: left (u0, v1) -> (u0, v0)
+            if s01 != s00 {
+                crossings.push(refine_edge_crossing(u0, v1, g01, u0, v0, g00));
+            }
+
+            let pairs: Vec<((f64, f64), (f64, f64))> = match crossings.len() {
+                2 => vec![(crossings[0], crossings[1])],
+                4 => {
+                    let g_mid = sil_val(0.5 * (u0 + u1), 0.5 * (v0 + v1)).unwrap_or(0.0);
+                    if (g_mid >= 0.0) == s00 {
+                        vec![(crossings[0], crossings[3]), (crossings[1], crossings[2])]
+                    } else {
+                        vec![(crossings[0], crossings[1]), (crossings[2], crossings[3])]
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+            for (uv_a, uv_b) in pairs {
+                let Ok(pa) = ns.eval(uv_a.0, uv_a.1) else {
+                    continue;
+                };
+                let Ok(pb) = ns.eval(uv_b.0, uv_b.1) else {
+                    continue;
+                };
+                clip_and_push_edge_segment(
+                    view,
+                    pa,
+                    pb,
+                    section,
+                    EdgeOrigin::Silhouette(face_id),
+                    vec![face_id],
+                    out,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn collect_2d_splits(
     self_idx: usize,
     seg: &CandidateSegment,
     all: &[CandidateSegment],
+    grid: &SpatialGrid2d,
+    visit_stamps: &mut [u32],
+    current_stamp: u32,
+    query_buf: &mut Vec<usize>,
 ) -> Result<Vec<f64>, HlrError> {
     const BBOX_PAD: f64 = 1e-11;
     let a = seg.a2;
@@ -727,7 +1279,9 @@ fn collect_2d_splits(
     let ab = [b[0] - a[0], b[1] - a[1]];
     let ab_sq = ab[0] * ab[0] + ab[1] * ab[1];
 
-    for (j, other) in all.iter().enumerate() {
+    grid.query(padded, visit_stamps, current_stamp, query_buf);
+    for &j in query_buf.iter() {
+        let other = &all[j];
         if j == self_idx || !padded.intersects(other.aabb2) {
             continue;
         }
@@ -800,7 +1354,7 @@ fn is_midpoint_occluded(
     depth_mid: f64,
     ignore_faces: &[FaceId],
     cut_plane: Option<&SectionPlane>,
-    cut_loops_by_solid: &HashMap<SolidId, Vec<&CutLoop>>,
+    cut_loops_by_solid: &BTreeMap<SolidId, Vec<&CutLoop>>,
 ) -> Result<bool, HlrError> {
     let (ray_origin, ray_dir, t_max) = if view.is_perspective() {
         view.view_ray_to(p3_mid)
@@ -879,8 +1433,8 @@ fn merge_collinear_segments(
     segments: Vec<ProjectedSegment>,
     config: &HlrConfig,
 ) -> Vec<ProjectedSegment> {
-    let mut grouped: HashMap<(EdgeOrigin, SegmentVisibility), Vec<ProjectedSegment>> =
-        HashMap::new();
+    let mut grouped: BTreeMap<(EdgeOrigin, SegmentVisibility), Vec<ProjectedSegment>> =
+        BTreeMap::new();
     let mut order = Vec::new();
     for seg in segments {
         let key = (seg.origin, seg.visibility);
@@ -1223,6 +1777,278 @@ mod tests {
             .iter()
             .all(|s| s.visibility == SegmentVisibility::Visible);
         assert!(all_visible);
+        Ok(())
+    }
+
+    #[test]
+    fn torus_orthographic_and_isometric_silhouettes_match_exact_profile_radii()
+    -> Result<(), HlrError> {
+        let major_r = 4.0_f64;
+        let minor_r = 1.25_f64;
+        let mut model = BrepModel::new();
+        let torus = model.make_torus(major_r, minor_r)?;
+
+        // 1. Plan view (looking along -Z): exact outer circle R + r and inner circle R - r.
+        let plan = ViewProjection::plan([0.0, 0.0, 0.0], 20.0)?;
+        let plan_draw = compute_hlr(&model, &[torus], &plan, None, &HlrConfig::default())?;
+        let plan_sil: Vec<_> = plan_draw
+            .segments
+            .iter()
+            .filter(|s| matches!(s.origin, EdgeOrigin::Silhouette(_)))
+            .collect();
+        assert!(
+            plan_sil.len() >= 16,
+            "expected torus plan silhouette segments, got {}",
+            plan_sil.len()
+        );
+
+        let mut min_r = f64::INFINITY;
+        let mut max_r = 0.0_f64;
+        for seg in &plan_sil {
+            for pt in [seg.a, seg.b] {
+                let rad = pt[0].hypot(pt[1]);
+                min_r = min_r.min(rad);
+                max_r = max_r.max(rad);
+                let err_outer = (rad - (major_r + minor_r)).abs();
+                let err_inner = (rad - (major_r - minor_r)).abs();
+                assert!(
+                    err_outer.min(err_inner) < 1e-9,
+                    "plan torus silhouette radius {rad} not on R+r={} or R-r={}",
+                    major_r + minor_r,
+                    major_r - minor_r
+                );
+            }
+        }
+        assert!((max_r - (major_r + minor_r)).abs() < 1e-9);
+        assert!((min_r - (major_r - minor_r)).abs() < 1e-9);
+
+        // 2. Side elevation (looking along +X): outer extent reaches +/- (R + r) horizontally
+        // and +/- r vertically.
+        let elev = ViewProjection::elevation([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0)?;
+        let elev_draw = compute_hlr(&model, &[torus], &elev, None, &HlrConfig::default())?;
+        let elev_sil: Vec<_> = elev_draw
+            .segments
+            .iter()
+            .filter(|s| matches!(s.origin, EdgeOrigin::Silhouette(_)))
+            .collect();
+        assert!(
+            elev_sil.len() >= 16,
+            "expected torus side elevation silhouette segments"
+        );
+        let max_x = elev_sil
+            .iter()
+            .flat_map(|s| [s.a[0].abs(), s.b[0].abs()])
+            .fold(0.0_f64, f64::max);
+        let max_y = elev_sil
+            .iter()
+            .flat_map(|s| [s.a[1].abs(), s.b[1].abs()])
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (max_x - (major_r + minor_r)).abs() < 1e-2,
+            "side elevation max_x={max_x}, expected {}",
+            major_r + minor_r
+        );
+        assert!(
+            (max_y - minor_r).abs() < 1e-2,
+            "side elevation max_y={max_y}, expected {minor_r}"
+        );
+
+        // 3. Isometric view: smooth non-empty silhouette whose maximum projected radius is R + r.
+        let iso = ViewProjection::isometric([0.0, 0.0, 0.0], 20.0)?;
+        let iso_draw = compute_hlr(&model, &[torus], &iso, None, &HlrConfig::default())?;
+        let iso_sil: Vec<_> = iso_draw
+            .segments
+            .iter()
+            .filter(|s| matches!(s.origin, EdgeOrigin::Silhouette(_)))
+            .collect();
+        assert!(
+            iso_sil.len() >= 16,
+            "expected torus isometric silhouette segments"
+        );
+        let iso_max_r = iso_sil
+            .iter()
+            .flat_map(|s| [s.a[0].hypot(s.a[1]), s.b[0].hypot(s.b[1])])
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (iso_max_r - (major_r + minor_r)).abs() < 2e-2,
+            "isometric torus max silhouette radius {iso_max_r}, expected {}",
+            major_r + minor_r
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_dome_hlr_produces_smooth_silhouette_matching_projected_boundary()
+    -> Result<(), HlrError> {
+        use cadr_brep::{Curve, Curve2d, Surface};
+        use cadr_nurbs::NurbsSurface;
+
+        // Exact degree-(2,2) Bezier parabolic dome:
+        // S(u, v) = (x(u), y(v), H - a*(x(u)^2 + y(v)^2)) on [-1, 1]^2.
+        let h_peak = 3.0_f64;
+        let a_curv = 0.75_f64;
+        let coords = [-1.0_f64, 0.0, 1.0];
+        let sq_ctrl = [1.0_f64, -1.0, 1.0];
+        let mut pts = Vec::with_capacity(9);
+        for i in 0..3 {
+            for j in 0..3 {
+                let z = h_peak - a_curv * (sq_ctrl[i] + sq_ctrl[j]);
+                pts.push([coords[i], coords[j], z]);
+            }
+        }
+        let weights = vec![1.0_f64; 9];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let dome =
+            NurbsSurface::from_cartesian_weights(2, 2, knots.clone(), knots, 3, 3, &pts, &weights)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let mut model = BrepModel::new();
+        let (solid_id, shell_id) = model.create_solid_shell();
+        let v00 = model.add_vertex(
+            dome.eval(0.0, 0.0)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+        )?;
+        let v10 = model.add_vertex(
+            dome.eval(1.0, 0.0)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+        )?;
+        let v11 = model.add_vertex(
+            dome.eval(1.0, 1.0)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+        )?;
+        let v01 = model.add_vertex(
+            dome.eval(0.0, 1.0)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+        )?;
+        let e0 = model.add_edge(
+            v00,
+            v10,
+            Curve::Nurbs(
+                dome.isocurve_v(0.0)
+                    .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+            ),
+            (0.0, 1.0),
+        );
+        let e1 = model.add_edge(
+            v10,
+            v11,
+            Curve::Nurbs(
+                dome.isocurve_u(1.0)
+                    .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+            ),
+            (0.0, 1.0),
+        );
+        let e2 = model.add_edge(
+            v01,
+            v11,
+            Curve::Nurbs(
+                dome.isocurve_v(1.0)
+                    .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+            ),
+            (0.0, 1.0),
+        );
+        let e3 = model.add_edge(
+            v00,
+            v01,
+            Curve::Nurbs(
+                dome.isocurve_u(0.0)
+                    .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+            ),
+            (0.0, 1.0),
+        );
+        let _face_id = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(dome),
+            true,
+            &[
+                (
+                    e0,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e1,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [1.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e2,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 1.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e3,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+
+        // Side elevation looking along +X: exact silhouette is x = 0, z = H - a*y^2.
+        let elev = ViewProjection::elevation([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0)?;
+        let drawing = compute_hlr(&model, &[solid_id], &elev, None, &HlrConfig::default())?;
+        let sils: Vec<_> = drawing
+            .segments
+            .iter()
+            .filter(|s| matches!(s.origin, EdgeOrigin::Silhouette(_)))
+            .collect();
+        assert!(
+            sils.len() >= 8,
+            "expected smooth NURBS dome silhouette segments, got {}",
+            sils.len()
+        );
+        for seg in &sils {
+            for pt in [seg.a, seg.b] {
+                let expected_z = h_peak - a_curv * pt[0] * pt[0];
+                assert!(
+                    (pt[1] - expected_z).abs() < 1e-6,
+                    "NURBS dome silhouette point {:?} deviates from z = {expected_z}",
+                    pt
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_hlr_runs_are_bit_identical() -> Result<(), HlrError> {
+        let mut model = BrepModel::new();
+        let b1 = model.make_box([0.0, 0.0, 0.0], [3.0, 2.0, 1.5])?;
+        let c1 = model.make_cylinder([1.5, 1.0, 0.0], [0.0, 0.0, 1.0], 0.8, 3.0)?;
+        let t1 = model.make_torus(2.5, 0.5)?;
+        let view = ViewProjection::isometric([1.0, 1.0, 1.0], 25.0)?;
+        let cfg = HlrConfig::default();
+
+        let baseline = compute_hlr(&model, &[b1, c1, t1], &view, None, &cfg)?;
+        assert!(!baseline.segments.is_empty());
+
+        for _ in 0..5 {
+            let run = compute_hlr(&model, &[b1, c1, t1], &view, None, &cfg)?;
+            assert_eq!(run.segments.len(), baseline.segments.len());
+            for (lhs, rhs) in run.segments.iter().zip(baseline.segments.iter()) {
+                assert_eq!(lhs.origin, rhs.origin);
+                assert_eq!(lhs.visibility, rhs.visibility);
+                assert_eq!(lhs.a[0].to_bits(), rhs.a[0].to_bits());
+                assert_eq!(lhs.a[1].to_bits(), rhs.a[1].to_bits());
+                assert_eq!(lhs.b[0].to_bits(), rhs.b[0].to_bits());
+                assert_eq!(lhs.b[1].to_bits(), rhs.b[1].to_bits());
+                assert_eq!(lhs.depth_range.0.to_bits(), rhs.depth_range.0.to_bits());
+                assert_eq!(lhs.depth_range.1.to_bits(), rhs.depth_range.1.to_bits());
+            }
+        }
         Ok(())
     }
 }

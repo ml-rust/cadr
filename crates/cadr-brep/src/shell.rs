@@ -61,22 +61,50 @@ pub fn offset_solid(
         )));
     }
     let config = ShellOffsetConfig::default();
-    let snap = snapshot_solid(model, solid)?;
+    let (outer_snap, inner_snaps) = snapshot_solid_shells(model, solid)?;
     let empty_open: BTreeSet<FaceId> = BTreeSet::new();
 
+    let (new_solid, outer_shell) = model.create_solid_shell();
+    let mut history = EvolutionHistory::new();
+
     if distance == 0.0 {
-        let (new_solid, outer_shell) = model.create_solid_shell();
-        let built = clone_shell_subset(model, &snap, outer_shell, &empty_open, false)?;
-        let history = build_offset_history(&snap, &built);
+        let built = clone_shell_subset(model, &outer_snap, outer_shell, &empty_open, false)?;
+        append_offset_history(&mut history, &outer_snap, &built);
+        for inner_snap in &inner_snaps {
+            let void_shell = model.add_void_shell(new_solid)?;
+            let inner_built =
+                clone_shell_subset(model, inner_snap, void_shell, &empty_open, false)?;
+            append_offset_history(&mut history, inner_snap, &inner_built);
+        }
         let _ = model.check_manifold_and_euler(new_solid)?;
         return Ok((new_solid, history));
     }
 
-    let offset_geom = solve_offset_geometry(&snap, distance, &empty_open, &config)?;
-    let (new_solid, outer_shell) = model.create_solid_shell();
-    let built =
-        insert_offset_shell_subset(model, &snap, &offset_geom, outer_shell, &empty_open, false)?;
-    let history = build_offset_history(&snap, &built);
+    let offset_geom = solve_offset_geometry(&outer_snap, distance, &empty_open, &config)?;
+    let built = insert_offset_shell_subset(
+        model,
+        &outer_snap,
+        &offset_geom,
+        outer_shell,
+        &empty_open,
+        false,
+    )?;
+    append_offset_history(&mut history, &outer_snap, &built);
+
+    for inner_snap in &inner_snaps {
+        let inner_geom = solve_offset_geometry(inner_snap, distance, &empty_open, &config)?;
+        let void_shell = model.add_void_shell(new_solid)?;
+        let inner_built = insert_offset_shell_subset(
+            model,
+            inner_snap,
+            &inner_geom,
+            void_shell,
+            &empty_open,
+            false,
+        )?;
+        append_offset_history(&mut history, inner_snap, &inner_built);
+    }
+
     let _ = model.check_manifold_and_euler(new_solid)?;
     Ok((new_solid, history))
 }
@@ -102,12 +130,12 @@ pub fn shell_solid(
         )));
     }
 
-    let snap = snapshot_solid(model, solid)?;
+    let (snap, inner_snaps) = snapshot_solid_shells(model, solid)?;
     let mut open_set = BTreeSet::new();
     for &fid in open_faces {
         if !snap.faces.contains_key(&fid) {
             return Err(BrepError::InvalidEntityId(format!(
-                "open face {fid:?} does not belong to solid {solid:?}"
+                "open face {fid:?} does not belong to outer shell of solid {solid:?}"
             )));
         }
         open_set.insert(fid);
@@ -117,19 +145,6 @@ pub fn shell_solid(
             "shell_solid cannot open every face of the solid".to_string(),
         ));
     }
-    if !open_set.is_empty() {
-        for edge in snap.edges.values() {
-            if edge.incident_faces.len() == 2
-                && open_set.contains(&edge.incident_faces[0])
-                && open_set.contains(&edge.incident_faces[1])
-            {
-                return Err(BrepError::DegenerateTopology(
-                    "adjacent open faces sharing an edge are not supported in shell_solid"
-                        .to_string(),
-                ));
-            }
-        }
-    }
 
     // Positive thickness offsets inward (-thickness); negative thickness offsets outward (+|thickness|).
     let inward = thickness > 0.0;
@@ -138,7 +153,7 @@ pub fn shell_solid(
 
     let (new_solid, outer_shell) = model.create_solid_shell();
 
-    if open_set.is_empty() {
+    let mut history = if open_set.is_empty() {
         let void_shell = model.add_void_shell(new_solid)?;
         let (outer_built, inner_built) = if inward {
             let outer = clone_shell_subset(model, &snap, outer_shell, &open_set, false)?;
@@ -163,62 +178,143 @@ pub fn shell_solid(
             let inner = clone_shell_subset(model, &snap, void_shell, &open_set, true)?;
             (outer, inner)
         };
-        let history = build_shell_history(&snap, &outer_built, &inner_built, &BTreeMap::new());
-        let _ = model.check_manifold_and_euler(new_solid)?;
-        return Ok((new_solid, history));
-    }
-
-    // Open-face single-shell solid: retained outer faces + flipped inner offset faces + rim faces.
-    let (outer_built, inner_built) = if inward {
-        let outer = clone_shell_subset(model, &snap, outer_shell, &open_set, false)?;
-        let inner =
-            insert_offset_shell_subset(model, &snap, &offset_geom, outer_shell, &open_set, true)?;
-        (outer, inner)
+        build_shell_history(&snap, &outer_built, &inner_built, &BTreeMap::new())
     } else {
-        let outer =
-            insert_offset_shell_subset(model, &snap, &offset_geom, outer_shell, &open_set, false)?;
-        let inner = clone_shell_subset(model, &snap, outer_shell, &open_set, true)?;
-        (outer, inner)
+        // Open-face single-shell solid: retained outer faces + flipped inner offset faces + rim faces.
+        let (outer_built, inner_built) = if inward {
+            let outer = clone_shell_subset(model, &snap, outer_shell, &open_set, false)?;
+            let inner = insert_offset_shell_subset(
+                model,
+                &snap,
+                &offset_geom,
+                outer_shell,
+                &open_set,
+                true,
+            )?;
+            (outer, inner)
+        } else {
+            let outer = insert_offset_shell_subset(
+                model,
+                &snap,
+                &offset_geom,
+                outer_shell,
+                &open_set,
+                false,
+            )?;
+            let inner = clone_shell_subset(model, &snap, outer_shell, &open_set, true)?;
+            (outer, inner)
+        };
+
+        let mut bridge_edges: BTreeMap<(EdgeId, VertexId), EdgeId> = BTreeMap::new();
+        let mut rim_faces: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+
+        for &open_fid in &open_set {
+            let f_snap = &snap.faces[&open_fid];
+            let has_open_open = f_snap
+                .outer_loop
+                .iter()
+                .any(|ce| is_open_open_edge(&snap, ce.edge, &open_set));
+
+            if !has_open_open {
+                let outer_loop = build_loop_coedges_from_map(
+                    &f_snap.outer_loop,
+                    &outer_built.edge_map,
+                    &outer_built.pcurve_map,
+                    open_fid,
+                    false,
+                )?;
+                let inner_hole = build_loop_coedges_from_map(
+                    &f_snap.outer_loop,
+                    &inner_built.edge_map,
+                    &inner_built.pcurve_map,
+                    open_fid,
+                    true,
+                )?;
+                let mut inner_loops = vec![inner_hole];
+                for orig_inner in &f_snap.inner_loops {
+                    inner_loops.push(build_loop_coedges_from_map(
+                        orig_inner,
+                        &outer_built.edge_map,
+                        &outer_built.pcurve_map,
+                        open_fid,
+                        false,
+                    )?);
+                }
+                let rim_fid = model.add_face_with_loops(
+                    outer_shell,
+                    f_snap.surface.clone(),
+                    f_snap.sense,
+                    &outer_loop,
+                    &inner_loops,
+                )?;
+                rim_faces.entry(open_fid).or_default().push(rim_fid);
+            } else {
+                let chains = split_retained_chains(&snap, &f_snap.outer_loop, &open_set);
+                for (prev_open_edge, chain, next_open_edge) in chains {
+                    let v_start = coedge_start_vertex(&snap, &chain[0]);
+                    let v_end = coedge_end_vertex(&snap, &chain[chain.len() - 1]);
+                    let bridge_end = get_or_create_bridge_edge(
+                        model,
+                        &snap,
+                        next_open_edge,
+                        v_end,
+                        &outer_built,
+                        &inner_built,
+                        config,
+                        &mut bridge_edges,
+                    )?;
+                    let bridge_start = get_or_create_bridge_edge(
+                        model,
+                        &snap,
+                        prev_open_edge,
+                        v_start,
+                        &outer_built,
+                        &inner_built,
+                        config,
+                        &mut bridge_edges,
+                    )?;
+
+                    let mut rim_loop = build_loop_coedges_from_map(
+                        &chain,
+                        &outer_built.edge_map,
+                        &outer_built.pcurve_map,
+                        open_fid,
+                        false,
+                    )?;
+                    rim_loop.push((bridge_end, true, None));
+                    let inner_chain = build_loop_coedges_from_map(
+                        &chain,
+                        &inner_built.edge_map,
+                        &inner_built.pcurve_map,
+                        open_fid,
+                        true,
+                    )?;
+                    rim_loop.extend(inner_chain);
+                    rim_loop.push((bridge_start, false, None));
+
+                    let rim_fid = model.add_face_with_loops(
+                        outer_shell,
+                        f_snap.surface.clone(),
+                        f_snap.sense,
+                        &rim_loop,
+                        &[],
+                    )?;
+                    rim_faces.entry(open_fid).or_default().push(rim_fid);
+                }
+            }
+        }
+
+        build_shell_history(&snap, &outer_built, &inner_built, &rim_faces)
     };
 
-    let mut rim_faces: BTreeMap<FaceId, FaceId> = BTreeMap::new();
-    for &open_fid in &open_set {
-        let f_snap = &snap.faces[&open_fid];
-        let outer_loop = build_loop_coedges_from_map(
-            &f_snap.outer_loop,
-            &outer_built.edge_map,
-            &outer_built.pcurve_map,
-            open_fid,
-            false,
-        )?;
-        let inner_hole = build_loop_coedges_from_map(
-            &f_snap.outer_loop,
-            &inner_built.edge_map,
-            &inner_built.pcurve_map,
-            open_fid,
-            true,
-        )?;
-        let mut inner_loops = vec![inner_hole];
-        for orig_inner in &f_snap.inner_loops {
-            inner_loops.push(build_loop_coedges_from_map(
-                orig_inner,
-                &outer_built.edge_map,
-                &outer_built.pcurve_map,
-                open_fid,
-                false,
-            )?);
-        }
-        let rim_fid = model.add_face_with_loops(
-            outer_shell,
-            f_snap.surface.clone(),
-            f_snap.sense,
-            &outer_loop,
-            &inner_loops,
-        )?;
-        rim_faces.insert(open_fid, rim_fid);
+    // Preserve any existing inner cavity shells from the multi-shell input solid.
+    let empty_skip = BTreeSet::new();
+    for inner_snap in &inner_snaps {
+        let void_shell = model.add_void_shell(new_solid)?;
+        let cloned_inner = clone_shell_subset(model, inner_snap, void_shell, &empty_skip, false)?;
+        append_offset_history(&mut history, inner_snap, &cloned_inner);
     }
 
-    let history = build_shell_history(&snap, &outer_built, &inner_built, &rim_faces);
     let _ = model.check_manifold_and_euler(new_solid)?;
     Ok((new_solid, history))
 }
@@ -288,20 +384,31 @@ struct SolidSnapshot {
     vertices: BTreeMap<VertexId, VertexSnap>,
 }
 
-fn snapshot_solid(model: &BrepModel, solid_id: SolidId) -> Result<SolidSnapshot, BrepError> {
+fn snapshot_solid_shells(
+    model: &BrepModel,
+    solid_id: SolidId,
+) -> Result<(SolidSnapshot, Vec<SolidSnapshot>), BrepError> {
     let _ = model.check_manifold_and_euler(solid_id)?;
     let solid = model
         .solids
         .get(solid_id)
         .ok_or_else(|| BrepError::InvalidEntityId(format!("missing solid {solid_id:?}")))?;
-    if !solid.inner_shells.is_empty() {
-        return Err(BrepError::DegenerateTopology(
-            "shell_solid and offset_solid require a single-shell input solid".to_string(),
-        ));
+    let outer_shell_id = solid.outer_shell;
+    let inner_shell_ids = solid.inner_shells.clone();
+
+    let outer = snapshot_shell(model, outer_shell_id)?;
+    let mut inners = Vec::with_capacity(inner_shell_ids.len());
+    for sh_id in inner_shell_ids {
+        inners.push(snapshot_shell(model, sh_id)?);
     }
-    let sh = model.shells.get(solid.outer_shell).ok_or_else(|| {
-        BrepError::InvalidEntityId(format!("missing outer shell {:?}", solid.outer_shell))
-    })?;
+    Ok((outer, inners))
+}
+
+fn snapshot_shell(model: &BrepModel, shell_id: ShellId) -> Result<SolidSnapshot, BrepError> {
+    let sh = model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {shell_id:?}")))?;
 
     let mut face_order = Vec::with_capacity(sh.faces.len());
     let mut faces = BTreeMap::new();
@@ -470,19 +577,25 @@ fn solve_offset_geometry(
         surfaces.insert(fid, surf);
     }
 
-    // 1. Solve raw offset curves for every edge.
+    // 1. Solve raw offset curves for every edge incident to at least one non-open face.
     let mut raw_edges: BTreeMap<EdgeId, (Curve, BTreeMap<FaceId, Curve2d>)> = BTreeMap::new();
     for &eid in &snap.edge_order {
+        if is_open_open_edge(snap, eid, open_set) {
+            continue;
+        }
         let e = &snap.edges[&eid];
         let (curve, hints) =
             solve_offset_edge_curve(snap, e, &surfaces, signed_dist, open_set, config)?;
         raw_edges.insert(eid, (curve, hints));
     }
 
-    // 2. Solve offset vertex coordinates.
+    // 2. Solve offset vertex coordinates for vertices incident to at least one non-open face.
     let mut vertices: BTreeMap<VertexId, [f64; 3]> = BTreeMap::new();
     for &vid in &snap.vertex_order {
         let v = &snap.vertices[&vid];
+        if v.incident_faces.iter().all(|fid| open_set.contains(fid)) {
+            continue;
+        }
         let pt = solve_offset_vertex(
             snap,
             v,
@@ -507,6 +620,9 @@ fn solve_offset_geometry(
     // 3. Trim every offset edge curve to its solved start/end vertices and orient forward.
     let mut edges: BTreeMap<EdgeId, SolvedEdge> = BTreeMap::new();
     for &eid in &snap.edge_order {
+        if is_open_open_edge(snap, eid, open_set) {
+            continue;
+        }
         let e = &snap.edges[&eid];
         let (raw_curve, hints) = raw_edges.remove(&eid).ok_or_else(|| {
             BrepError::DegenerateTopology(format!("missing solved raw curve for {eid:?}"))
@@ -836,7 +952,7 @@ fn solve_offset_vertex(
         // Prefer exact intersection of a seam line with a planar cap.
         for &eid in &v.incident_edges {
             if snap.edges[&eid].is_seam
-                && let (seam_c, _) = &raw_edges[&eid]
+                && let Some((seam_c, _)) = raw_edges.get(&eid)
             {
                 let seam_face = snap.edges[&eid].incident_faces[0];
                 let other_face = if seam_face == f0 { f1 } else { f0 };
@@ -869,17 +985,15 @@ fn solve_offset_vertex(
         if let Some(&non_seam_e) = v
             .incident_edges
             .iter()
-            .find(|&&eid| !snap.edges[&eid].is_seam)
-        {
-            let (c_int, _) = &raw_edges[&non_seam_e];
-            if let Some(&seam_e) = v
+            .find(|&&eid| !snap.edges[&eid].is_seam && raw_edges.contains_key(&eid))
+            && let Some((c_int, _)) = raw_edges.get(&non_seam_e)
+            && let Some(&seam_e) = v
                 .incident_edges
                 .iter()
-                .find(|&&eid| snap.edges[&eid].is_seam)
-            {
-                let (c_seam, _) = &raw_edges[&seam_e];
-                return intersect_two_curves_near(c_int, c_seam, p_hint, config.tolerance);
-            }
+                .find(|&&eid| snap.edges[&eid].is_seam && raw_edges.contains_key(&eid))
+            && let Some((c_seam, _)) = raw_edges.get(&seam_e)
+        {
+            return intersect_two_curves_near(c_int, c_seam, p_hint, config.tolerance);
         }
         return project_onto_two_surfaces(&surfaces[&f0], &surfaces[&f1], p_hint, config.tolerance);
     }
@@ -1597,12 +1711,102 @@ fn build_loop_coedges_from_map(
     Ok(out)
 }
 
+fn is_open_open_edge(snap: &SolidSnapshot, eid: EdgeId, open_set: &BTreeSet<FaceId>) -> bool {
+    let e = &snap.edges[&eid];
+    !e.incident_faces.is_empty() && e.incident_faces.iter().all(|fid| open_set.contains(fid))
+}
+
+fn coedge_start_vertex(snap: &SolidSnapshot, ce: &CoEdgeSnap) -> VertexId {
+    let e = &snap.edges[&ce.edge];
+    if ce.sense { e.start } else { e.end }
+}
+
+fn coedge_end_vertex(snap: &SolidSnapshot, ce: &CoEdgeSnap) -> VertexId {
+    let e = &snap.edges[&ce.edge];
+    if ce.sense { e.end } else { e.start }
+}
+
+/// Splits a cyclic outer loop of an open face into maximal contiguous chains of retained
+/// (non-open-open) coedges, returning `(prev_open_edge, chain, next_open_edge)` for each chain.
+fn split_retained_chains(
+    snap: &SolidSnapshot,
+    outer_loop: &[CoEdgeSnap],
+    open_set: &BTreeSet<FaceId>,
+) -> Vec<(EdgeId, Vec<CoEdgeSnap>, EdgeId)> {
+    let n = outer_loop.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let Some(first_open) = outer_loop
+        .iter()
+        .position(|ce| is_open_open_edge(snap, ce.edge, open_set))
+    else {
+        return Vec::new();
+    };
+
+    let mut chains = Vec::new();
+    let mut offset = 0usize;
+    while offset < n {
+        let idx = (first_open + offset) % n;
+        if is_open_open_edge(snap, outer_loop[idx].edge, open_set) {
+            offset += 1;
+            continue;
+        }
+        let prev_open_edge = outer_loop[(idx + n - 1) % n].edge;
+        let mut chain = Vec::new();
+        while offset < n {
+            let cur_idx = (first_open + offset) % n;
+            if is_open_open_edge(snap, outer_loop[cur_idx].edge, open_set) {
+                break;
+            }
+            chain.push(outer_loop[cur_idx].clone());
+            offset += 1;
+        }
+        let next_open_edge = outer_loop[(first_open + offset) % n].edge;
+        chains.push((prev_open_edge, chain, next_open_edge));
+    }
+    chains
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_create_bridge_edge(
+    model: &mut BrepModel,
+    snap: &SolidSnapshot,
+    shared_eid: EdgeId,
+    vid: VertexId,
+    outer_built: &BuiltShellPart,
+    inner_built: &BuiltShellPart,
+    config: &ShellOffsetConfig,
+    bridge_edges: &mut BTreeMap<(EdgeId, VertexId), EdgeId>,
+) -> Result<EdgeId, BrepError> {
+    if let Some(&existing) = bridge_edges.get(&(shared_eid, vid)) {
+        return Ok(existing);
+    }
+    let v_out = *outer_built.vertex_map.get(&vid).ok_or_else(|| {
+        BrepError::InvalidEntityId(format!("missing outer vertex {vid:?} for bridge edge"))
+    })?;
+    let v_in = *inner_built.vertex_map.get(&vid).ok_or_else(|| {
+        BrepError::InvalidEntityId(format!("missing inner vertex {vid:?} for bridge edge"))
+    })?;
+    let p_out = model.vertex_point(v_out)?;
+    let p_in = model.vertex_point(v_in)?;
+    let orig_edge = &snap.edges[&shared_eid];
+    let (curve, t_range) =
+        trim_and_orient_offset_curve(orig_edge, orig_edge.curve.clone(), p_out, p_in, config)?;
+    let bridge_eid = model.add_edge(v_out, v_in, curve, t_range);
+    bridge_edges.insert((shared_eid, vid), bridge_eid);
+    Ok(bridge_eid)
+}
+
 // ---------------------------------------------------------------------------
 // EvolutionHistory builders
 // ---------------------------------------------------------------------------
 
-fn build_offset_history(snap: &SolidSnapshot, built: &BuiltShellPart) -> EvolutionHistory {
-    let mut history = EvolutionHistory::new();
+fn append_offset_history(
+    history: &mut EvolutionHistory,
+    snap: &SolidSnapshot,
+    built: &BuiltShellPart,
+) {
     for &fid in &snap.face_order {
         if let Some(&res) = built.face_map.get(&fid) {
             history.push_face(FaceEvolution {
@@ -1633,23 +1837,22 @@ fn build_offset_history(snap: &SolidSnapshot, built: &BuiltShellPart) -> Evoluti
             });
         }
     }
-    history
 }
 
 fn build_shell_history(
     snap: &SolidSnapshot,
     outer: &BuiltShellPart,
     inner: &BuiltShellPart,
-    rim_faces: &BTreeMap<FaceId, FaceId>,
+    rim_faces: &BTreeMap<FaceId, Vec<FaceId>>,
 ) -> EvolutionHistory {
     let mut history = EvolutionHistory::new();
     for &fid in &snap.face_order {
         let tag = TopoTag::from_face(0, fid);
-        if let Some(&rim_id) = rim_faces.get(&fid) {
+        if let Some(rim_ids) = rim_faces.get(&fid) {
             history.push_face(FaceEvolution {
                 source: tag,
                 kind: EvolutionKind::Modified,
-                results: vec![rim_id],
+                results: rim_ids.clone(),
                 signature: None,
             });
             continue;
@@ -1888,6 +2091,137 @@ mod tests {
             in_rep.volume
         );
         assert_eq!(hist_in.faces.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_open_faces_box_shell_exact_volume_and_euler() -> Result<(), BrepError> {
+        let (l, w, h, t) = (10.0, 6.0, 4.0, 0.5);
+        let mut model = BrepModel::new();
+        let box_id = model.make_box([0.0, 0.0, 0.0], [l, w, h])?;
+        let shell_faces = model
+            .shells
+            .get(
+                model
+                    .solids
+                    .get(box_id)
+                    .ok_or_else(|| BrepError::InvalidEntityId("missing box".to_string()))?
+                    .outer_shell,
+            )
+            .ok_or_else(|| BrepError::InvalidEntityId("missing shell".to_string()))?
+            .faces
+            .clone();
+
+        // Open both top (+Z) and front (-Y) faces, which share an edge along y = 0, z = H.
+        let top_face = shell_faces
+            .iter()
+            .copied()
+            .find(|&fid| {
+                model.faces.get(fid).is_some_and(
+                    |f| matches!(f.surface, Surface::Plane { normal, .. } if normal[2] > 0.9),
+                )
+            })
+            .ok_or_else(|| BrepError::DegenerateTopology("missing top face".to_string()))?;
+        let front_face = shell_faces
+            .iter()
+            .copied()
+            .find(|&fid| {
+                model.faces.get(fid).is_some_and(
+                    |f| matches!(f.surface, Surface::Plane { normal, .. } if normal[1] < -0.9),
+                )
+            })
+            .ok_or_else(|| BrepError::DegenerateTopology("missing front face".to_string()))?;
+
+        let (tray, hist) = shell_solid(
+            &mut model,
+            box_id,
+            t,
+            &[top_face, front_face],
+            &ShellOffsetConfig::default(),
+        )?;
+        let rep = model.check_manifold_and_euler(tray)?;
+        assert_eq!(rep.shells, 1);
+        assert_eq!(rep.euler_characteristic, 2);
+        assert_eq!(rep.genus, 0);
+
+        let expected_vol = l * w * h - (l - 2.0 * t) * (w - t) * (h - t);
+        assert!(
+            (rep.volume - expected_vol).abs() < 1e-9,
+            "2-open-face tray volume got {}, expected {expected_vol}",
+            rep.volume
+        );
+        let mp = model.mass_properties(tray, 1.0)?;
+        assert!((mp.volume - expected_vol).abs() < 1e-9);
+        assert!(!hist.faces.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_shell_offset_and_shell_preserve_and_offset_cavities() -> Result<(), BrepError> {
+        let (l, w, h, t) = (10.0, 8.0, 6.0, 1.0);
+        let mut model = BrepModel::new();
+        let box_id = model.make_box([0.0, 0.0, 0.0], [l, w, h])?;
+        let (hollow_box, _) =
+            shell_solid(&mut model, box_id, t, &[], &ShellOffsetConfig::default())?;
+
+        // 1. offset_solid on a 2-shell hollow box offsets both outer and inner shells.
+        let d = 0.25;
+        let (offset_hollow, hist_off) = offset_solid(&mut model, hollow_box, d)?;
+        let off_rep = model.check_manifold_and_euler(offset_hollow)?;
+        assert_eq!(off_rep.shells, 2);
+        assert_eq!(off_rep.euler_characteristic, 4);
+        assert_eq!(off_rep.genus, 0);
+        let expected_off_vol = (l + 2.0 * d) * (w + 2.0 * d) * (h + 2.0 * d)
+            - (l - 2.0 * t - 2.0 * d) * (w - 2.0 * t - 2.0 * d) * (h - 2.0 * t - 2.0 * d);
+        assert!(
+            (off_rep.volume - expected_off_vol).abs() < 1e-9,
+            "offset hollow box volume got {}, expected {expected_off_vol}",
+            off_rep.volume
+        );
+        assert_eq!(hist_off.faces.len(), 12);
+
+        // 2. shell_solid on a multi-shell input preserves existing cavity shells cleanly.
+        let (hollow_small_cavity, _) =
+            shell_solid(&mut model, box_id, 2.5, &[], &ShellOffsetConfig::default())?;
+        let outer_top = model
+            .shells
+            .get(
+                model
+                    .solids
+                    .get(hollow_small_cavity)
+                    .ok_or_else(|| BrepError::InvalidEntityId("missing hollow box".to_string()))?
+                    .outer_shell,
+            )
+            .ok_or_else(|| BrepError::InvalidEntityId("missing outer shell".to_string()))?
+            .faces
+            .iter()
+            .copied()
+            .find(|&fid| {
+                model.faces.get(fid).is_some_and(
+                    |f| matches!(f.surface, Surface::Plane { normal, .. } if normal[2] > 0.9),
+                )
+            })
+            .ok_or_else(|| BrepError::DegenerateTopology("missing top face".to_string()))?;
+
+        let t2 = 0.5;
+        let (reshelled, _) = shell_solid(
+            &mut model,
+            hollow_small_cavity,
+            t2,
+            &[outer_top],
+            &ShellOffsetConfig::default(),
+        )?;
+        let res_rep = model.check_manifold_and_euler(reshelled)?;
+        assert_eq!(res_rep.shells, 2);
+        assert_eq!(res_rep.euler_characteristic, 4);
+        let expected_res_vol = l * w * h
+            - (l - 2.0 * t2) * (w - 2.0 * t2) * (h - t2)
+            - (l - 5.0) * (w - 5.0) * (h - 5.0);
+        assert!(
+            (res_rep.volume - expected_res_vol).abs() < 1e-9,
+            "reshelled multi-shell volume got {}, expected {expected_res_vol}",
+            res_rep.volume
+        );
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! Exact 2D planar and analytic quadric section slicing.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use cadr_brep::{
@@ -1087,7 +1087,7 @@ fn chain_cut_loops(
         let first = &segments[start_idx];
         let mut pts2 = vec![first.a2, first.b2];
         let mut pts3 = vec![first.a3, first.b3];
-        let mut faces_seen = HashSet::new();
+        let mut faces_seen = BTreeSet::new();
         faces_seen.insert(first.face);
 
         let start2 = first.a2;

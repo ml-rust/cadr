@@ -35,7 +35,8 @@ pub use history::{
     resolve_vertex, resolve_vertex_in_model,
 };
 pub use knit::{
-    BoundaryFillSpec, KnitReport, boundary_surface, boundary_surface_with_spec, knit_faces,
+    BoundaryFillSpec, KnitReport, boundary_surface, boundary_surface_with_spec,
+    boundary_surfaces_with_spec, knit_faces,
 };
 pub use mass_props::{MassProperties, combine_mass_properties};
 pub use sewing::{SewConfig, SewReport, sew_faces};

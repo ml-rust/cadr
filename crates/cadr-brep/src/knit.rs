@@ -7,18 +7,18 @@ use cadr_nurbs::{NurbsCurve, NurbsSurface};
 use crate::arena::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 use crate::error::BrepError;
 use crate::sewing::{SewConfig, SewReport, sew_faces};
-use crate::surface::{Curve, Curve2d, Surface, add3, cross3, norm3, scale3, sub3};
+use crate::surface::{Curve, Curve2d, Surface, add3, cross3, dot3, norm3, scale3, sub3};
 use crate::tolerant::DEFAULT_SEWING_MAX_TOL;
 use crate::topology::BrepModel;
 
 const PARAM_TOL: f64 = 1e-12;
 
-/// Specification for constructing a boundary-fill NURBS face over 2, 3, or 4 closed-loop curves.
+/// Specification for constructing boundary-fill face(s) over a closed loop of `N >= 2` curves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundaryFillSpec {
-    /// Boundary curves forming a closed loop (2, 3, or 4 curves).
+    /// Boundary curves forming a closed loop (`N >= 2` curves).
     pub curves: Vec<NurbsCurve>,
-    /// Maximum endpoint gap allowed while chaining boundary curves into a closed loop.
+    /// Maximum endpoint gap and coplanarity tolerance for boundary chaining and planar fitting.
     pub tolerance: f64,
 }
 
@@ -39,7 +39,7 @@ pub struct KnitReport {
     pub solids: Vec<SolidId>,
     /// Open or unclosed shells remaining after knitting.
     pub open_shells: Vec<ShellId>,
-    /// Newly created boundary-fill faces inserted to close 2-, 3-, or 4-edge holes.
+    /// Newly created boundary-fill faces inserted to close open boundary loops.
     pub filled_faces: Vec<FaceId>,
     /// Remaining free (radial degree 1) boundary edges after knitting.
     pub free_edges: Vec<EdgeId>,
@@ -49,21 +49,42 @@ pub struct KnitReport {
     pub sew_report: SewReport,
 }
 
-/// Constructs a single `Surface::Nurbs` face spanning a closed loop of 2, 3, or 4 [`NurbsCurve`]s
-/// via exact Coons/Gordon blending and inserts it into `model`.
+/// Constructs a single boundary-fill face spanning a closed loop of `N >= 2` [`NurbsCurve`]s
+/// (exact Coons/Gordon blending for 2–4 edges, or a planar trimmed face for coplanar `N >= 5`
+/// loops) and inserts it into `model`.
 pub fn boundary_surface(model: &mut BrepModel, curves: &[NurbsCurve]) -> Result<FaceId, BrepError> {
     boundary_surface_with_spec(model, &BoundaryFillSpec::new(curves.to_vec()))
 }
 
-/// Constructs a boundary-fill NURBS face using an explicit [`BoundaryFillSpec`].
+/// Constructs a boundary-fill face using an explicit [`BoundaryFillSpec`].
+///
+/// For non-coplanar loops with `N >= 5` edges, constructs a radial fan of `N` Coons patches
+/// meeting at the loop centroid and returns the first patch [`FaceId`]; use
+/// [`boundary_surfaces_with_spec`] to retrieve all generated patch handles.
 pub fn boundary_surface_with_spec(
     model: &mut BrepModel,
     spec: &BoundaryFillSpec,
 ) -> Result<FaceId, BrepError> {
+    let faces = boundary_surfaces_with_spec(model, spec)?;
+    faces.into_iter().next().ok_or_else(|| {
+        BrepError::DegenerateTopology("boundary_surfaces_with_spec produced no faces".to_string())
+    })
+}
+
+/// Constructs one or more boundary-fill faces spanning a closed loop of `N >= 2` [`NurbsCurve`]s:
+///
+/// - `2..=4` curves: single Coons/Gordon NURBS face.
+/// - `N >= 5` coplanar curves (within `spec.tolerance`): single exact planar trimmed face.
+/// - `N >= 5` non-coplanar curves: radial fan of `N` triangular Coons patches meeting at the loop
+///   centroid without splitting boundary edges.
+pub fn boundary_surfaces_with_spec(
+    model: &mut BrepModel,
+    spec: &BoundaryFillSpec,
+) -> Result<Vec<FaceId>, BrepError> {
     let n = spec.curves.len();
-    if !(2..=4).contains(&n) {
+    if n < 2 {
         return Err(BrepError::DegenerateTopology(format!(
-            "boundary_surface requires 2, 3, or 4 boundary curves, got {n}"
+            "boundary_surface requires at least 2 boundary curves, got {n}"
         )));
     }
     if !spec.tolerance.is_finite() || spec.tolerance <= 0.0 {
@@ -77,18 +98,28 @@ pub fn boundary_surface_with_spec(
     let (_, shell_id) = model.create_solid_shell();
 
     match ordered.len() {
-        4 => build_quad_coons_face(model, shell_id, &ordered),
-        3 => build_tri_coons_face(model, shell_id, &ordered),
-        2 => build_bi_coons_face(model, shell_id, &ordered),
-        other => Err(BrepError::DegenerateTopology(format!(
-            "unexpected boundary curve count {other}"
-        ))),
+        4 => Ok(vec![build_quad_coons_face(model, shell_id, &ordered)?]),
+        3 => Ok(vec![build_tri_coons_face(model, shell_id, &ordered)?]),
+        2 => Ok(vec![build_bi_coons_face(model, shell_id, &ordered)?]),
+        _ => {
+            if let Some(plane) = fit_coplanar_plane(&ordered, spec.tolerance)? {
+                Ok(vec![build_planar_ngon_face(
+                    model,
+                    shell_id,
+                    &ordered,
+                    plane.origin,
+                    plane.normal,
+                )?])
+            } else {
+                build_ngon_radial_coons_faces(model, shell_id, &ordered)
+            }
+        }
     }
 }
 
-/// Sews open NURBS and analytic `faces`, optionally fills remaining 2-, 3-, or 4-edge closed
-/// boundary loops with [`boundary_surface`], and re-sews into closed [`SolidId`]s or open
-/// [`ShellId`]s.
+/// Sews open NURBS and analytic `faces`, optionally fills remaining closed boundary loops of
+/// `N >= 2` edges with [`boundary_surfaces_with_spec`], and re-sews into closed [`SolidId`]s or
+/// open [`ShellId`]s.
 pub fn knit_faces(
     model: &mut BrepModel,
     faces: &[FaceId],
@@ -101,7 +132,7 @@ pub fn knit_faces(
     if fill_holes && !report.free_edges.is_empty() {
         let loops = extract_free_edge_loops(model, &report.free_edges)?;
         for edge_loop in loops {
-            if !(2..=4).contains(&edge_loop.len()) {
+            if edge_loop.len() < 2 {
                 continue;
             }
             let mut curves = Vec::with_capacity(edge_loop.len());
@@ -116,8 +147,8 @@ pub fn knit_faces(
                 curves,
                 tolerance: config.max_tolerance.max(DEFAULT_SEWING_MAX_TOL),
             };
-            let fill_fid = boundary_surface_with_spec(model, &spec)?;
-            filled_faces.push(fill_fid);
+            let fill_fids = boundary_surfaces_with_spec(model, &spec)?;
+            filled_faces.extend(fill_fids);
         }
 
         if !filled_faces.is_empty() {
@@ -408,6 +439,212 @@ fn constant_point_curve(p: [f64; 3]) -> Result<NurbsCurve, BrepError> {
         &[p, p],
         &[1.0, 1.0],
     )?)
+}
+
+fn linear_nurbs_curve(p0: [f64; 3], p1: [f64; 3]) -> Result<NurbsCurve, BrepError> {
+    Ok(NurbsCurve::from_cartesian_weights(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        &[p0, p1],
+        &[1.0, 1.0],
+    )?)
+}
+
+struct FittedPlane {
+    origin: [f64; 3],
+    normal: [f64; 3],
+}
+
+/// Fits a plane to a closed loop of `N >= 3` curves using Newell's method and checks that every
+/// sampled curve point and control point lies within `tol` of the fitted plane.
+fn fit_coplanar_plane(ordered: &[NurbsCurve], tol: f64) -> Result<Option<FittedPlane>, BrepError> {
+    const SAMPLES_PER_CURVE: usize = 4;
+    let mut ring_pts = Vec::with_capacity(ordered.len() * SAMPLES_PER_CURVE);
+    let mut centroid = [0.0_f64; 3];
+    for c in ordered {
+        let (u0, u1) = c.domain();
+        for k in 0..SAMPLES_PER_CURVE {
+            let u = u0 + ((k as f64) / (SAMPLES_PER_CURVE as f64)) * (u1 - u0);
+            let p = c.eval(u)?;
+            centroid = add3(centroid, p);
+            ring_pts.push(p);
+        }
+    }
+    if ring_pts.len() < 3 {
+        return Ok(None);
+    }
+    centroid = scale3(centroid, 1.0 / (ring_pts.len() as f64));
+
+    // Newell normal over the sampled loop polygon.
+    let mut n_raw = [0.0_f64; 3];
+    let m = ring_pts.len();
+    for i in 0..m {
+        let a = sub3(ring_pts[i], centroid);
+        let b = sub3(ring_pts[(i + 1) % m], centroid);
+        n_raw = add3(n_raw, cross3(a, b));
+    }
+    let n_len = norm3(n_raw);
+    if !n_len.is_finite() || n_len <= 1e-12 {
+        return Ok(None);
+    }
+    let normal = scale3(n_raw, 1.0 / n_len);
+
+    // Check every sampled point and every curve control point against the plane.
+    for &p in &ring_pts {
+        if dot3(sub3(p, centroid), normal).abs() > tol {
+            return Ok(None);
+        }
+    }
+    for c in ordered {
+        for &[wx, wy, wz, w] in c.control_points() {
+            if w.abs() <= 1e-15 {
+                continue;
+            }
+            let cp = [wx / w, wy / w, wz / w];
+            if dot3(sub3(cp, centroid), normal).abs() > tol {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(FittedPlane {
+        origin: centroid,
+        normal,
+    }))
+}
+
+fn build_planar_ngon_face(
+    model: &mut BrepModel,
+    shell_id: ShellId,
+    ordered: &[NurbsCurve],
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> Result<FaceId, BrepError> {
+    let n = ordered.len();
+    let mut corners = Vec::with_capacity(n);
+    let mut verts = Vec::with_capacity(n);
+    for c in ordered {
+        let p = c.eval(c.domain().0)?;
+        corners.push(p);
+        verts.push(model.add_vertex(p)?);
+    }
+
+    let mut coedges = Vec::with_capacity(n);
+    for i in 0..n {
+        let v0 = verts[i];
+        let v1 = verts[(i + 1) % n];
+        let c = &ordered[i];
+        let (curve, t_range) = if c.degree() == 1 && c.num_control_points() == 2 {
+            let p0 = corners[i];
+            let p1 = corners[(i + 1) % n];
+            let seg = sub3(p1, p0);
+            let len = norm3(seg);
+            if len > PARAM_TOL {
+                (
+                    Curve::Line {
+                        origin: p0,
+                        dir: scale3(seg, 1.0 / len),
+                    },
+                    (0.0, len),
+                )
+            } else {
+                (Curve::Nurbs(c.clone()), c.domain())
+            }
+        } else {
+            (Curve::Nurbs(c.clone()), c.domain())
+        };
+        let eid = model.add_edge(v0, v1, curve, t_range);
+        coedges.push((eid, true, None));
+    }
+
+    let surf = Surface::plane(origin, normal)?;
+    model.add_face_with_loops(shell_id, surf, true, &coedges, &[])
+}
+
+fn build_ngon_radial_coons_faces(
+    model: &mut BrepModel,
+    shell_id: ShellId,
+    ordered: &[NurbsCurve],
+) -> Result<Vec<FaceId>, BrepError> {
+    let n = ordered.len();
+    let mut corners = Vec::with_capacity(n);
+    let mut centroid = [0.0_f64; 3];
+    for c in ordered {
+        let (u0, u1) = c.domain();
+        let p0 = c.eval(u0)?;
+        let pm = c.eval(0.5 * (u0 + u1))?;
+        corners.push(p0);
+        centroid = add3(centroid, add3(p0, pm));
+    }
+    centroid = scale3(centroid, 1.0 / ((2 * n) as f64));
+
+    // Create shared corner vertices, central apex vertex, and radial spoke edges once so
+    // adjacent patches share exact analytic pcurves without re-projecting near the apex.
+    let v_center = model.add_vertex(centroid)?;
+    let mut verts = Vec::with_capacity(n);
+    let mut spokes = Vec::with_capacity(n);
+    let mut e_spokes = Vec::with_capacity(n);
+    for &corner in &corners {
+        let vid = model.add_vertex(corner)?;
+        let spoke_curve = linear_nurbs_curve(corner, centroid)?;
+        let dom = spoke_curve.domain();
+        let eid = model.add_edge(vid, v_center, Curve::Nurbs(spoke_curve.clone()), dom);
+        verts.push(vid);
+        spokes.push(spoke_curve);
+        e_spokes.push(eid);
+    }
+
+    let u1_apex = constant_point_curve(centroid)?;
+    let mut faces = Vec::with_capacity(n);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let surf = NurbsSurface::coons_patch(&ordered[i], &u1_apex, &spokes[i], &spokes[next])?;
+        let (su0, su1) = surf.domain_u();
+        let (sv0, sv1) = surf.domain_v();
+        let du = su1 - su0;
+        let dv = sv1 - sv0;
+
+        let e_outer = model.add_edge(
+            verts[i],
+            verts[next],
+            Curve::Nurbs(surf.isocurve_v(sv0)?),
+            (su0, su1),
+        );
+        let fid = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(surf),
+            true,
+            &[
+                (
+                    e_outer,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [su0, sv0],
+                        dir: [du, 0.0],
+                    }),
+                ),
+                (
+                    e_spokes[next],
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [su1, sv0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+                (
+                    e_spokes[i],
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [su0, sv0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+        faces.push(fid);
+    }
+    Ok(faces)
 }
 
 fn extract_free_edge_loops(
@@ -801,6 +1038,120 @@ mod tests {
             ]),
         )?;
         assert!(model.faces.contains(bi_face));
+        Ok(())
+    }
+
+    #[test]
+    fn knit_faces_closes_hexagonal_and_pentagonal_prisms_with_exact_volume() -> Result<(), BrepError>
+    {
+        use std::f64::consts::TAU;
+
+        for n_sides in [5usize, 6usize] {
+            let radius = 2.0_f64;
+            let height = 5.0_f64;
+            let mut bot_pts = Vec::with_capacity(n_sides);
+            let mut top_pts = Vec::with_capacity(n_sides);
+            for i in 0..n_sides {
+                let ang = (i as f64 / n_sides as f64) * TAU;
+                let (s, c) = ang.sin_cos();
+                bot_pts.push([radius * c, radius * s, 0.0]);
+                top_pts.push([radius * c, radius * s, height]);
+            }
+
+            let mut model = BrepModel::new();
+            let mut open_faces = Vec::with_capacity(n_sides + 1);
+
+            // Bottom N-gon cap via boundary_surface (testing N >= 5 directly).
+            let mut bot_curves = Vec::with_capacity(n_sides);
+            for i in 0..n_sides {
+                let next = (i + 1) % n_sides;
+                bot_curves.push(line_nurbs(bot_pts[i], bot_pts[next])?);
+            }
+            let f_bot = boundary_surface(&mut model, &bot_curves)?;
+            open_faces.push(f_bot);
+
+            // N lateral quad faces (leaving the top N-edge cap open).
+            for i in 0..n_sides {
+                let next = (i + 1) % n_sides;
+                let f_side = boundary_surface(
+                    &mut model,
+                    &[
+                        line_nurbs(bot_pts[i], bot_pts[next])?,
+                        line_nurbs(bot_pts[next], top_pts[next])?,
+                        line_nurbs(top_pts[next], top_pts[i])?,
+                        line_nurbs(top_pts[i], bot_pts[i])?,
+                    ],
+                )?;
+                open_faces.push(f_side);
+            }
+
+            let report = knit_faces(&mut model, &open_faces, &SewConfig::default(), true)?;
+            assert_eq!(report.filled_faces.len(), 1);
+            assert!(
+                report.free_edges.is_empty(),
+                "{n_sides}-prism left free edges: {:?}",
+                report.free_edges
+            );
+            assert!(report.non_manifold_edges.is_empty());
+            assert_eq!(report.solids.len(), 1);
+            assert!(report.open_shells.is_empty());
+
+            let solid = report.solids[0];
+            let topo = model.check_manifold_and_euler(solid)?;
+            assert_eq!(topo.euler_characteristic, 2);
+            assert_eq!(topo.genus, 0);
+
+            // Exact regular N-gon prism volume: (N / 2) * R^2 * sin(2*pi / N) * H.
+            let expected_vol =
+                0.5 * (n_sides as f64) * radius * radius * (TAU / (n_sides as f64)).sin() * height;
+            let props = model.mass_properties(solid, 1.0)?;
+            assert!(
+                (props.volume - expected_vol).abs() < 1e-9,
+                "{n_sides}-prism volume got {}, expected {expected_vol}",
+                props.volume
+            );
+        }
+
+        // Also test a non-coplanar 5-edge closed loop (radial Coons fan of 5 patches).
+        let mut model = BrepModel::new();
+        let mut open_faces = Vec::with_capacity(6);
+        let r = 2.0_f64;
+        let h_base = 3.0_f64;
+        let mut bot = Vec::with_capacity(5);
+        let mut top = Vec::with_capacity(5);
+        for i in 0..5 {
+            let ang = (i as f64 / 5.0) * TAU;
+            let (s, c) = ang.sin_cos();
+            bot.push([r * c, r * s, 0.0]);
+            // Non-coplanar wavy top rim!
+            let dz = if i % 2 == 0 { 0.4 } else { -0.2 };
+            top.push([r * c, r * s, h_base + dz]);
+        }
+        let mut bot_curves = Vec::with_capacity(5);
+        for i in 0..5 {
+            bot_curves.push(line_nurbs(bot[i], bot[(i + 1) % 5])?);
+        }
+        open_faces.push(boundary_surface(&mut model, &bot_curves)?);
+        for i in 0..5 {
+            let next = (i + 1) % 5;
+            open_faces.push(boundary_surface(
+                &mut model,
+                &[
+                    line_nurbs(bot[i], bot[next])?,
+                    line_nurbs(bot[next], top[next])?,
+                    line_nurbs(top[next], top[i])?,
+                    line_nurbs(top[i], bot[i])?,
+                ],
+            )?);
+        }
+        let report = knit_faces(&mut model, &open_faces, &SewConfig::default(), true)?;
+        assert_eq!(report.filled_faces.len(), 5);
+        assert!(report.free_edges.is_empty());
+        assert!(report.non_manifold_edges.is_empty());
+        assert_eq!(report.solids.len(), 1);
+        let topo = model.check_manifold_and_euler(report.solids[0])?;
+        assert_eq!(topo.euler_characteristic, 2);
+        assert_eq!(topo.genus, 0);
         Ok(())
     }
 }

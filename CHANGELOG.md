@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Added
+
+- `cadr-hlr`: add `Surface::Torus` and `Surface::Nurbs` silhouette extraction and 2D spatial-grid visibility acceleration.
+- `cadr-brep`: support multi-shell and adjacent-open-face solid shelling (`shell.rs`) and `N >= 5` polygon and radial-Coons boundary knitting (`knit.rs`).
+
+### Changed
+
+- `cadr-hlr`: replace `HashMap`/`HashSet` with `BTreeMap`/`BTreeSet` for bit-identical HLR determinism.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
@@ -42,7 +53,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `cadr-brep`: add exact planar and curved Boolean operations, fillets, and face evolution history.
 - `cadr-nurbs`, `cadr-constraints`, `cadr-hlr`: add Cox-de Boor NURBS, sparse Levenberg-Marquardt constraints, and analytic hidden-line removal.
 
-[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ml-rust/cadr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ml-rust/cadr/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/cadr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ml-rust/cadr/releases/tag/v0.3.0

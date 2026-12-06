@@ -38,28 +38,24 @@ Solid modeling, Boolean operations, NURBS curves and surfaces, 2D/3D parametric 
 
 </div>
 
-`cadr` is a pure-Rust CAD kernel for building 3D modeling, architecture, engineering, and manufacturing tools without C++ or LGPL dependencies.
+`cadr` is a pure-Rust CAD geometry kernel for 3D modeling, architecture, engineering, and manufacturing tools with no C++ or LGPL dependencies.
 
-- Exact geometric math so Boolean operations and intersections stay reliable on touching and coplanar faces.
-- Tracks how faces and edges evolve across edits so downstream features do not break when a model changes.
-- Runs NURBS surface evaluation and constraint solving on CPU, CUDA, or WebGPU via [numr](https://github.com/ml-rust/numr).
-- Serves as the geometry engine behind [aecr](https://github.com/ml-rust/aecr).
-
-Not supported yet:
-
-- Booleans between curved NURBS or quadric solids (planar solids work today).
-- Fillets and chamfers.
-- STEP CAD file import and export (use [ifcr](https://github.com/ml-rust/ifcr) for IFC models).
+- Exact geometric predicates keep planar and curved Boolean operations reliable on touching and coplanar faces.
+- Solid modeling includes constant and variable-radius edge fillets, chamfers, hollowing (`shell`), solid offsets, and NURBS sweep and loft surfaces.
+- Evolution history tracks how faces and edges split, merge, or survive across edits for persistent topological naming.
+- Analytic hidden-line removal projects planar and curved B-Rep solids (including silhouettes and section cuts) into exact 2D line and curve segments.
+- NURBS evaluation and geometric constraint solving run on CPU, CUDA, or WebGPU via [numr](https://github.com/ml-rust/numr).
+- Powers [calibr](https://github.com/ml-rust/calibr) (mechanical CAD and STEP AP214/AP242) and [aecr](https://github.com/ml-rust/aecr) (AEC modeling with [ifcr](https://github.com/ml-rust/ifcr)).
 
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
 | [`cadr-predicates`](crates/cadr-predicates) | Exact 2D and 3D geometric orientation and intersection checks |
-| [`cadr-brep`](crates/cadr-brep) | Solid modeling, analytic shapes, Boolean operations, and edit history |
-| [`cadr-nurbs`](crates/cadr-nurbs) | NURBS curves, surfaces, knot insertion, and batched GPU tessellation |
+| [`cadr-brep`](crates/cadr-brep) | Radial-Edge B-Rep solid modeling, planar and curved Booleans, fillets, variable fillets, chamfers, shell, offset, sweep/loft, and evolution history |
+| [`cadr-nurbs`](crates/cadr-nurbs) | NURBS curves, surfaces, knot insertion, surface-surface intersection, and batched GPU tessellation |
 | [`cadr-constraints`](crates/cadr-constraints) | 2D and 3D geometric constraint solver with degrees-of-freedom diagnostics |
-| [`cadr-hlr`](crates/cadr-hlr) | 2D section cuts and hidden-line removal for technical drawings |
+| [`cadr-hlr`](crates/cadr-hlr) | Analytic 2D section cuts, silhouette extraction, and hidden-line removal for planar and curved solids |
 
 ## Backends
 

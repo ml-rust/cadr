@@ -2625,22 +2625,34 @@ fn count_ray_hits_on_face(
                 }
             }
         }
-        Surface::Cone { .. } => match intersect_line_cone(origin, dir, &face.surface)? {
-            ConeRayHits::None => Vec::new(),
-            ConeRayHits::Graze => return Ok(RayStatus::Graze),
-            ConeRayHits::Points(pts) => {
-                let mut out = Vec::with_capacity(pts.len());
-                for (t, p) in pts {
-                    let (u, v) = face.surface.uv_project(p)?;
-                    if let Ok(n) = face.surface.try_normal(u, v) {
-                        out.push((t, [u, v], n));
-                    } else if t > -1e-6 {
-                        return Ok(RayStatus::Graze);
+        Surface::Cone { apex, axis, .. } => {
+            match intersect_line_cone(origin, dir, &face.surface)? {
+                ConeRayHits::None => Vec::new(),
+                ConeRayHits::Graze => return Ok(RayStatus::Graze),
+                ConeRayHits::Points(pts) => {
+                    let mut out = Vec::with_capacity(pts.len());
+                    for (t, p) in pts {
+                        // Reject roots lying on the opposite nappe of the infinite double cone;
+                        // for half_angle >= PI/4, Cone::uv_project folds the negative nappe into v >= 0.
+                        let scale = norm3(sub3(p, *apex)).max(1.0);
+                        if face.uv_dom.1.0 >= -1e-9 && dot3(sub3(p, *apex), *axis) < -1e-7 * scale {
+                            continue;
+                        }
+                        let (u, v) = face.surface.uv_project(p)?;
+                        let q = face.surface.try_eval(u, v)?;
+                        if norm3(sub3(q, p)) > 1e-6 * scale {
+                            continue;
+                        }
+                        if let Ok(n) = face.surface.try_normal(u, v) {
+                            out.push((t, [u, v], n));
+                        } else if t > -1e-6 {
+                            return Ok(RayStatus::Graze);
+                        }
                     }
+                    out
                 }
-                out
             }
-        },
+        }
         Surface::Torus { .. } | Surface::Nurbs(_) => {
             match intersect_ray_subdiv_newton(origin, dir, face)? {
                 SubdivRayHits::Graze => return Ok(RayStatus::Graze),

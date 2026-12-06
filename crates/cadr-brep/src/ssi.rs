@@ -297,7 +297,10 @@ fn plane_pcurve_line(plane: &Surface, line: &Curve) -> Result<Option<Curve2d>, B
     }))
 }
 
-fn plane_pcurve_conic(plane: &Surface, curve: &Curve) -> Result<Option<Curve2d>, BrepError> {
+pub(crate) fn plane_pcurve_conic(
+    plane: &Surface,
+    curve: &Curve,
+) -> Result<Option<Curve2d>, BrepError> {
     let Surface::Plane {
         origin: po,
         u_axis,
@@ -371,7 +374,7 @@ fn plane_pcurve_conic(plane: &Surface, curve: &Curve) -> Result<Option<Curve2d>,
     }
 }
 
-fn rational_conic_2d_circle(
+pub(crate) fn rational_conic_2d_circle(
     center: [f64; 2],
     x_dir: [f64; 2],
     y_dir: [f64; 2],

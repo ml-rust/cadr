@@ -2417,6 +2417,92 @@ impl BrepModel {
         Ok(face_sign * sum_uv)
     }
 
+    fn planar_face_centroid(
+        &self,
+        face: &Face,
+        outer_ces: &[CoEdgeId],
+        inner_ces_list: &[Vec<CoEdgeId>],
+    ) -> Result<Option<[f64; 3]>, BrepError> {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+            ..
+        } = face.surface
+        else {
+            return Ok(None);
+        };
+        let Some(&first_ce) = outer_ces.first() else {
+            return Ok(None);
+        };
+        let (v_ref, _) = self.coedge_vertices(first_ce)?;
+        let rel_ref = sub3(self.vertex_point(v_ref)?, origin);
+        let ref_uv = [dot3(rel_ref, u_axis), dot3(rel_ref, v_axis)];
+
+        let (nodes, weights) = gauss_legendre_16();
+        let mut panels = Vec::new();
+        let mut signed_area2 = 0.0_f64;
+        let mut moment_u = 0.0_f64;
+        let mut moment_v = 0.0_f64;
+
+        for ces in std::iter::once(outer_ces).chain(inner_ces_list.iter().map(Vec::as_slice)) {
+            for &ce_id in ces {
+                let ce = self.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let e = self.edges.get(ce.edge).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                })?;
+                let (t0, t1) = e.t_range;
+                match &e.curve {
+                    Curve::Nurbs(nc) => {
+                        push_knot_panels(t0, t1, nc.knots(), 1e-14, &mut panels);
+                    }
+                    _ => push_uniform_panels(t0, t1, FRAC_PI_2, &mut panels),
+                }
+                let dir_sign = if ce.sense { 1.0 } else { -1.0 };
+                for &(ta, tb) in &panels {
+                    let ht = 0.5 * (tb - ta);
+                    let ct = 0.5 * (ta + tb);
+                    for (&xt, &wt) in nodes.iter().zip(weights.iter()) {
+                        let mut t = ct + ht * xt;
+                        if let Curve::Nurbs(nc) = &e.curve {
+                            let (d0, d1) = nc.domain();
+                            if t >= d0 - 1e-12 && t <= d1 + 1e-12 {
+                                t = t.clamp(d0, d1);
+                            }
+                        }
+                        let w_t = ht * wt;
+                        let rel = sub3(e.curve.try_eval(t)?, origin);
+                        let d3 = e.curve.try_derivative(t)?;
+                        let u = dot3(rel, u_axis) - ref_uv[0];
+                        let v = dot3(rel, v_axis) - ref_uv[1];
+                        let du = dot3(d3, u_axis);
+                        let dv = dot3(d3, v_axis);
+                        let elem = dir_sign * w_t * (u * dv - v * du);
+                        signed_area2 += elem;
+                        moment_u += (1.0 / 3.0) * u * elem;
+                        moment_v += (1.0 / 3.0) * v * elem;
+                    }
+                }
+            }
+        }
+
+        let signed_area = 0.5 * signed_area2;
+        if !signed_area.is_finite() || signed_area.abs() <= 1e-14 {
+            return Ok(None);
+        }
+        let cu = ref_uv[0] + moment_u / signed_area;
+        let cv = ref_uv[1] + moment_v / signed_area;
+        if !cu.is_finite() || !cv.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(add3(
+            origin,
+            add3(scale3(u_axis, cu), scale3(v_axis, cv)),
+        )))
+    }
+
     /// Computes a geometric [`SurfaceKind`] + normal + centroid + area descriptor of `face_id`.
     pub(crate) fn face_centroid_and_area(
         &self,
@@ -2432,17 +2518,21 @@ impl BrepModel {
             inner_ces.push(self.loop_coedges(lid)?);
         }
         let (area, _) = self.face_area_and_volume(face, &outer_ces, &inner_ces)?;
-        let mut sum = [0.0, 0.0, 0.0];
-        let mut count = 0usize;
-        for &ce_id in &outer_ces {
-            let (v0, _) = self.coedge_vertices(ce_id)?;
-            sum = add3(sum, self.vertex_point(v0)?);
-            count += 1;
-        }
-        let centroid = if count > 0 {
-            scale3(sum, 1.0 / (count as f64))
+        let centroid = if let Some(c) = self.planar_face_centroid(face, &outer_ces, &inner_ces)? {
+            c
         } else {
-            [0.0, 0.0, 0.0]
+            let mut sum = [0.0, 0.0, 0.0];
+            let mut count = 0usize;
+            for &ce_id in &outer_ces {
+                let (v0, _) = self.coedge_vertices(ce_id)?;
+                sum = add3(sum, self.vertex_point(v0)?);
+                count += 1;
+            }
+            if count > 0 {
+                scale3(sum, 1.0 / (count as f64))
+            } else {
+                [0.0, 0.0, 0.0]
+            }
         };
         let mut normal = face.face_normal_at(0.0, 0.0);
         if (!normal[0].is_finite() || !normal[1].is_finite() || !normal[2].is_finite())

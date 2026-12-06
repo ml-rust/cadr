@@ -594,15 +594,27 @@ fn reverse_curve2d_to_range(
             })
         }
         Curve2d::Circle { .. } | Curve2d::Nurbs(_) => {
-            if let Curve2d::Nurbs(nc2) = pc {
-                let sub = subsegment_nurbs2(nc2, t0, t1)?;
+            let sub_opt = match pc {
+                Curve2d::Circle { center, radius } if t0 >= 0.0 && t1 <= TAU => {
+                    let nc = crate::ssi::rational_conic_2d_circle(
+                        *center,
+                        [1.0, 0.0],
+                        [0.0, 1.0],
+                        *radius,
+                    )?;
+                    Some(subsegment_nurbs2(&nc, t0, t1)?)
+                }
+                Curve2d::Nurbs(nc2) => Some(subsegment_nurbs2(nc2, t0, t1)?),
+                _ => None,
+            };
+            if let Some(sub) = sub_opt {
                 let rev = sub.reverse();
                 let (d0, d1) = rev.domain();
-                if (d0 - u0).abs() <= 1e-12 && (d1 - u1).abs() <= 1e-12 {
+                if u0 >= d0 && u1 <= d1 && (d0 - u0).abs() <= 1e-12 && (d1 - u1).abs() <= 1e-12 {
                     return Ok(Curve2d::Nurbs(rev));
                 }
             }
-            let n = 49usize;
+            let n = 129usize;
             let mut pts = Vec::with_capacity(n);
             let mut ts = Vec::with_capacity(n);
             for k in 0..n {
@@ -772,41 +784,34 @@ pub(crate) fn build_synchronized_pcurve(
         )));
     }
 
-    if let Surface::Plane {
-        origin: po,
-        normal: pn,
-        u_axis,
-        v_axis,
-    } = surface
+    if matches!(surface, Surface::Plane { .. })
+        && let Some(pc) = crate::ssi::plane_pcurve_conic(surface, curve)?
     {
-        match curve {
-            Curve::Line { origin, dir } => {
-                let rel = sub3(*origin, *po);
-                let o2 = [dot3(rel, *u_axis), dot3(rel, *v_axis)];
-                let d2 = [dot3(*dir, *u_axis), dot3(*dir, *v_axis)];
-                if d2[0].hypot(d2[1]) > 1e-14 {
-                    return Ok(Curve2d::Line {
-                        origin: o2,
-                        dir: d2,
-                    });
+        let tm = 0.5 * (t0 + t1);
+        let q1 = 0.5 * (t0 + tm);
+        let q3 = 0.5 * (tm + t1);
+        let check_ts = [t0, q1, tm, q3, t1];
+        let exact_cand = match pc {
+            Curve2d::Line { .. } | Curve2d::Circle { .. } => {
+                (max_pcurve_3d_err(surface, curve, &pc, &check_ts)? <= 1e-10).then_some(pc)
+            }
+            Curve2d::Nurbs(nc) => {
+                let (d0, d1) = nc.domain();
+                if t0 >= d0 && t1 <= d1 {
+                    let sub = subsegment_nurbs2(&nc, t0, t1)?;
+                    let (sd0, sd1) = sub.domain();
+                    let sub_pc = Curve2d::Nurbs(sub);
+                    (t0 >= sd0
+                        && t1 <= sd1
+                        && max_pcurve_3d_err(surface, curve, &sub_pc, &check_ts)? <= 1e-10)
+                        .then_some(sub_pc)
+                } else {
+                    None
                 }
             }
-            Curve::Circle {
-                center,
-                axis,
-                ref_dir,
-                radius,
-            } => {
-                let rel = sub3(*center, *po);
-                let c2 = [dot3(rel, *u_axis), dot3(rel, *v_axis)];
-                if norm3(sub3(*ref_dir, *u_axis)) <= 1e-11 && dot3(*axis, *pn) > 1.0 - 1e-11 {
-                    return Ok(Curve2d::Circle {
-                        center: c2,
-                        radius: *radius,
-                    });
-                }
-            }
-            _ => {}
+        };
+        if let Some(cand) = exact_cand {
+            return Ok(cand);
         }
     }
 
@@ -817,7 +822,7 @@ pub(crate) fn build_synchronized_pcurve(
         Curve::Nurbs(nc) => (nc.num_control_points() * 2 + 1).clamp(17, 65),
     };
 
-    for _attempt in 0..3 {
+    for _attempt in 0..4 {
         let mut ts = Vec::with_capacity(n_samples);
         let mut uvs = Vec::with_capacity(n_samples);
 
@@ -875,10 +880,10 @@ pub(crate) fn build_synchronized_pcurve(
         let nc2 = interpolate_2d_with_params(&uvs, &ts, deg)?;
         let cand = Curve2d::Nurbs(nc2);
         let max_err = max_pcurve_3d_err(surface, curve, &cand, &ts)?;
-        if max_err <= 1e-9 || n_samples >= 129 {
+        if max_err <= 1e-9 || n_samples >= 257 {
             return Ok(cand);
         }
-        n_samples = (n_samples * 2 - 1).min(129);
+        n_samples = (n_samples * 2 - 1).min(257);
     }
 
     Err(BrepError::Nurbs(

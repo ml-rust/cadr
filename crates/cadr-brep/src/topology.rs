@@ -2005,7 +2005,7 @@ impl BrepModel {
             ));
         }
 
-        push_surface_u_panels(&face.surface, u_min, u_max, &mut u_panels);
+        push_trimmed_u_panels(&face.surface, u_min, u_max, &loops_2d, &mut u_panels);
         let mut area = 0.0_f64;
         let mut vol_raw = 0.0_f64;
         let mut crossings = Vec::new();
@@ -2648,6 +2648,71 @@ pub(crate) fn push_surface_u_panels(
             out.push((u_min, u_max));
         }
         _ => push_uniform_panels(u_min, u_max, FRAC_PI_2, out),
+    }
+}
+
+fn push_trimmed_u_panels(
+    surface: &Surface,
+    u_min: f64,
+    u_max: f64,
+    loops_2d: &[Vec<[f64; 2]>],
+    out: &mut Vec<(f64, f64)>,
+) {
+    push_surface_u_panels(surface, u_min, u_max, out);
+    let mut breaks = Vec::with_capacity(out.len() + 16);
+    breaks.push(u_min);
+    breaks.push(u_max);
+    for &(a, b) in out.iter() {
+        breaks.push(a);
+        breaks.push(b);
+    }
+    // Split at every polygon vertex where the u-direction reverses or turns sharply (corners and
+    // hole extrema) so scanline v-intervals remain smooth across each Gauss-Legendre panel.
+    for ring in loops_2d {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut r_min = f64::INFINITY;
+        let mut r_max = f64::NEG_INFINITY;
+        for i in 0..n {
+            let p_prev = ring[(i + n - 1) % n];
+            let p_curr = ring[i];
+            let p_next = ring[(i + 1) % n];
+            r_min = r_min.min(p_curr[0]);
+            r_max = r_max.max(p_curr[0]);
+            let d0 = [p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]];
+            let d1 = [p_next[0] - p_curr[0], p_next[1] - p_curr[1]];
+            let l0 = d0[0].hypot(d0[1]);
+            let l1 = d1[0].hypot(d1[1]);
+            let u_reversal = (d0[0] * d1[0]) < 0.0 || d0[0].abs() <= 1e-12 || d1[0].abs() <= 1e-12;
+            let corner =
+                l0 > 1e-14 && l1 > 1e-14 && (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1) < 0.99;
+            if (u_reversal || corner) && p_curr[0] > u_min + 1e-12 && p_curr[0] < u_max - 1e-12 {
+                breaks.push(p_curr[0]);
+            }
+        }
+        if r_min > u_min + 1e-12 && r_min < u_max - 1e-12 {
+            breaks.push(r_min);
+        }
+        if r_max > u_min + 1e-12 && r_max < u_max - 1e-12 {
+            breaks.push(r_max);
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    out.clear();
+    let mut prev = u_min;
+    for b in breaks {
+        if b > prev + 1e-9 && b <= u_max {
+            out.push((prev, b));
+            prev = b;
+        }
+    }
+    if u_max > prev + 1e-12 {
+        out.push((prev, u_max));
+    }
+    if out.is_empty() {
+        out.push((u_min, u_max));
     }
 }
 

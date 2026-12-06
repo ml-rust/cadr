@@ -9,6 +9,7 @@ mod history;
 mod knit;
 mod mass_props;
 mod sewing;
+mod shell;
 mod ssi;
 mod surface;
 mod sweep;
@@ -38,6 +39,7 @@ pub use knit::{
 };
 pub use mass_props::{MassProperties, combine_mass_properties};
 pub use sewing::{SewConfig, SewReport, sew_faces};
+pub use shell::{ShellJoinType, ShellOffsetConfig, offset_solid, shell_solid};
 pub use ssi::{
     ParameterDomain2d, SsiBranch, intersect_cylinder_cylinder, intersect_plane_cone,
     intersect_sphere_cylinder, intersect_sphere_sphere, intersect_surfaces,

@@ -2310,21 +2310,31 @@ fn build_ray_triangles(
     surf: &Surface,
     uv_dom: ParameterDomain2d,
 ) -> Result<Vec<TriPatch>, BrepError> {
-    let (nu, nv) = match surf {
-        Surface::Torus { .. } => (24usize, 24usize),
+    let ((u0, u1), (v0, v1)) = uv_dom;
+    let (us, vs) = match surf {
+        Surface::Torus { .. } => {
+            let nu = 24usize;
+            let nv = 24usize;
+            let us: Vec<f64> = (0..=nu)
+                .map(|i| u0 + (u1 - u0) * ((i as f64) / (nu as f64)))
+                .collect();
+            let vs: Vec<f64> = (0..=nv)
+                .map(|j| v0 + (v1 - v0) * ((j as f64) / (nv as f64)))
+                .collect();
+            (us, vs)
+        }
         Surface::Nurbs(ns) => (
-            (ns.num_u() * 3).clamp(16, 28),
-            (ns.num_v() * 3).clamp(16, 28),
+            nurbs_ray_axis_samples(ns.knots_u(), u0, u1, ns.degree_u(), 96),
+            nurbs_ray_axis_samples(ns.knots_v(), v0, v1, ns.degree_v(), 96),
         ),
         _ => return Ok(Vec::new()),
     };
-    let ((u0, u1), (v0, v1)) = uv_dom;
+    let nu = us.len().saturating_sub(1);
+    let nv = vs.len().saturating_sub(1);
     let mut pts = Vec::with_capacity((nu + 1) * (nv + 1));
     let mut uvs = Vec::with_capacity((nu + 1) * (nv + 1));
-    for i in 0..=nu {
-        let u = u0 + (u1 - u0) * ((i as f64) / (nu as f64));
-        for j in 0..=nv {
-            let v = v0 + (v1 - v0) * ((j as f64) / (nv as f64));
+    for &u in &us {
+        for &v in &vs {
             pts.push(surf.try_eval(u, v)?);
             uvs.push([u, v]);
         }
@@ -2357,6 +2367,34 @@ fn build_ray_triangles(
         }
     }
     Ok(tris)
+}
+
+fn nurbs_ray_axis_samples(
+    knots: &[f64],
+    d_min: f64,
+    d_max: f64,
+    degree: usize,
+    max_total: usize,
+) -> Vec<f64> {
+    let mut breaks = vec![d_min];
+    for &k in knots {
+        if k > *breaks.last().unwrap_or(&d_min) + 1e-12 && k < d_max - 1e-12 {
+            breaks.push(k);
+        }
+    }
+    breaks.push(d_max);
+    let n_spans = breaks.len().saturating_sub(1).max(1);
+    let sub_per_span = (degree + 1).max(3).min((max_total / n_spans).max(2));
+    let mut params = Vec::with_capacity(n_spans * sub_per_span + 1);
+    for (idx, w) in breaks.windows(2).enumerate() {
+        let a = w[0];
+        let b = w[1];
+        let start = usize::from(idx > 0);
+        for s in start..=sub_per_span {
+            params.push(a + (b - a) * ((s as f64) / (sub_per_span as f64)));
+        }
+    }
+    params
 }
 
 fn collect_face_boundary_trims(
@@ -2539,22 +2577,66 @@ fn classify_curved_region(
         {
             continue;
         }
-        // Check 2 nearby surface probes to distinguish coincident surfaces from isolated tangency.
-        let eps = 1e-3;
+        // Check nearby interior surface probes to distinguish coincident surfaces from isolated tangency.
+        let ((u0, u1), (v0, v1)) = face.uv_dom;
+        let du_step = (1e-3 * (u1 - u0)).clamp(1e-6, 1e-2);
+        let dv_step = (1e-3 * (v1 - v0)).clamp(1e-6, 1e-2);
+        let du = if interior_uv[0] + du_step <= u1 - 1e-9 {
+            du_step
+        } else {
+            -du_step
+        };
+        let dv = if interior_uv[1] + dv_step <= v1 - 1e-9 {
+            dv_step
+        } else {
+            -dv_step
+        };
+        let mut valid_probes = 0usize;
         let mut coincident_probes = true;
-        for (du, dv) in [(eps, 0.0), (0.0, eps)] {
-            if let Ok(p_probe) = face
-                .surface
-                .try_eval(interior_uv[0] + du, interior_uv[1] + dv)
-                && let Ok((pu, pv)) = other.surface.uv_project(p_probe)
-                && let Ok(q_probe) = other.surface.try_eval(pu, pv)
-                && norm3(sub3(p_probe, q_probe)) > 1e-5
-            {
+        for (pu_off, pv_off) in [(du, 0.0), (0.0, dv), (du * 0.5, dv * 0.5)] {
+            let u_p = (interior_uv[0] + pu_off).clamp(u0, u1);
+            let v_p = (interior_uv[1] + pv_off).clamp(v0, v1);
+            if (u_p - interior_uv[0]).abs() <= 1e-12 && (v_p - interior_uv[1]).abs() <= 1e-12 {
+                continue;
+            }
+            let Ok(p_probe) = face.surface.try_eval(u_p, v_p) else {
+                coincident_probes = false;
+                break;
+            };
+            let Ok((ou_p, ov_p)) = other.surface.uv_project(p_probe) else {
+                coincident_probes = false;
+                break;
+            };
+            let Ok(q_probe) = other.surface.try_eval(ou_p, ov_p) else {
+                coincident_probes = false;
+                break;
+            };
+            if norm3(sub3(p_probe, q_probe)) > 1e-5 {
                 coincident_probes = false;
                 break;
             }
+            if let (Ok(nf_raw), Ok(no_raw)) = (
+                face.surface.try_normal(u_p, v_p),
+                other.surface.try_normal(ou_p, ov_p),
+            ) {
+                let nf = if face.sense {
+                    nf_raw
+                } else {
+                    scale3(nf_raw, -1.0)
+                };
+                let no = if other.sense {
+                    no_raw
+                } else {
+                    scale3(no_raw, -1.0)
+                };
+                if dot3(nf, no) * n_dot <= 0.0 || dot3(nf, no).abs() < 1.0 - 1e-3 {
+                    coincident_probes = false;
+                    break;
+                }
+            }
+            valid_probes += 1;
         }
-        if coincident_probes {
+        if coincident_probes && valid_probes >= 2 {
             return Ok(if n_dot > 0.0 {
                 CellClass::CoplanarSame
             } else {
@@ -2888,7 +2970,8 @@ fn polish_ray_surface_3x3(
     let (mut u, mut v) = clamp_uv(init_u, init_v);
     let mut t = init_t;
 
-    for _ in 0..24 {
+    let mut nudged_pole = false;
+    for iter in 0..24 {
         let Ok(d) = surf.derivatives(u, v) else {
             return Ok(PolishHit::None);
         };
@@ -2900,6 +2983,29 @@ fn polish_ray_surface_3x3(
                 return Ok(PolishHit::Graze);
             };
             return Ok(PolishHit::Root(t, [u, v], n));
+        }
+
+        // Detect singular/pinched poles where dS/du or dS/dv vanishes.
+        let du_norm = norm3(d.du);
+        let dv_norm = norm3(d.dv);
+        if du_norm <= 1e-10 || dv_norm <= 1e-10 {
+            if !nudged_pole && iter < 4 {
+                nudged_pole = true;
+                let u_mid = 0.5 * (u_min + u_max);
+                let v_mid = 0.5 * (v_min + v_max);
+                if !per_u {
+                    u += 1e-3 * (u_mid - u);
+                }
+                if !per_v {
+                    v += 1e-3 * (v_mid - v);
+                }
+                continue;
+            }
+            return Ok(if res <= 1e-2 && t > -1e-5 {
+                PolishHit::Graze
+            } else {
+                PolishHit::None
+            });
         }
 
         let j = [
@@ -4461,6 +4567,239 @@ mod tests {
             }
         }
         assert!(has_sub_ulp_edge);
+        Ok(())
+    }
+
+    fn make_curved_coons_nurbs_block(
+        origin: [f64; 3],
+        size: [f64; 3],
+        dome_height: f64,
+    ) -> Result<(BrepModel, SolidId), BrepError> {
+        use cadr_nurbs::NurbsCurve;
+
+        use crate::knit::{boundary_surface, knit_faces};
+        use crate::sewing::SewConfig;
+
+        let [ox, oy, oz] = origin;
+        let [lx, ly, lz] = size;
+
+        let line_nurbs = |a: [f64; 3], b: [f64; 3]| -> Result<NurbsCurve, BrepError> {
+            Ok(NurbsCurve::from_cartesian_weights(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                &[a, b],
+                &[1.0, 1.0],
+            )?)
+        };
+        let cubic_arch = |p0: [f64; 3], p1: [f64; 3], lift: f64| -> Result<NurbsCurve, BrepError> {
+            let c1 = [
+                p0[0] + (p1[0] - p0[0]) / 3.0,
+                p0[1] + (p1[1] - p0[1]) / 3.0,
+                p0[2] + (p1[2] - p0[2]) / 3.0 + lift,
+            ];
+            let c2 = [
+                p0[0] + 2.0 * (p1[0] - p0[0]) / 3.0,
+                p0[1] + 2.0 * (p1[1] - p0[1]) / 3.0,
+                p0[2] + 2.0 * (p1[2] - p0[2]) / 3.0 + lift,
+            ];
+            Ok(NurbsCurve::from_cartesian_weights(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                &[p0, c1, c2, p1],
+                &[1.0, 1.0, 1.0, 1.0],
+            )?)
+        };
+
+        let b00 = [ox, oy, oz];
+        let b10 = [ox + lx, oy, oz];
+        let b11 = [ox + lx, oy + ly, oz];
+        let b01 = [ox, oy + ly, oz];
+
+        let t00 = [ox, oy, oz + lz];
+        let t10 = [ox + lx, oy, oz + lz];
+        let t11 = [ox + lx, oy + ly, oz + lz];
+        let t01 = [ox, oy + ly, oz + lz];
+
+        let top_front = cubic_arch(t00, t10, dome_height)?;
+        let top_right = cubic_arch(t10, t11, dome_height)?;
+        let top_back = cubic_arch(t11, t01, dome_height)?;
+        let top_left = cubic_arch(t01, t00, dome_height)?;
+
+        let mut model = BrepModel::new();
+        let f_bot = boundary_surface(
+            &mut model,
+            &[
+                line_nurbs(b00, b01)?,
+                line_nurbs(b01, b11)?,
+                line_nurbs(b11, b10)?,
+                line_nurbs(b10, b00)?,
+            ],
+        )?;
+        let f_front = boundary_surface(
+            &mut model,
+            &[
+                line_nurbs(b00, b10)?,
+                line_nurbs(b10, t10)?,
+                top_front.reverse(),
+                line_nurbs(t00, b00)?,
+            ],
+        )?;
+        let f_right = boundary_surface(
+            &mut model,
+            &[
+                line_nurbs(b10, b11)?,
+                line_nurbs(b11, t11)?,
+                top_right.reverse(),
+                line_nurbs(t10, b10)?,
+            ],
+        )?;
+        let f_back = boundary_surface(
+            &mut model,
+            &[
+                line_nurbs(b11, b01)?,
+                line_nurbs(b01, t01)?,
+                top_back.reverse(),
+                line_nurbs(t11, b11)?,
+            ],
+        )?;
+        let f_left = boundary_surface(
+            &mut model,
+            &[
+                line_nurbs(b01, b00)?,
+                line_nurbs(b00, t00)?,
+                top_left.reverse(),
+                line_nurbs(t01, b01)?,
+            ],
+        )?;
+
+        let report = knit_faces(
+            &mut model,
+            &[f_bot, f_front, f_right, f_back, f_left],
+            &SewConfig::default(),
+            true,
+        )?;
+        let solid = *report.solids.first().ok_or_else(|| {
+            BrepError::DegenerateTopology("expected closed Coons-capped NURBS solid".to_string())
+        })?;
+        Ok((model, solid))
+    }
+
+    #[test]
+    fn nurbs_nurbs_boolean_inclusion_exclusion_and_history() -> Result<(), BrepError> {
+        let (ma, sa) = make_curved_coons_nurbs_block([0.0, 0.0, 0.0], [2.0, 2.0, 1.8], 0.45)?;
+        let (mb, sb) = make_curved_coons_nurbs_block([0.85, 0.65, 0.25], [2.0, 2.0, 1.8], 0.55)?;
+
+        let rep_a = ma.check_manifold_and_euler(sa)?;
+        let rep_b = mb.check_manifold_and_euler(sb)?;
+        let v_a = rep_a.volume;
+        let v_b = rep_b.volume;
+
+        let (mu, hu) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Union)?;
+        let (mi, hi) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Intersection)?;
+        let (md, hd) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Difference)?;
+
+        let su = first_solid(&mu)?;
+        let si = first_solid(&mi)?;
+        let sd = first_solid(&md)?;
+
+        let rep_u = mu.check_manifold_and_euler(su)?;
+        let rep_i = mi.check_manifold_and_euler(si)?;
+        let rep_d = md.check_manifold_and_euler(sd)?;
+
+        assert_eq!(rep_u.genus, 0);
+        assert_eq!(rep_i.genus, 0);
+        assert_eq!(rep_d.genus, 0);
+        assert_eq!(rep_u.euler_characteristic, 2);
+        assert_eq!(rep_i.euler_characteristic, 2);
+        assert_eq!(rep_d.euler_characteristic, 2);
+
+        let ie_rel = (rep_u.volume + rep_i.volume - (v_a + v_b)).abs() / (v_a + v_b);
+        assert!(
+            ie_rel < 1e-5,
+            "NURBS inclusion-exclusion rel err {ie_rel:.3e} (Vu={}, Vi={}, Va={v_a}, Vb={v_b})",
+            rep_u.volume,
+            rep_i.volume
+        );
+        let diff_rel = (rep_d.volume - (v_a - rep_i.volume)).abs() / v_a;
+        assert!(
+            diff_rel < 1e-5,
+            "NURBS difference conservation rel err {diff_rel:.3e}"
+        );
+
+        assert!(!hu.faces.is_empty());
+        assert!(!hi.faces.is_empty());
+        assert!(!hd.faces.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_nurbs_through_cut_genus_one_and_volume() -> Result<(), BrepError> {
+        use cadr_nurbs::NurbsCurve;
+
+        use crate::sweep::{EndCondition, NurbsLoftSpec, loft_nurbs_solid};
+
+        let (ma, sa) = make_curved_coons_nurbs_block([0.0, 0.0, 0.0], [3.0, 3.0, 2.0], 0.5)?;
+        let rep_a = ma.check_manifold_and_euler(sa)?;
+
+        // Build a NURBS lofted cylinder tube piercing cleanly through the NURBS dome block.
+        let r = 0.55;
+        let sec0 = NurbsCurve::circle_arc(
+            [1.5, 1.5, -0.5],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            0.0,
+            std::f64::consts::TAU,
+        )?;
+        let sec1 = NurbsCurve::circle_arc(
+            [1.5, 1.5, 3.2],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            0.0,
+            std::f64::consts::TAU,
+        )?;
+        let mut mb = BrepModel::new();
+        let (sb, _) = loft_nurbs_solid(
+            &mut mb,
+            &NurbsLoftSpec {
+                sections: vec![sec0, sec1],
+                start_condition: EndCondition::Free,
+                end_condition: EndCondition::Free,
+                guides: Vec::new(),
+            },
+        )?;
+        let _ = mb.check_manifold_and_euler(sb)?;
+
+        let (md, hd) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Difference)?;
+        let (mi, hi) = boolean_solids(&ma, sa, &mb, sb, BooleanOp::Intersection)?;
+
+        let sd = first_solid(&md)?;
+        let si = first_solid(&mi)?;
+        let rep_d = md.check_manifold_and_euler(sd)?;
+        let rep_i = mi.check_manifold_and_euler(si)?;
+
+        assert_eq!(rep_d.genus, 1);
+        assert_eq!(rep_d.euler_characteristic, 0);
+        assert_eq!(rep_i.genus, 0);
+        assert_eq!(rep_i.euler_characteristic, 2);
+
+        let mp_a = ma.mass_properties(sa, 1.0)?;
+        let mp_d = md.mass_properties(sd, 1.0)?;
+        let mp_i = mi.mass_properties(si, 1.0)?;
+        let cons_rel = (mp_d.volume + mp_i.volume - mp_a.volume).abs() / mp_a.volume;
+        assert!(
+            cons_rel < 1e-5,
+            "NURBS through-cut conservation rel err {cons_rel:.3e} (mp: Vd={}, Vi={}, Va={}; topo: Vd={}, Vi={}, Va={})",
+            mp_d.volume,
+            mp_i.volume,
+            mp_a.volume,
+            rep_d.volume,
+            rep_i.volume,
+            rep_a.volume
+        );
+        assert!(!hd.faces.is_empty());
+        assert!(!hi.faces.is_empty());
         Ok(())
     }
 }

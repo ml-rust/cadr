@@ -1346,61 +1346,302 @@ impl Surface {
 }
 
 fn offset_nurbs_surface(ns: &NurbsSurface, distance: f64) -> Result<Surface, BrepError> {
+    const OFFSET_RESIDUAL_TOL: f64 = 1e-7;
+    const MAX_AXIS_SAMPLES: usize = 97;
+
     let (u_min, u_max) = ns.domain_u();
     let (v_min, v_max) = ns.domain_v();
-    let nu = (ns.num_u() * 3).clamp(13, 25);
-    let nv = (ns.num_v() * 3).clamp(13, 25);
-    let du_eps = 1e-5 * (u_max - u_min);
-    let dv_eps = 1e-5 * (v_max - v_min);
+    let mut us = initial_offset_axis_params(ns.knots_u(), u_min, u_max, ns.degree_u(), ns.num_u());
+    let mut vs = initial_offset_axis_params(ns.knots_v(), v_min, v_max, ns.degree_v(), ns.num_v());
 
-    let mut grid = Vec::with_capacity(nu);
-    for iu in 0..nu {
-        let u = u_min + (u_max - u_min) * ((iu as f64) / ((nu - 1) as f64));
-        let mut row = Vec::with_capacity(nv);
-        for iv in 0..nv {
-            let v = v_min + (v_max - v_min) * ((iv as f64) / ((nv - 1) as f64));
-            let p = ns.eval(u, v)?;
-            let n = match ns.normal(u, v) {
-                Ok(n) => n,
-                Err(_) => {
-                    let u_probe = if iu == 0 {
-                        u_min + du_eps
-                    } else if iu + 1 == nu {
-                        u_max - du_eps
-                    } else {
-                        u
-                    };
-                    let v_probe = if iv == 0 {
-                        v_min + dv_eps
-                    } else if iv + 1 == nv {
-                        v_max - dv_eps
-                    } else {
-                        v
-                    };
-                    if let Ok(n_in) = ns.normal(u_probe, v_probe) {
-                        n_in
-                    } else {
-                        let mut acc = [0.0, 0.0, 0.0];
-                        for k in 0..8 {
-                            let s = (k as f64 + 0.5) / 8.0;
-                            let vk = v_min + (v_max - v_min) * s;
-                            if let Ok(nk) = ns.normal(u_probe, vk) {
-                                acc = add3(acc, nk);
-                            }
-                        }
-                        normalize3(acc, "NURBS pole offset normal")?
-                    }
-                }
-            };
-            row.push(add3(p, scale3(n, distance)));
+    let mut best_surf: Option<NurbsSurface> = None;
+
+    for _pass in 0..8 {
+        let nu = us.len();
+        let nv = vs.len();
+        let mut grid = Vec::with_capacity(nu);
+        for &u in &us {
+            let mut row = Vec::with_capacity(nv);
+            for &v in &vs {
+                row.push(eval_nurbs_offset_point(ns, u, v, distance)?);
+            }
+            grid.push(row);
         }
-        grid.push(row);
+
+        let deg_u = 3usize.min(nu - 1);
+        let deg_v = 3usize.min(nv - 1);
+        let offset_surf = NurbsSurface::interpolate(&grid, deg_u, deg_v)?;
+
+        let (u_bar, v_bar) = averaged_grid_centripetal_params(&grid);
+        let mut err_u = vec![0.0_f64; nu - 1];
+        let mut err_v = vec![0.0_f64; nv - 1];
+        let mut max_err = 0.0_f64;
+
+        for iu in 0..(nu - 1) {
+            let u_mid = 0.5 * (us[iu] + us[iu + 1]);
+            let u_off = 0.5 * (u_bar[iu] + u_bar[iu + 1]);
+            for iv in 0..(nv - 1) {
+                let v_mid = 0.5 * (vs[iv] + vs[iv + 1]);
+                let v_off = 0.5 * (v_bar[iv] + v_bar[iv + 1]);
+                let p_exact = eval_nurbs_offset_point(ns, u_mid, v_mid, distance)?;
+                let p_approx = offset_surf.eval(u_off, v_off)?;
+                let mut err = norm3(sub3(p_exact, p_approx));
+                if err > OFFSET_RESIDUAL_TOL {
+                    err = err.min(local_project_nurbs_err(&offset_surf, p_exact, u_off, v_off));
+                }
+                if err > max_err {
+                    max_err = err;
+                }
+                if err > err_u[iu] {
+                    err_u[iu] = err;
+                }
+                if err > err_v[iv] {
+                    err_v[iv] = err;
+                }
+            }
+        }
+
+        if max_err < OFFSET_RESIDUAL_TOL {
+            return Ok(Surface::Nurbs(offset_surf));
+        }
+
+        best_surf = Some(offset_surf);
+        let next_us = refine_axis_params(&us, &err_u, OFFSET_RESIDUAL_TOL, MAX_AXIS_SAMPLES);
+        let next_vs = refine_axis_params(&vs, &err_v, OFFSET_RESIDUAL_TOL, MAX_AXIS_SAMPLES);
+        if next_us.len() == us.len() && next_vs.len() == vs.len() {
+            break;
+        }
+        us = next_us;
+        vs = next_vs;
     }
 
-    let deg_u = 3usize.min(nu - 1);
-    let deg_v = 3usize.min(nv - 1);
-    let offset_surf = NurbsSurface::interpolate(&grid, deg_u, deg_v)?;
-    Ok(Surface::Nurbs(offset_surf))
+    match best_surf {
+        Some(s) => Ok(Surface::Nurbs(s)),
+        None => Err(BrepError::DegenerateTopology(
+            "failed to construct adaptive NURBS offset surface".to_string(),
+        )),
+    }
+}
+
+fn initial_offset_axis_params(
+    knots: &[f64],
+    d_min: f64,
+    d_max: f64,
+    degree: usize,
+    num_ctrl: usize,
+) -> Vec<f64> {
+    let mut breaks = vec![d_min];
+    for &k in knots {
+        if k > *breaks.last().unwrap_or(&d_min) + 1e-12 && k < d_max - 1e-12 {
+            breaks.push(k);
+        }
+    }
+    breaks.push(d_max);
+    let n_spans = breaks.len().saturating_sub(1).max(1);
+    let min_total = (num_ctrl * 2).clamp(8, 24);
+    let sub_per_span = (degree + 1)
+        .max(3)
+        .max(min_total.div_ceil(n_spans))
+        .min((32 / n_spans).max(2));
+    let mut out = Vec::with_capacity(n_spans * sub_per_span + 1);
+    for (idx, w) in breaks.windows(2).enumerate() {
+        let start = usize::from(idx > 0);
+        for s in start..=sub_per_span {
+            out.push(w[0] + (w[1] - w[0]) * ((s as f64) / (sub_per_span as f64)));
+        }
+    }
+    out
+}
+
+fn refine_axis_params(
+    params: &[f64],
+    interval_err: &[f64],
+    tol: f64,
+    max_samples: usize,
+) -> Vec<f64> {
+    let budget = max_samples.saturating_sub(params.len());
+    if budget == 0 {
+        return params.to_vec();
+    }
+    let axis_max = interval_err.iter().copied().fold(0.0_f64, f64::max);
+    let mark_thresh = (0.25 * axis_max).max(tol);
+    let mut candidates: Vec<(usize, f64)> = interval_err
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| e > mark_thresh)
+        .map(|(i, &e)| (i, e))
+        .collect();
+    if candidates.is_empty() {
+        candidates = interval_err
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| e > tol)
+            .map(|(i, &e)| (i, e))
+            .collect();
+    }
+    // Refine the worst-error intervals first so adaptive resolution clusters at curvature jumps.
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(budget);
+    let mut split_flags = vec![false; interval_err.len()];
+    for (idx, _) in candidates {
+        split_flags[idx] = true;
+    }
+    let mut out = Vec::with_capacity(params.len() + budget);
+    out.push(params[0]);
+    for (i, w) in params.windows(2).enumerate() {
+        if split_flags[i] {
+            out.push(0.5 * (w[0] + w[1]));
+        }
+        out.push(w[1]);
+    }
+    out
+}
+
+fn eval_nurbs_offset_point(
+    ns: &NurbsSurface,
+    u: f64,
+    v: f64,
+    distance: f64,
+) -> Result<[f64; 3], BrepError> {
+    let (u_min, u_max) = ns.domain_u();
+    let (v_min, v_max) = ns.domain_v();
+    let du_eps = 1e-5 * (u_max - u_min);
+    let dv_eps = 1e-5 * (v_max - v_min);
+    let p = ns.eval(u, v)?;
+    let n = match ns.normal(u, v) {
+        Ok(n) => n,
+        Err(_) => {
+            let u_probe = if (u - u_min).abs() <= du_eps {
+                u_min + du_eps
+            } else if (u_max - u).abs() <= du_eps {
+                u_max - du_eps
+            } else {
+                u
+            };
+            let v_probe = if (v - v_min).abs() <= dv_eps {
+                v_min + dv_eps
+            } else if (v_max - v).abs() <= dv_eps {
+                v_max - dv_eps
+            } else {
+                v
+            };
+            if let Ok(n_in) = ns.normal(u_probe, v_probe) {
+                n_in
+            } else {
+                let mut acc = [0.0, 0.0, 0.0];
+                for k in 0..8 {
+                    let s = (k as f64 + 0.5) / 8.0;
+                    let vk = v_min + (v_max - v_min) * s;
+                    if let Ok(nk) = ns.normal(u_probe, vk) {
+                        acc = add3(acc, nk);
+                    }
+                }
+                normalize3(acc, "NURBS pole offset normal")?
+            }
+        }
+    };
+    Ok(add3(p, scale3(n, distance)))
+}
+
+fn averaged_grid_centripetal_params(grid: &[Vec<[f64; 3]>]) -> (Vec<f64>, Vec<f64>) {
+    let nu = grid.len();
+    let nv = grid[0].len();
+    let mut u_bar = vec![0.0_f64; nu];
+    let mut u_count = 0usize;
+    for j in 0..nv {
+        let mut chord = vec![0.0_f64; nu];
+        for i in 1..nu {
+            chord[i] = chord[i - 1] + norm3(sub3(grid[i][j], grid[i - 1][j])).sqrt();
+        }
+        let total = chord[nu - 1];
+        if total > 1e-14 {
+            for i in 1..nu {
+                u_bar[i] += chord[i] / total;
+            }
+            u_count += 1;
+        }
+    }
+    if u_count > 0 {
+        for val in &mut u_bar[1..nu - 1] {
+            *val /= u_count as f64;
+        }
+        u_bar[nu - 1] = 1.0;
+    } else {
+        for (i, val) in u_bar.iter_mut().enumerate() {
+            *val = (i as f64) / ((nu - 1) as f64);
+        }
+    }
+
+    let mut v_bar = vec![0.0_f64; nv];
+    let mut v_count = 0usize;
+    for row in grid {
+        let mut chord = vec![0.0_f64; nv];
+        for j in 1..nv {
+            chord[j] = chord[j - 1] + norm3(sub3(row[j], row[j - 1])).sqrt();
+        }
+        let total = chord[nv - 1];
+        if total > 1e-14 {
+            for j in 1..nv {
+                v_bar[j] += chord[j] / total;
+            }
+            v_count += 1;
+        }
+    }
+    if v_count > 0 {
+        for val in &mut v_bar[1..nv - 1] {
+            *val /= v_count as f64;
+        }
+        v_bar[nv - 1] = 1.0;
+    } else {
+        for (j, val) in v_bar.iter_mut().enumerate() {
+            *val = (j as f64) / ((nv - 1) as f64);
+        }
+    }
+
+    (u_bar, v_bar)
+}
+
+fn local_project_nurbs_err(surf: &NurbsSurface, target: [f64; 3], init_u: f64, init_v: f64) -> f64 {
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let mut u = init_u.clamp(u0, u1);
+    let mut v = init_v.clamp(v0, v1);
+    let mut best = f64::INFINITY;
+    for _ in 0..8 {
+        let Ok(ders) = surf.eval_derivatives(u, v, 1) else {
+            break;
+        };
+        let p = ders[0][0];
+        let du = ders[1][0];
+        let dv = ders[0][1];
+        let r = sub3(p, target);
+        let dist = norm3(r);
+        if dist < best {
+            best = dist;
+        }
+        if dist <= 1e-12 {
+            break;
+        }
+        let j_uu = dot3(du, du) + 1e-14;
+        let j_vv = dot3(dv, dv) + 1e-14;
+        let j_uv = dot3(du, dv);
+        let g_u = dot3(r, du);
+        let g_v = dot3(r, dv);
+        let det = j_uu * j_vv - j_uv * j_uv;
+        if det.abs() <= 1e-28 {
+            break;
+        }
+        let step_u = (-g_u * j_vv + g_v * j_uv) / det;
+        let step_v = (-j_uu * g_v + j_uv * g_u) / det;
+        let nu = (u + step_u).clamp(u0, u1);
+        let nv = (v + step_v).clamp(v0, v1);
+        if (nu - u).abs() <= 1e-14 && (nv - v).abs() <= 1e-14 {
+            break;
+        }
+        u = nu;
+        v = nv;
+    }
+    best
 }
 
 /// Closed-form result of intersecting two planes.
@@ -2128,9 +2369,47 @@ mod tests {
             let expected_pt = add3(d.p, scale3(surf.try_normal(u, v)?, off_d));
             let (uo, vo) = off_surf.uv_project(expected_pt)?;
             let proj_pt = off_surf.try_eval(uo, vo)?;
-            let tol = if idx == 5 { 1e-4 } else { 1e-11 };
+            let tol = if idx == 5 { 1e-7 } else { 1e-11 };
             assert!(norm3(sub3(proj_pt, expected_pt)) < tol);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_nurbs_offset_residual_gate() -> Result<(), BrepError> {
+        let mut grid = Vec::new();
+        for iu in 0..6 {
+            let u = (iu as f64) / 5.0;
+            let mut row = Vec::new();
+            for iv in 0..6 {
+                let v = (iv as f64) / 5.0;
+                let x = 2.0 * u;
+                let y = 2.0 * v;
+                let z = 0.35 * (std::f64::consts::PI * u).sin() * (std::f64::consts::PI * v).sin()
+                    + 0.1 * (u - 0.5).powi(2);
+                row.push([x, y, z]);
+            }
+            grid.push(row);
+        }
+        let ns = NurbsSurface::interpolate(&grid, 3, 3)?;
+        let surf = Surface::Nurbs(ns.clone());
+        let d = 0.2;
+        let off = surf.offset(d)?;
+        let mut max_err = 0.0_f64;
+        for iu in 1..10 {
+            let u = (iu as f64) / 10.0;
+            for iv in 1..10 {
+                let v = (iv as f64) / 10.0;
+                let exact = add3(ns.eval(u, v)?, scale3(ns.normal(u, v)?, d));
+                let (uo, vo) = off.uv_project(exact)?;
+                let approx = off.try_eval(uo, vo)?;
+                max_err = max_err.max(norm3(sub3(exact, approx)));
+            }
+        }
+        assert!(
+            max_err < 1e-7,
+            "adaptive NURBS offset max residual {max_err:.3e} >= 1e-7"
+        );
         Ok(())
     }
 }

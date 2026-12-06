@@ -203,23 +203,63 @@ pub(crate) fn surface_periodicity(surface: &Surface) -> (bool, bool) {
     }
 }
 
-/// Unwraps a continuous sequence of `(u, v)` coordinates across periodic `TAU` seams.
+/// Unwraps a continuous sequence of `(u, v)` coordinates across periodic `TAU` seams,
+/// and snaps closed NURBS seam endpoints (`u_min` / `u_max` or `v_min` / `v_max`) to the
+/// side continuous with adjacent samples.
 pub fn unwrap_periodic_uv_sequence(surface: &Surface, pts: &mut [[f64; 2]]) {
     let (per_u, per_v) = surface_periodicity(surface);
-    if !per_u && !per_v {
+    if per_u || per_v {
+        let mut prev: Option<[f64; 2]> = None;
+        for uv in pts.iter_mut() {
+            if let Some(p) = prev {
+                if per_u {
+                    uv[0] = wrap_near(uv[0], p[0]);
+                }
+                if per_v {
+                    uv[1] = wrap_near(uv[1], p[1]);
+                }
+            }
+            prev = Some(*uv);
+        }
         return;
     }
-    let mut prev: Option<[f64; 2]> = None;
-    for uv in pts.iter_mut() {
-        if let Some(p) = prev {
-            if per_u {
-                uv[0] = wrap_near(uv[0], p[0]);
+    if let Surface::Nurbs(ns) = surface
+        && pts.len() >= 2
+    {
+        let (u0, u1) = ns.domain_u();
+        let (v0, v1) = ns.domain_v();
+        let u_span = u1 - u0;
+        let v_span = v1 - v0;
+        let u_closed = [0.25, 0.5, 0.75].iter().all(|&f| {
+            let v = v0 + f * v_span;
+            matches!((ns.eval(u0, v), ns.eval(u1, v)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
+        });
+        let v_closed = [0.25, 0.5, 0.75].iter().all(|&f| {
+            let u = u0 + f * u_span;
+            matches!((ns.eval(u, v0), ns.eval(u, v1)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
+        });
+        let snap_seam = |val: f64, neighbor: f64, d0: f64, d1: f64, span: f64| -> f64 {
+            let tol = 1e-5 * span;
+            if (val - d0).abs() <= tol && (d1 - neighbor).abs() < (val - neighbor).abs() {
+                d1
+            } else if (val - d1).abs() <= tol && (d0 - neighbor).abs() < (val - neighbor).abs() {
+                d0
+            } else {
+                val
             }
-            if per_v {
-                uv[1] = wrap_near(uv[1], p[1]);
+        };
+        if u_closed {
+            pts[0][0] = snap_seam(pts[0][0], pts[1][0], u0, u1, u_span);
+            for i in 1..pts.len() {
+                pts[i][0] = snap_seam(pts[i][0], pts[i - 1][0], u0, u1, u_span);
             }
         }
-        prev = Some(*uv);
+        if v_closed {
+            pts[0][1] = snap_seam(pts[0][1], pts[1][1], v0, v1, v_span);
+            for i in 1..pts.len() {
+                pts[i][1] = snap_seam(pts[i][1], pts[i - 1][1], v0, v1, v_span);
+            }
+        }
     }
 }
 
@@ -252,12 +292,17 @@ fn curves_approx_sync(
             return Ok(false);
         }
     }
+    let sync_tol = crate::ssi::RESIDUAL_TOL;
     for k in 0..=4 {
         let t = t_range.0 + (t_range.1 - t_range.0) * ((k as f64) / 4.0);
-        let uv = pc.eval(t)?;
-        let p_surf = surface.try_eval(uv[0], uv[1])?;
+        let Ok(uv) = pc.eval(t) else {
+            return Ok(false);
+        };
+        let Ok(p_surf) = surface.try_eval(uv[0], uv[1]) else {
+            return Ok(false);
+        };
         let p_curve = curve3d.try_eval(t)?;
-        if norm3(sub3(p_surf, p_curve)) > 1e-10 {
+        if norm3(sub3(p_surf, p_curve)) > sync_tol {
             return Ok(false);
         }
     }
@@ -934,7 +979,9 @@ fn max_pcurve_3d_err(
     for w in ts.windows(2) {
         let tm = 0.5 * (w[0] + w[1]);
         let uv = pc.eval(tm)?;
-        let p_surf = surface.try_eval(uv[0], uv[1])?;
+        let Ok(p_surf) = surface.try_eval(uv[0], uv[1]) else {
+            return Ok(f64::INFINITY);
+        };
         let p_curve = curve.try_eval(tm)?;
         max_err = max_err.max(norm3(sub3(p_surf, p_curve)));
     }
@@ -1743,7 +1790,19 @@ fn sample_curve2d_subdivisions(
     let n = match c {
         Curve2d::Line { .. } => 8usize,
         Curve2d::Circle { .. } => 64usize,
-        Curve2d::Nurbs(nc) => (nc.num_control_points() * 4).clamp(48, 128),
+        Curve2d::Nurbs(nc) => {
+            let mut spans = 1usize;
+            let mut prev = t0;
+            for &k in nc.knots() {
+                if k > prev + 1e-12 && k < t1 - 1e-12 {
+                    spans += 1;
+                    prev = k;
+                }
+            }
+            (spans * (nc.degree() + 2).max(4))
+                .max(nc.num_control_points() * 4)
+                .clamp(48, 256)
+        }
     };
     let mut out = Vec::with_capacity(n + 1);
     for k in 0..=n {
@@ -1849,9 +1908,10 @@ fn refine_intersection_2d(
         }
     }
 
-    // Damped gradient-descent fallback for near-tangent contacts.
+    // Damped Levenberg-Marquardt fallback for near-tangent or grazing pcurve contacts.
     let tight_tol = (uv_tol * 1e-4).clamp(1e-12, tol);
-    for _ in 0..48 {
+    let mut lambda = 1e-6_f64;
+    for _ in 0..64 {
         let pa = a.eval(s)?;
         let pb = b.eval(t)?;
         let f = [pa[0] - pb[0], pa[1] - pb[1]];
@@ -1861,12 +1921,27 @@ fn refine_intersection_2d(
         }
         let da = a.eval_derivative(s)?;
         let db = b.eval_derivative(t)?;
-        let gs = f[0] * da[0] + f[1] * da[1];
-        let gt = -(f[0] * db[0] + f[1] * db[1]);
-        let h_ss = da[0] * da[0] + da[1] * da[1] + 1e-12;
-        let h_tt = db[0] * db[0] + db[1] * db[1] + 1e-12;
-        let ds = -gs / h_ss;
-        let dt = -gt / h_tt;
+        // Normal equations for J = [da, -db]: (J^T J + lambda * scale * I) [ds, dt]^T = -J^T f.
+        let j_ss = da[0] * da[0] + da[1] * da[1];
+        let j_tt = db[0] * db[0] + db[1] * db[1];
+        let j_st = -(da[0] * db[0] + da[1] * db[1]);
+        let g_s = f[0] * da[0] + f[1] * da[1];
+        let g_t = -(f[0] * db[0] + f[1] * db[1]);
+
+        let diag_scale = (j_ss + j_tt).max(1e-12);
+        let a00 = j_ss + lambda * diag_scale;
+        let a11 = j_tt + lambda * diag_scale;
+        let det_lm = a00 * a11 - j_st * j_st;
+        if det_lm.abs() <= 1e-30 {
+            lambda *= 10.0;
+            if lambda > 1e6 {
+                break;
+            }
+            continue;
+        }
+        let ds = (-g_s * a11 + g_t * j_st) / det_lm;
+        let dt = (-a00 * g_t + j_st * g_s) / det_lm;
+
         let mut alpha = 1.0;
         let mut accepted = false;
         for _ in 0..10 {
@@ -1880,8 +1955,13 @@ fn refine_intersection_2d(
             }
             alpha *= 0.5;
         }
-        if !accepted {
-            break;
+        if accepted {
+            lambda = (lambda * 0.25).max(1e-12);
+        } else {
+            lambda *= 10.0;
+            if lambda > 1e6 {
+                break;
+            }
         }
     }
 

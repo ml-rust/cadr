@@ -3,9 +3,9 @@
 pub use cadr_brep as brep;
 pub use cadr_brep::{
     BoundaryFillSpec, EndCondition, KnitReport, LoftSpec, NurbsLoftSpec, NurbsSweepSpec,
-    SweepFrame, SweepSpec, boundary_surface, boundary_surface_with_spec, compute_rmf_frames,
-    knit_faces, loft_nurbs_solid, loft_solid, loft_solid_into, sweep_nurbs_solid, sweep_solid,
-    sweep_solid_into,
+    ShellJoinType, ShellOffsetConfig, SweepFrame, SweepSpec, boundary_surface,
+    boundary_surface_with_spec, compute_rmf_frames, knit_faces, loft_nurbs_solid, loft_solid,
+    loft_solid_into, offset_solid, shell_solid, sweep_nurbs_solid, sweep_solid, sweep_solid_into,
 };
 pub use cadr_constraints as constraints;
 pub use cadr_hlr as hlr;

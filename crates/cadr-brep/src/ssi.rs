@@ -13,7 +13,7 @@ use crate::surface::{
 
 const TOL_DEGEN: f64 = 1e-12;
 const NEWTON_TOL: f64 = 1e-12;
-const RESIDUAL_TOL: f64 = 1e-8;
+pub(crate) const RESIDUAL_TOL: f64 = 1e-8;
 const REFINE_TARGET_TOL: f64 = 1e-9;
 const MAX_NEWTON_ITERS: usize = 24;
 const MAX_MARCH_STEPS: usize = 2048;
@@ -1078,13 +1078,61 @@ impl SurfaceBox {
     fn grid_counts(&self, surf: &Surface) -> (usize, usize) {
         match surf {
             Surface::Plane { .. } => (6, 6),
-            Surface::Nurbs(ns) => (
-                (ns.num_u() * 4).clamp(20, 32),
-                (ns.num_v() * 4).clamp(20, 32),
-            ),
+            Surface::Nurbs(ns) => {
+                let su = nurbs_span_count(ns.knots_u(), self.u_min, self.u_max);
+                let sv = nurbs_span_count(ns.knots_v(), self.v_min, self.v_max);
+                let nu = (su * (ns.degree_u() + 2).max(4))
+                    .max(ns.num_u() * 4)
+                    .clamp(20, 96);
+                let nv = (sv * (ns.degree_v() + 2).max(4))
+                    .max(ns.num_v() * 4)
+                    .clamp(20, 96);
+                (nu, nv)
+            }
             _ => (24, 24),
         }
     }
+}
+
+fn nurbs_span_count(knots: &[f64], d_min: f64, d_max: f64) -> usize {
+    let mut prev = d_min;
+    let mut count = 0usize;
+    for &k in knots {
+        if k > prev + 1e-12 && k < d_max - 1e-12 {
+            count += 1;
+            prev = k;
+        }
+    }
+    count + 1
+}
+
+fn nurbs_span_samples(
+    knots: &[f64],
+    d_min: f64,
+    d_max: f64,
+    degree: usize,
+    max_total: usize,
+) -> Vec<f64> {
+    let mut breaks = vec![d_min];
+    for &k in knots {
+        if k > *breaks.last().unwrap_or(&d_min) + 1e-12 && k < d_max - 1e-12 {
+            breaks.push(k);
+        }
+    }
+    breaks.push(d_max);
+    let n_spans = breaks.len().saturating_sub(1).max(1);
+    let sub_per_span = (degree + 2).max(4).min((max_total / n_spans).max(2));
+    let mut params = Vec::with_capacity(n_spans * sub_per_span + 1);
+    for (idx, w) in breaks.windows(2).enumerate() {
+        let a = w[0];
+        let b = w[1];
+        let start = usize::from(idx > 0);
+        for s in start..=sub_per_span {
+            let t = a + (b - a) * ((s as f64) / (sub_per_span as f64));
+            params.push(t);
+        }
+    }
+    params
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1340,13 +1388,28 @@ struct GridTri {
 }
 
 fn build_surface_triangles(surf: &Surface, bx: &SurfaceBox) -> Result<Vec<GridTri>, BrepError> {
-    let (nu, nv) = bx.grid_counts(surf);
+    let (us, vs) = match surf {
+        Surface::Nurbs(ns) => (
+            nurbs_span_samples(ns.knots_u(), bx.u_min, bx.u_max, ns.degree_u(), 96),
+            nurbs_span_samples(ns.knots_v(), bx.v_min, bx.v_max, ns.degree_v(), 96),
+        ),
+        _ => {
+            let (nu, nv) = bx.grid_counts(surf);
+            let us: Vec<f64> = (0..=nu)
+                .map(|i| bx.u_min + (bx.u_max - bx.u_min) * ((i as f64) / (nu as f64)))
+                .collect();
+            let vs: Vec<f64> = (0..=nv)
+                .map(|j| bx.v_min + (bx.v_max - bx.v_min) * ((j as f64) / (nv as f64)))
+                .collect();
+            (us, vs)
+        }
+    };
+    let nu = us.len().saturating_sub(1);
+    let nv = vs.len().saturating_sub(1);
     let mut pts = Vec::with_capacity((nu + 1) * (nv + 1));
     let mut uvs = Vec::with_capacity((nu + 1) * (nv + 1));
-    for i in 0..=nu {
-        let u = bx.u_min + (bx.u_max - bx.u_min) * ((i as f64) / (nu as f64));
-        for j in 0..=nv {
-            let v = bx.v_min + (bx.v_max - bx.v_min) * ((j as f64) / (nv as f64));
+    for &u in &us {
+        for &v in &vs {
             pts.push(surf.try_eval(u, v)?);
             uvs.push([u, v]);
         }
@@ -1623,12 +1686,30 @@ fn collect_boundary_seeds(
         ));
     }
 
-    let n_seg = 40usize;
+    let sb_boost = match sb {
+        Surface::Nurbs(ns) => {
+            let su = nurbs_span_count(ns.knots_u(), bxb.u_min, bxb.u_max);
+            let sv = nurbs_span_count(ns.knots_v(), bxb.v_min, bxb.v_max);
+            (su.max(sv) * (ns.degree_u().max(ns.degree_v()) + 2)).clamp(40, 128)
+        }
+        _ => 40usize,
+    };
     for (is_u_fixed, fixed_val, b_tag) in fixed_specs {
         let (w0, w1) = if is_u_fixed {
             (bxa.v_min, bxa.v_max)
         } else {
             (bxa.u_min, bxa.u_max)
+        };
+        let n_seg = match sa {
+            Surface::Nurbs(ns) => {
+                let (spans, deg) = if is_u_fixed {
+                    (nurbs_span_count(ns.knots_v(), w0, w1), ns.degree_v())
+                } else {
+                    (nurbs_span_count(ns.knots_u(), w0, w1), ns.degree_u())
+                };
+                (spans * (deg + 3).max(5)).max(sb_boost).clamp(40, 256)
+            }
+            _ => sb_boost,
         };
         for k in 0..n_seg {
             let wa = w0 + (w1 - w0) * ((k as f64) / (n_seg as f64));
@@ -2312,7 +2393,7 @@ fn fit_branch_nurbs(
     }
 
     let deg = (pts.len() - 1).min(3);
-    let mut curve3d = interpolate_3d(&pts, deg)?;
+    let mut curve3d = interpolate_3d(&pts, deg, closed, s1, s2)?;
     let mut pc1_fit = try_interpolate_pcurve(&pts, true, bx1)?;
     let mut pc2_fit = try_interpolate_pcurve(&pts, false, bx2)?;
 
@@ -2346,7 +2427,7 @@ fn fit_branch_nurbs(
         }
         pts = next_pts;
         let next_deg = (pts.len() - 1).min(3);
-        curve3d = interpolate_3d(&pts, next_deg)?;
+        curve3d = interpolate_3d(&pts, next_deg, closed, s1, s2)?;
         pc1_fit = try_interpolate_pcurve(&pts, true, bx1)?;
         pc2_fit = try_interpolate_pcurve(&pts, false, bx2)?;
     }
@@ -2503,8 +2584,44 @@ fn resample_equal_arc(
     Some(out)
 }
 
-fn interpolate_3d(pts: &[TracePoint], degree: usize) -> Result<NurbsCurve, BrepError> {
+fn interpolate_3d(
+    pts: &[TracePoint],
+    degree: usize,
+    closed: bool,
+    s1: &Surface,
+    s2: &Surface,
+) -> Result<NurbsCurve, BrepError> {
     let pts3: Vec<[f64; 3]> = pts.iter().map(|p| p.p3).collect();
+    if closed && pts.len() >= 4 {
+        // Enforce matched C1 endpoint tangents at the closure seam so closed loops have no kink.
+        let p0 = pts[0];
+        let mut total_arc = 0.0_f64;
+        for w in pts3.windows(2) {
+            total_arc += norm3(sub3(w[1], w[0]));
+        }
+        if total_arc > 1e-12
+            && let (Ok(n1), Ok(n2)) = (
+                s1.try_normal(p0.uv1[0], p0.uv1[1]),
+                s2.try_normal(p0.uv2[0], p0.uv2[1]),
+            )
+        {
+            let raw_t = cross3(n1, n2);
+            let t_len = norm3(raw_t);
+            if t_len > 1e-10 {
+                let mut t_unit = scale3(raw_t, 1.0 / t_len);
+                let chord = sub3(pts[1].p3, pts[0].p3);
+                if dot3(t_unit, chord) < 0.0 {
+                    t_unit = scale3(t_unit, -1.0);
+                }
+                let d1 = scale3(t_unit, total_arc);
+                if let Ok(smooth) =
+                    NurbsCurve::interpolate_g2(&pts3, Some(d1), Some(d1), None, None)
+                {
+                    return Ok(smooth);
+                }
+            }
+        }
+    }
     Ok(NurbsCurve::interpolate(&pts3, degree)?)
 }
 

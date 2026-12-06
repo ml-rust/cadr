@@ -53,6 +53,14 @@ cadr-nurbs = { workspace = true, default-features = false }
 cadr-constraints = { workspace = true, default-features = false }
 cadr-hlr = { workspace = true }
 
+[dev-dependencies]
+fluxbench = "0.2"
+
+[[bench]]
+name = "brep_kernels"
+harness = false
+test = false
+
 [features]
 default = ["rayon"]
 rayon = ["cadr-nurbs/rayon", "cadr-constraints/rayon"]

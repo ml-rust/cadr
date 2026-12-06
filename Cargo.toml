@@ -4,7 +4,7 @@ default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -14,11 +14,11 @@ publish = true
 [workspace.dependencies]
 numr = { version = "1.0", default-features = false }
 thiserror = "2.0"
-cadr-predicates = { path = "crates/cadr-predicates", version = "=0.3.0" }
-cadr-brep = { path = "crates/cadr-brep", version = "=0.3.0" }
-cadr-nurbs = { path = "crates/cadr-nurbs", version = "=0.3.0" }
-cadr-constraints = { path = "crates/cadr-constraints", version = "=0.3.0" }
-cadr-hlr = { path = "crates/cadr-hlr", version = "=0.3.0" }
+cadr-predicates = { path = "crates/cadr-predicates", version = "=0.3.1" }
+cadr-brep = { path = "crates/cadr-brep", version = "=0.3.1" }
+cadr-nurbs = { path = "crates/cadr-nurbs", version = "=0.3.1" }
+cadr-constraints = { path = "crates/cadr-constraints", version = "=0.3.1" }
+cadr-hlr = { path = "crates/cadr-hlr", version = "=0.3.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

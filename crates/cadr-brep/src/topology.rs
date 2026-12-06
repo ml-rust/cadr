@@ -250,6 +250,127 @@ impl BrepModel {
         })
     }
 
+    /// Inserts an undirected edge bounded by `start` and `end` along `curve` over `t_range`.
+    pub fn add_edge(
+        &mut self,
+        start: VertexId,
+        end: VertexId,
+        curve: Curve,
+        t_range: (f64, f64),
+    ) -> EdgeId {
+        self.edges.insert(Edge {
+            start,
+            end,
+            curve,
+            t_range,
+            radial_head: None,
+        })
+    }
+
+    /// Inserts a linked `(Solid, Shell)` pair with empty `faces` and `inner_shells`.
+    pub fn create_solid_shell(&mut self) -> (SolidId, ShellId) {
+        let solid_id = self.solids.insert(Solid {
+            outer_shell: ShellId::new(0, 0),
+            inner_shells: Vec::new(),
+        });
+        let shell_id = self.shells.insert(Shell {
+            solid: solid_id,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid_id) {
+            s.outer_shell = shell_id;
+        }
+        (solid_id, shell_id)
+    }
+
+    /// Creates a new inner void shell attached to `solid`'s `inner_shells`.
+    pub fn add_void_shell(&mut self, solid: SolidId) -> Result<ShellId, BrepError> {
+        if !self.solids.contains(solid) {
+            return Err(BrepError::InvalidEntityId(format!(
+                "missing solid {solid:?} in add_void_shell"
+            )));
+        }
+        let shell_id = self.shells.insert(Shell {
+            solid,
+            faces: Vec::new(),
+        });
+        if let Some(s) = self.solids.get_mut(solid) {
+            s.inner_shells.push(shell_id);
+        }
+        Ok(shell_id)
+    }
+
+    /// Inserts a face with an outer loop and zero or more inner loops into `shell`.
+    ///
+    /// Each loop entry `(edge, sense, pcurve)` creates a [`CoEdge`] linked into `edge`'s radial
+    /// ring and appends the resulting [`FaceId`] to `shell.faces`.
+    pub fn add_face_with_loops(
+        &mut self,
+        shell: ShellId,
+        surface: Surface,
+        sense: bool,
+        outer_edges: &[(EdgeId, bool, Option<Curve2d>)],
+        inner_loops: &[Vec<(EdgeId, bool, Option<Curve2d>)>],
+    ) -> Result<FaceId, BrepError> {
+        if !self.shells.contains(shell) {
+            return Err(BrepError::InvalidEntityId(format!(
+                "missing shell {shell:?} in add_face_with_loops"
+            )));
+        }
+        if outer_edges.is_empty() {
+            return Err(BrepError::DegenerateTopology(
+                "face outer loop must have at least one edge".to_string(),
+            ));
+        }
+        for &(edge, _, _) in outer_edges {
+            if !self.edges.contains(edge) {
+                return Err(BrepError::InvalidEntityId(format!(
+                    "missing edge {edge:?} in outer loop"
+                )));
+            }
+        }
+        for (idx, inner) in inner_loops.iter().enumerate() {
+            if inner.is_empty() {
+                return Err(BrepError::DegenerateTopology(format!(
+                    "face inner loop {idx} must have at least one edge"
+                )));
+            }
+            for &(edge, _, _) in inner {
+                if !self.edges.contains(edge) {
+                    return Err(BrepError::InvalidEntityId(format!(
+                        "missing edge {edge:?} in inner loop {idx}"
+                    )));
+                }
+            }
+        }
+
+        let face_id = self.faces.insert(Face {
+            shell,
+            surface,
+            exact_plane: None,
+            outer_loop: LoopId::new(0, 0),
+            inner_loops: Vec::with_capacity(inner_loops.len()),
+            sense,
+        });
+
+        let outer_loop_id = self.add_loop_from_iter(face_id, true, outer_edges.iter().cloned())?;
+        let mut inner_loop_ids = Vec::with_capacity(inner_loops.len());
+        for inner in inner_loops {
+            let inner_id = self.add_loop_from_iter(face_id, false, inner.iter().cloned())?;
+            inner_loop_ids.push(inner_id);
+        }
+
+        if let Some(f) = self.faces.get_mut(face_id) {
+            f.outer_loop = outer_loop_id;
+            f.inner_loops = inner_loop_ids;
+        }
+        if let Some(sh) = self.shells.get_mut(shell) {
+            sh.faces.push(face_id);
+        }
+
+        Ok(face_id)
+    }
+
     /// Links `coedge` into the circular radial ring of `edge`.
     ///
     /// If `coedge` is already linked into `edge`'s radial ring, this is a no-op.
@@ -2884,6 +3005,181 @@ mod tests {
         assert_eq!(rep.euler_characteristic, 2);
         assert!((rep.surface_area - 4.0 * PI * r * r).abs() < 1e-10);
         assert!((rep.volume - (4.0 / 3.0) * PI * r.powi(3)).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn public_builders_construct_unit_box_solid() -> Result<(), BrepError> {
+        let mut model = BrepModel::new();
+
+        let v000 = model.add_vertex([0.0, 0.0, 0.0])?;
+        let v100 = model.add_vertex([1.0, 0.0, 0.0])?;
+        let v110 = model.add_vertex([1.0, 1.0, 0.0])?;
+        let v010 = model.add_vertex([0.0, 1.0, 0.0])?;
+        let v001 = model.add_vertex([0.0, 0.0, 1.0])?;
+        let v101 = model.add_vertex([1.0, 0.0, 1.0])?;
+        let v111 = model.add_vertex([1.0, 1.0, 1.0])?;
+        let v011 = model.add_vertex([0.0, 1.0, 1.0])?;
+
+        let e_b0 = model.add_edge(
+            v000,
+            v100,
+            Curve::line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_b1 = model.add_edge(
+            v100,
+            v110,
+            Curve::line([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_b2 = model.add_edge(
+            v110,
+            v010,
+            Curve::line([1.0, 1.0, 0.0], [-1.0, 0.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_b3 = model.add_edge(
+            v010,
+            v000,
+            Curve::line([0.0, 1.0, 0.0], [0.0, -1.0, 0.0])?,
+            (0.0, 1.0),
+        );
+
+        let e_t0 = model.add_edge(
+            v001,
+            v101,
+            Curve::line([0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_t1 = model.add_edge(
+            v101,
+            v111,
+            Curve::line([1.0, 0.0, 1.0], [0.0, 1.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_t2 = model.add_edge(
+            v111,
+            v011,
+            Curve::line([1.0, 1.0, 1.0], [-1.0, 0.0, 0.0])?,
+            (0.0, 1.0),
+        );
+        let e_t3 = model.add_edge(
+            v011,
+            v001,
+            Curve::line([0.0, 1.0, 1.0], [0.0, -1.0, 0.0])?,
+            (0.0, 1.0),
+        );
+
+        let e_s0 = model.add_edge(
+            v000,
+            v001,
+            Curve::line([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?,
+            (0.0, 1.0),
+        );
+        let e_s1 = model.add_edge(
+            v100,
+            v101,
+            Curve::line([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])?,
+            (0.0, 1.0),
+        );
+        let e_s2 = model.add_edge(
+            v110,
+            v111,
+            Curve::line([1.0, 1.0, 0.0], [0.0, 0.0, 1.0])?,
+            (0.0, 1.0),
+        );
+        let e_s3 = model.add_edge(
+            v010,
+            v011,
+            Curve::line([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])?,
+            (0.0, 1.0),
+        );
+
+        let (solid, shell) = model.create_solid_shell();
+
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])?,
+            true,
+            &[
+                (e_b3, false, None),
+                (e_b2, false, None),
+                (e_b1, false, None),
+                (e_b0, false, None),
+            ],
+            &[],
+        )?;
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([0.0, 0.0, 1.0], [0.0, 0.0, 1.0])?,
+            true,
+            &[
+                (e_t0, true, None),
+                (e_t1, true, None),
+                (e_t2, true, None),
+                (e_t3, true, None),
+            ],
+            &[],
+        )?;
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([0.0, 0.0, 0.0], [0.0, -1.0, 0.0])?,
+            true,
+            &[
+                (e_b0, true, None),
+                (e_s1, true, None),
+                (e_t0, false, None),
+                (e_s0, false, None),
+            ],
+            &[],
+        )?;
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+            true,
+            &[
+                (e_b1, true, None),
+                (e_s2, true, None),
+                (e_t1, false, None),
+                (e_s1, false, None),
+            ],
+            &[],
+        )?;
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([0.0, 1.0, 0.0], [0.0, 1.0, 0.0])?,
+            true,
+            &[
+                (e_b2, true, None),
+                (e_s3, true, None),
+                (e_t2, false, None),
+                (e_s2, false, None),
+            ],
+            &[],
+        )?;
+        model.add_face_with_loops(
+            shell,
+            Surface::plane([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])?,
+            true,
+            &[
+                (e_b3, true, None),
+                (e_s0, true, None),
+                (e_t3, false, None),
+                (e_s3, false, None),
+            ],
+            &[],
+        )?;
+
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.vertices, 8);
+        assert_eq!(report.edges, 12);
+        assert_eq!(report.faces, 6);
+        assert_eq!(report.euler_characteristic, 2);
+        assert!((report.volume - 1.0).abs() < 1e-12);
+
+        let props = model.mass_properties(solid, 1.0)?;
+        assert!((props.volume - 1.0).abs() < 1e-12);
         Ok(())
     }
 }

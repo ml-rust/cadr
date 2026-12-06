@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- `cadr-nurbs`: add `NurbsCurve::elevate_degree`, `NurbsCurve::make_compatible`, `NurbsCurve::interpolate_g2`, `NurbsSurface::interpolate_g2`, `NurbsSurface::coons_patch`, and `NurbsSurface::gordon_surface`.
+- `cadr-brep`: add G2 NURBS sweep and loft (`sweep_nurbs_solid`, `loft_nurbs_solid`), boundary surface fill and face knitting (`boundary_surface`, `knit_faces`), solid shelling and face offsetting (`shell_solid`, `offset_solid`), variable-radius fillets (`RadiusLaw`, `fillet_edges_variable`), and general `N >= 3` vertex setback blends.
+
+### Changed
+
+- `cadr-brep`: harden NURBS-NURBS SSI Booleans (knot-span adaptive seeding, periodic loop C1 closure, damped near-tangent trimming, pole-safe ray polishing) and adaptive NURBS surface offsetting.
+
 ## [0.3.1] - 2026-12-06
 
 ### Added
@@ -31,6 +42,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `cadr-brep`: add exact planar and curved Boolean operations, fillets, and face evolution history.
 - `cadr-nurbs`, `cadr-constraints`, `cadr-hlr`: add Cox-de Boor NURBS, sparse Levenberg-Marquardt constraints, and analytic hidden-line removal.
 
-[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ml-rust/cadr/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/cadr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ml-rust/cadr/releases/tag/v0.3.0

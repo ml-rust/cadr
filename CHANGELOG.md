@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Added
+
+- `cadr-brep`: add `rayon` feature for deterministic parallel tessellation, SSI seeding, curved Boolean face-pair SSI, and rolling-ball fillet stations; add shared `TriangleBvh` (`ray_intersect`, `point_distance_sq`, `aabb_query`).
+- `cadr-hlr`: add `Surface::Torus` and `Surface::Nurbs` section slicing in `section.rs`.
+- `cadr-mesh`, `cadr-subd`: add workspace crates for half-edge mesh repair, Garland-Heckbert QEM decimation, watertight mesh Booleans, planar `mesh_to_brep`, Catmull-Clark subdivision, and watertight `subd_to_nurbs_solid`.
+
 ## [0.4.1] - 2026-12-06
 
 ### Added
@@ -53,7 +61,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `cadr-brep`: add exact planar and curved Boolean operations, fillets, and face evolution history.
 - `cadr-nurbs`, `cadr-constraints`, `cadr-hlr`: add Cox-de Boor NURBS, sparse Levenberg-Marquardt constraints, and analytic hidden-line removal.
 
-[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/ml-rust/cadr/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ml-rust/cadr/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/ml-rust/cadr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ml-rust/cadr/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/cadr/compare/v0.3.0...v0.3.1

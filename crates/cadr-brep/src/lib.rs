@@ -4,6 +4,7 @@ mod arena;
 mod boolean;
 mod error;
 mod fillet;
+mod generators;
 mod history;
 mod mass_props;
 mod sewing;
@@ -17,6 +18,11 @@ pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, S
 pub use boolean::{BooleanOp, boolean_solids};
 pub use error::BrepError;
 pub use fillet::{chamfer_edges, fillet_edges};
+pub use generators::{
+    ExtrudeConfig, HOLE_BOTTOM_ROLE, HOLE_CBORE_WALL_ROLE, HOLE_SEAT_ROLE, HOLE_TIP_ROLE,
+    HOLE_WALL_ROLE, HoleKind, HoleSpec, Profile2d, ProfileLoop2d, ProfileSegment2d, RevolveConfig,
+    extrude_profile, hole_feature, revolve_profile,
+};
 pub use history::{
     DisambiguationStage, EdgeEvolution, EdgeQuery, EdgeSignature, EntityKind, EvolutionHistory,
     EvolutionKind, FaceEvolution, FaceQuery, FaceSignature, LocalRole, OriginFeature,

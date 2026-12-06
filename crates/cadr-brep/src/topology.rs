@@ -947,7 +947,7 @@ impl BrepModel {
         Ok(solid_id)
     }
 
-    fn insert_face_with_coedges(
+    pub(crate) fn insert_face_with_coedges(
         &mut self,
         shell: ShellId,
         surface: Surface,
@@ -957,7 +957,7 @@ impl BrepModel {
         self.insert_face_with_iter(shell, surface, exact_plane, outer_coedges.iter().cloned())
     }
 
-    fn insert_planar_face(
+    pub(crate) fn insert_planar_face(
         &mut self,
         shell: ShellId,
         surface: Surface,
@@ -1431,7 +1431,7 @@ impl BrepModel {
             .point)
     }
 
-    fn vertex_exact_ref(&self, id: VertexId) -> Result<&[ExactRational; 3], BrepError> {
+    pub(crate) fn vertex_exact_ref(&self, id: VertexId) -> Result<&[ExactRational; 3], BrepError> {
         self.vertices
             .get(id)
             .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {id:?}")))?
@@ -2323,12 +2323,15 @@ impl BrepModel {
         } else {
             [0.0, 0.0, 0.0]
         };
-        Ok((
-            face.surface.kind(),
-            face.face_normal_at(0.0, 0.0),
-            centroid,
-            area,
-        ))
+        let mut normal = face.face_normal_at(0.0, 0.0);
+        if (!normal[0].is_finite() || !normal[1].is_finite() || !normal[2].is_finite())
+            && let Surface::Nurbs(ns) = &face.surface
+        {
+            let (u0, u1) = ns.domain_u();
+            let (v0, v1) = ns.domain_v();
+            normal = face.face_normal_at(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        }
+        Ok((face.surface.kind(), normal, centroid, area))
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "cadr-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Half-edge triangle mesh repair, quadric error metric decimation, exact mesh Booleans, and planar mesh-to-B-Rep conversion"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr-brep = { workspace = true }
+cadr-predicates = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

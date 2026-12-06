@@ -1,0 +1,17 @@
+[package]
+name = "cadr-subd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Catmull-Clark subdivision surfaces with semi-sharp creases, exact limit evaluation, and bicubic NURBS solid conversion"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr-brep = { workspace = true }
+cadr-nurbs = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

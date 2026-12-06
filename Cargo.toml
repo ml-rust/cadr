@@ -13,6 +13,7 @@ publish = true
 
 [workspace.dependencies]
 numr = { version = "1.0", default-features = false }
+rayon = "1.12"
 thiserror = "2.0"
 cadr-predicates = { path = "crates/cadr-predicates", version = "=0.4.1" }
 cadr-brep = { path = "crates/cadr-brep", version = "=0.4.1" }
@@ -63,7 +64,7 @@ test = false
 
 [features]
 default = ["rayon"]
-rayon = ["cadr-nurbs/rayon", "cadr-constraints/rayon"]
+rayon = ["cadr-brep/rayon", "cadr-nurbs/rayon", "cadr-constraints/rayon"]
 cuda = ["cadr-nurbs/cuda", "cadr-constraints/cuda"]
 wgpu = ["cadr-nurbs/wgpu", "cadr-constraints/wgpu"]
 

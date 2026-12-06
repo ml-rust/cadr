@@ -11,7 +11,12 @@ publish.workspace = true
 [dependencies]
 cadr-nurbs = { workspace = true, default-features = false }
 cadr-predicates = { workspace = true }
+rayon = { workspace = true, optional = true }
 thiserror = { workspace = true }
+
+[features]
+default = []
+rayon = ["dep:rayon"]
 
 [lints]
 workspace = true

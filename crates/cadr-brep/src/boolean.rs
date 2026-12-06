@@ -7,6 +7,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use cadr_predicates::{ExactInt, ExactPlane, ExactRational, intersect_line_plane_exact};
 
 use crate::arena::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
+use crate::bvh::TriangleBvh;
 use crate::error::BrepError;
 use crate::history::{
     EdgeEvolution, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature, TopoTag,
@@ -1973,8 +1974,6 @@ fn bboxes_overlap(
 struct TriPatch {
     p: [[f64; 3]; 3],
     uv: [[f64; 2]; 3],
-    bmin: [f64; 3],
-    bmax: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -1989,6 +1988,7 @@ struct CurvedInputFace {
     bbox_min: [f64; 3],
     bbox_max: [f64; 3],
     tris: Vec<TriPatch>,
+    tri_bvh: TriangleBvh,
     signature: FaceSignature,
 }
 
@@ -2028,56 +2028,85 @@ fn boolean_solids_curved(
     let mut trims_a: Vec<Vec<TrimCurveInput>> = vec![Vec::new(); faces_a.len()];
     let mut trims_b: Vec<Vec<TrimCurveInput>> = vec![Vec::new(); faces_b.len()];
 
+    let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
     for (ia, fa) in faces_a.iter().enumerate() {
         for (ib, fb) in faces_b.iter().enumerate() {
-            if !aabb_overlap3(fa.bbox_min, fa.bbox_max, fb.bbox_min, fb.bbox_max, 1e-4) {
-                continue;
+            if aabb_overlap3(fa.bbox_min, fa.bbox_max, fb.bbox_min, fb.bbox_max, 1e-4) {
+                candidate_pairs.push((ia, ib));
             }
-            let branches = intersect_surfaces_bounded(
-                &fa.surface,
-                Some(fa.ssi_dom),
-                &fb.surface,
-                Some(fb.ssi_dom),
-                1e-9,
-            )?;
+        }
+    }
 
-            for branch in branches {
-                match branch {
-                    SsiBranch::Point(_) => {}
-                    SsiBranch::Coincident => {
-                        collect_face_boundary_trims(model_b, fb.face_id, &mut trims_a[ia])?;
-                        collect_face_boundary_trims(model_a, fa.face_id, &mut trims_b[ib])?;
-                    }
-                    SsiBranch::Curve3d {
-                        curve,
-                        t_range,
-                        pcurve1,
-                        pcurve2,
-                    } => {
-                        let clipped_range = match t_range {
-                            Some(tr) if tr.0 < tr.1 && tr.0.is_finite() && tr.1.is_finite() => tr,
-                            _ => {
-                                let Some(tr) = clip_curve_to_aabbs(
-                                    &curve,
-                                    (fa.bbox_min, fa.bbox_max),
-                                    (fb.bbox_min, fb.bbox_max),
-                                ) else {
-                                    continue;
-                                };
-                                tr
-                            }
-                        };
-                        trims_a[ia].push(TrimCurveInput {
-                            curve3d: curve.clone(),
-                            t_range: clipped_range,
-                            pcurve_hint: pcurve1,
-                        });
-                        trims_b[ib].push(TrimCurveInput {
-                            curve3d: curve,
-                            t_range: clipped_range,
-                            pcurve_hint: pcurve2,
-                        });
-                    }
+    let pair_branches: BTreeMap<(usize, usize), Vec<SsiBranch>> = {
+        let eval_pair =
+            |&(ia, ib): &(usize, usize)| -> Result<((usize, usize), Vec<SsiBranch>), BrepError> {
+                let fa = &faces_a[ia];
+                let fb = &faces_b[ib];
+                let branches = intersect_surfaces_bounded(
+                    &fa.surface,
+                    Some(fa.ssi_dom),
+                    &fb.surface,
+                    Some(fb.ssi_dom),
+                    1e-9,
+                )?;
+                Ok(((ia, ib), branches))
+            };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            candidate_pairs
+                .par_iter()
+                .map(eval_pair)
+                .collect::<Result<BTreeMap<_, _>, BrepError>>()?
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            candidate_pairs
+                .iter()
+                .map(eval_pair)
+                .collect::<Result<BTreeMap<_, _>, BrepError>>()?
+        }
+    };
+
+    for ((ia, ib), branches) in pair_branches {
+        let fa = &faces_a[ia];
+        let fb = &faces_b[ib];
+        for branch in branches {
+            match branch {
+                SsiBranch::Point(_) => {}
+                SsiBranch::Coincident => {
+                    collect_face_boundary_trims(model_b, fb.face_id, &mut trims_a[ia])?;
+                    collect_face_boundary_trims(model_a, fa.face_id, &mut trims_b[ib])?;
+                }
+                SsiBranch::Curve3d {
+                    curve,
+                    t_range,
+                    pcurve1,
+                    pcurve2,
+                } => {
+                    let clipped_range = match t_range {
+                        Some(tr) if tr.0 < tr.1 && tr.0.is_finite() && tr.1.is_finite() => tr,
+                        _ => {
+                            let Some(tr) = clip_curve_to_aabbs(
+                                &curve,
+                                (fa.bbox_min, fa.bbox_max),
+                                (fb.bbox_min, fb.bbox_max),
+                            ) else {
+                                continue;
+                            };
+                            tr
+                        }
+                    };
+                    trims_a[ia].push(TrimCurveInput {
+                        curve3d: curve.clone(),
+                        t_range: clipped_range,
+                        pcurve_hint: pcurve1,
+                    });
+                    trims_b[ib].push(TrimCurveInput {
+                        curve3d: curve,
+                        t_range: clipped_range,
+                        pcurve_hint: pcurve2,
+                    });
                 }
             }
         }
@@ -2145,6 +2174,8 @@ fn extract_curved_solid_data(
             let (bbox_min, bbox_max) = compute_face_3d_bbox(model, face, &uv_loops, uv_dom)?;
             let ssi_dom = compute_ssi_domain(&face.surface, uv_dom, (bbox_min, bbox_max));
             let tris = build_ray_triangles(&face.surface, uv_dom)?;
+            let tri_verts: Vec<[[f64; 3]; 3]> = tris.iter().map(|t| t.p).collect();
+            let tri_bvh = TriangleBvh::build(&tri_verts);
             let (kind, normal, centroid, area) = model.face_centroid_and_area(fid)?;
 
             for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
@@ -2176,6 +2207,7 @@ fn extract_curved_solid_data(
                 bbox_min,
                 bbox_max,
                 tris,
+                tri_bvh,
                 signature: FaceSignature {
                     kind,
                     normal,
@@ -2350,19 +2382,7 @@ fn build_ray_triangles(
             for tri in [[i00, i10, i11], [i00, i11, i01]] {
                 let p = [pts[tri[0]], pts[tri[1]], pts[tri[2]]];
                 let uv = [uvs[tri[0]], uvs[tri[1]], uvs[tri[2]]];
-                let mut bmin = p[0];
-                let mut bmax = p[0];
-                for q in &p[1..] {
-                    for k in 0..3 {
-                        bmin[k] = bmin[k].min(q[k]);
-                        bmax[k] = bmax[k].max(q[k]);
-                    }
-                }
-                for k in 0..3 {
-                    bmin[k] -= 1e-5;
-                    bmax[k] += 1e-5;
-                }
-                tris.push(TriPatch { p, uv, bmin, bmax });
+                tris.push(TriPatch { p, uv });
             }
         }
     }
@@ -2884,13 +2904,13 @@ fn intersect_ray_subdiv_newton(
     let (per_u, per_v) = surface_periodicity(&face.surface);
     let mut hits: Vec<(f64, [f64; 2], [f64; 3])> = Vec::new();
 
-    for tri in &face.tris {
-        if !ray_hits_aabb3(origin, dir, tri.bmin, tri.bmax, 1e-4) {
-            continue;
-        }
-        let Some((t0, b1, b2)) = ray_tri_hit(origin, dir, &tri.p) else {
-            continue;
-        };
+    for hit in face
+        .tri_bvh
+        .ray_intersect_all(origin, dir, -1e-2, f64::INFINITY, 1e-3, 1e-4)
+    {
+        let tri = &face.tris[hit.triangle_index];
+        let t0 = hit.t;
+        let [b1, b2] = hit.barycentric;
         let b0 = 1.0 - b1 - b2;
         let u0 = b0 * tri.uv[0][0] + b1 * tri.uv[1][0] + b2 * tri.uv[2][0];
         let v0 = b0 * tri.uv[0][1] + b1 * tri.uv[1][1] + b2 * tri.uv[2][1];
@@ -2917,29 +2937,6 @@ fn intersect_ray_subdiv_newton(
     }
 
     Ok(SubdivRayHits::Hits(hits))
-}
-
-fn ray_tri_hit(origin: [f64; 3], dir: [f64; 3], tri: &[[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
-    let e1 = sub3(tri[1], tri[0]);
-    let e2 = sub3(tri[2], tri[0]);
-    let h = cross3(dir, e2);
-    let a = dot3(e1, h);
-    if a.abs() <= 1e-14 {
-        return None;
-    }
-    let f = 1.0 / a;
-    let s = sub3(origin, tri[0]);
-    let u = f * dot3(s, h);
-    if !(-1e-3..=1.0 + 1e-3).contains(&u) {
-        return None;
-    }
-    let q = cross3(s, e1);
-    let v = f * dot3(dir, q);
-    if v < -1e-3 || u + v > 1.0 + 1e-3 {
-        return None;
-    }
-    let t = f * dot3(e2, q);
-    if t >= -1e-2 { Some((t, u, v)) } else { None }
 }
 
 enum PolishHit {

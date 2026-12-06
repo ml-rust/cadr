@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use cadr_brep::{
-    BrepError, BrepModel, Curve, EdgeId, Face, FaceId, LoopId, PlaneCylinderIntersection,
-    PlanePlaneIntersection, PlaneSphereIntersection, SolidId, Surface, intersect_plane_cylinder,
-    intersect_plane_plane, intersect_plane_sphere,
+    BrepError, BrepModel, Curve, Curve2d, EdgeId, Face, FaceId, LoopId, ParameterDomain2d,
+    PlaneCylinderIntersection, PlanePlaneIntersection, PlaneSphereIntersection, SolidId, SsiBranch,
+    Surface, intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere,
+    intersect_surfaces_bounded, unwrap_periodic_uv_sequence,
 };
 use cadr_predicates::{Orientation, orient2d};
 
@@ -148,9 +149,7 @@ fn slice_face(
         }
         Surface::Cone { .. } => slice_cone_face(model, face_id, face, plane, chord_tol, out),
         Surface::Torus { .. } | Surface::Nurbs(_) => {
-            Err(HlrError::Brep(BrepError::UnsupportedSurface(
-                "analytic plane-torus or plane-NURBS section slicing is not supported".to_string(),
-            )))
+            slice_ssi_face(model, face_id, face, plane, plane_surf, chord_tol, out)
         }
     }
 }
@@ -990,6 +989,372 @@ fn intersect_periodic_interval(ua: f64, ub: f64, dom_min: f64, dom_max: f64) -> 
     res
 }
 
+fn slice_ssi_face(
+    model: &BrepModel,
+    face_id: FaceId,
+    face: &Face,
+    plane: &SectionPlane,
+    plane_surf: &Surface,
+    chord_tol: f64,
+    out: &mut Vec<RawCutSegment>,
+) -> Result<(), HlrError> {
+    let face_dom = match &face.surface {
+        Surface::Torus { .. } => ((0.0, TAU), (0.0, TAU)),
+        Surface::Nurbs(ns) => (ns.domain_u(), ns.domain_v()),
+        _ => return Ok(()),
+    };
+
+    // Sample the face domain to compute a tight 3D bounding box and reject non-straddling faces.
+    let (u0, u1) = face_dom.0;
+    let (v0, v1) = face_dom.1;
+    let n_samp = 16usize;
+    let mut min_dist = f64::INFINITY;
+    let mut max_dist = f64::NEG_INFINITY;
+    let mut pu_min = f64::INFINITY;
+    let mut pu_max = f64::NEG_INFINITY;
+    let mut pv_min = f64::INFINITY;
+    let mut pv_max = f64::NEG_INFINITY;
+
+    for i in 0..=n_samp {
+        let u = u0 + (u1 - u0) * (i as f64 / n_samp as f64);
+        for j in 0..=n_samp {
+            let v = v0 + (v1 - v0) * (j as f64 / n_samp as f64);
+            let p = face.surface.try_eval(u, v)?;
+            let d = plane.signed_distance(p);
+            min_dist = min_dist.min(d);
+            max_dist = max_dist.max(d);
+            let (pu, pv) = plane_surf.uv_project(p)?;
+            pu_min = pu_min.min(pu);
+            pu_max = pu_max.max(pu);
+            pv_min = pv_min.min(pv);
+            pv_max = pv_max.max(pv);
+        }
+    }
+
+    // Also include boundary loop samples so NURBS control-hull curvature cannot clip tightly.
+    let mut boundary_pts = Vec::new();
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        for_each_loop_sample_3d(model, lid, chord_tol.max(1e-2), |pt, _| {
+            boundary_pts.push(pt);
+        })?;
+    }
+    for &p in &boundary_pts {
+        let d = plane.signed_distance(p);
+        min_dist = min_dist.min(d);
+        max_dist = max_dist.max(d);
+        let (pu, pv) = plane_surf.uv_project(p)?;
+        pu_min = pu_min.min(pu);
+        pu_max = pu_max.max(pu);
+        pv_min = pv_min.min(pv);
+        pv_max = pv_max.max(pv);
+    }
+
+    let span_u = (pu_max - pu_min).max(1e-3);
+    let span_v = (pv_max - pv_min).max(1e-3);
+    let scale = span_u.max(span_v).max(1.0);
+    let straddle_pad = 0.05 * scale + 1e-4;
+    if min_dist > straddle_pad || max_dist < -straddle_pad {
+        return Ok(());
+    }
+
+    let pad_u = 0.1 * span_u + 1e-2;
+    let pad_v = 0.1 * span_v + 1e-2;
+    let plane_dom: ParameterDomain2d = (
+        (pu_min - pad_u, pu_max + pad_u),
+        (pv_min - pad_v, pv_max + pad_v),
+    );
+
+    let ssi_tol = (chord_tol * 0.05).clamp(1e-9, 1e-7);
+    let branches = intersect_surfaces_bounded(
+        plane_surf,
+        Some(plane_dom),
+        &face.surface,
+        Some(face_dom),
+        ssi_tol,
+    )?;
+
+    if branches.is_empty() {
+        return Ok(());
+    }
+
+    let trim_loops = extract_ssi_face_uv_trim(model, face, chord_tol.max(1e-3))?;
+
+    for branch in branches {
+        let SsiBranch::Curve3d {
+            curve,
+            t_range,
+            pcurve2,
+            ..
+        } = branch
+        else {
+            continue;
+        };
+
+        let (t0, t1) = match t_range {
+            Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (a, b),
+            _ => match &curve {
+                Curve::Nurbs(nc) => nc.domain(),
+                Curve::Circle { .. } | Curve::Ellipse { .. } => (0.0, TAU),
+                Curve::Line { .. } => continue,
+            },
+        };
+
+        let params = sample_ssi_curve_params(&curve, t0, t1, chord_tol)?;
+        for pair in params.windows(2) {
+            let ta = pair[0];
+            let tb = pair[1];
+            let pa = curve.try_eval(ta)?;
+            let pb = curve.try_eval(tb)?;
+            if norm_sq3(sub3(pb, pa)) <= 1e-24 {
+                continue;
+            }
+            let tm = 0.5 * (ta + tb);
+            let mid = curve.try_eval(tm)?;
+            let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), tm, mid)?;
+
+            if let Some((ref outer_uv, ref inner_uvs)) = trim_loops
+                && !uv_inside_ssi_face(uv, &face.surface, outer_uv, inner_uvs)?
+            {
+                continue;
+            }
+
+            push_oriented_ssi_segment(face_id, face, plane, pa, pb, uv, out);
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_ssi_uv(
+    surface: &Surface,
+    pcurve: Option<&Curve2d>,
+    t: f64,
+    pt3: [f64; 3],
+) -> Result<[f64; 2], HlrError> {
+    if let Some(pc) = pcurve
+        && let Ok(uv) = pc.eval(t)
+        && let Ok(ps) = surface.try_eval(uv[0], uv[1])
+        && norm3(sub3(ps, pt3)) <= 1e-4
+    {
+        return Ok(uv);
+    }
+    let (u, v) = surface.uv_project(pt3)?;
+    Ok([u, v])
+}
+
+fn sample_ssi_curve_params(
+    curve: &Curve,
+    t0: f64,
+    t1: f64,
+    chord_tol: f64,
+) -> Result<Vec<f64>, HlrError> {
+    let mut seeds = Vec::new();
+    let eps = 1e-12 * (t1 - t0).max(1.0);
+    seeds.push(t0);
+    if let Curve::Nurbs(nc) = curve {
+        for &k in nc.knots() {
+            if k > t0 + eps
+                && k < t1 - eps
+                && seeds.last().is_none_or(|&prev| (k - prev).abs() > eps)
+            {
+                seeds.push(k);
+            }
+        }
+    }
+    seeds.push(t1);
+
+    let min_segs = 32usize;
+    if seeds.len().saturating_sub(1) < min_segs {
+        for k in 1..min_segs {
+            let t = t0 + (t1 - t0) * (k as f64 / min_segs as f64);
+            if seeds.iter().all(|&s| (s - t).abs() > eps) {
+                seeds.push(t);
+            }
+        }
+        seeds.sort_by(f64::total_cmp);
+    }
+
+    let mut out = Vec::with_capacity(seeds.len() * 2);
+    for pair in seeds.windows(2) {
+        out.push(pair[0]);
+        subdivide_ssi_span(curve, pair[0], pair[1], chord_tol, 0, &mut out)?;
+    }
+    if let Some(&last) = seeds.last() {
+        out.push(last);
+    }
+    Ok(out)
+}
+
+fn subdivide_ssi_span(
+    curve: &Curve,
+    ta: f64,
+    tb: f64,
+    chord_tol: f64,
+    depth: usize,
+    out: &mut Vec<f64>,
+) -> Result<(), HlrError> {
+    if depth >= 12 || tb - ta <= 1e-11 * (ta.abs() + tb.abs() + 1.0) {
+        return Ok(());
+    }
+    let pa = curve.try_eval(ta)?;
+    let pb = curve.try_eval(tb)?;
+    let tm = 0.5 * (ta + tb);
+    let pm = curve.try_eval(tm)?;
+    let ab = sub3(pb, pa);
+    let len_sq = norm_sq3(ab);
+    let dev = if len_sq <= 1e-24 {
+        norm3(sub3(pm, pa))
+    } else {
+        let frac = (dot3(sub3(pm, pa), ab) / len_sq).clamp(0.0, 1.0);
+        norm3(sub3(pm, lerp3(pa, pb, frac)))
+    };
+    if dev > chord_tol {
+        subdivide_ssi_span(curve, ta, tm, chord_tol, depth + 1, out)?;
+        out.push(tm);
+        subdivide_ssi_span(curve, tm, tb, chord_tol, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+type UvTrimLoops = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
+
+fn extract_ssi_face_uv_trim(
+    model: &BrepModel,
+    face: &Face,
+    sample_tol: f64,
+) -> Result<Option<UvTrimLoops>, HlrError> {
+    // Full periodic torus without inner holes covers the entire [0, TAU]^2 parameter domain.
+    if matches!(face.surface, Surface::Torus { .. }) && face.inner_loops.is_empty() {
+        let ces = model.loop_coedges(face.outer_loop)?;
+        let mut edge_counts = std::collections::BTreeMap::new();
+        for ce_id in &ces {
+            let ce = model
+                .coedges
+                .get(*ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            *edge_counts.entry(ce.edge).or_insert(0usize) += 1;
+        }
+        if !edge_counts.is_empty() && edge_counts.values().all(|&c| c >= 2) {
+            return Ok(None);
+        }
+    }
+
+    let extract_loop = |loop_id: LoopId| -> Result<Vec<[f64; 2]>, HlrError> {
+        let mut pts3 = Vec::new();
+        for_each_loop_sample_3d(model, loop_id, sample_tol, |pt, _| pts3.push(pt))?;
+        let mut uvs = Vec::with_capacity(pts3.len());
+        for pt in pts3 {
+            let (u, v) = face.surface.uv_project(pt)?;
+            uvs.push([u, v]);
+        }
+        unwrap_periodic_uv_sequence(&face.surface, &mut uvs);
+        Ok(uvs)
+    };
+
+    let outer = extract_loop(face.outer_loop)?;
+    if outer.len() < 3 || signed_twice_area_2d(&outer).abs() <= 1e-10 {
+        return Ok(None);
+    }
+
+    let mut inners = Vec::with_capacity(face.inner_loops.len());
+    for &in_lid in &face.inner_loops {
+        let inner = extract_loop(in_lid)?;
+        if inner.len() >= 3 && signed_twice_area_2d(&inner).abs() > 1e-10 {
+            inners.push(inner);
+        }
+    }
+
+    Ok(Some((outer, inners)))
+}
+
+fn uv_inside_ssi_face(
+    uv: [f64; 2],
+    surface: &Surface,
+    outer: &[[f64; 2]],
+    inners: &[Vec<[f64; 2]>],
+) -> Result<bool, HlrError> {
+    let candidates: Vec<[f64; 2]> = if matches!(surface, Surface::Torus { .. }) {
+        let mut c = Vec::with_capacity(9);
+        for ku in -1..=1 {
+            for kv in -1..=1 {
+                c.push([uv[0] + (ku as f64) * TAU, uv[1] + (kv as f64) * TAU]);
+            }
+        }
+        c
+    } else {
+        vec![uv]
+    };
+
+    for cand in candidates {
+        if point_inside_or_on_ring_2d(cand, outer, 1e-6)? {
+            let mut in_hole = false;
+            for hole in inners {
+                if point_strictly_inside_ring_2d(cand, hole)? {
+                    in_hole = true;
+                    break;
+                }
+            }
+            if !in_hole {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn point_inside_or_on_ring_2d(pt: [f64; 2], ring: &[[f64; 2]], tol: f64) -> Result<bool, HlrError> {
+    let n = ring.len();
+    if n < 3 {
+        return Ok(false);
+    }
+    let mut winding = 0_isize;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let len_sq = ab[0] * ab[0] + ab[1] * ab[1];
+        if len_sq > 0.0 {
+            let t = (((pt[0] - a[0]) * ab[0] + (pt[1] - a[1]) * ab[1]) / len_sq).clamp(0.0, 1.0);
+            let dx = pt[0] - (a[0] + t * ab[0]);
+            let dy = pt[1] - (a[1] + t * ab[1]);
+            if dx.hypot(dy) <= tol {
+                return Ok(true);
+            }
+        }
+        winding += winding_step(a, b, pt)?;
+    }
+    Ok(winding != 0)
+}
+
+fn push_oriented_ssi_segment(
+    face_id: FaceId,
+    face: &Face,
+    plane: &SectionPlane,
+    a3: [f64; 3],
+    b3: [f64; 3],
+    uv_mid: [f64; 2],
+    out: &mut Vec<RawCutSegment>,
+) {
+    if norm_sq3(sub3(b3, a3)) <= 1e-24 {
+        return;
+    }
+    let n_face = face.face_normal_at(uv_mid[0], uv_mid[1]);
+    let desired = cross3(n_face, plane.normal);
+    let (sa3, sb3) = if dot3(sub3(b3, a3), desired) >= 0.0 {
+        (a3, b3)
+    } else {
+        (b3, a3)
+    };
+    out.push(RawCutSegment {
+        face: face_id,
+        edge: None,
+        a3: sa3,
+        b3: sb3,
+        a2: plane.uv_2d(sa3),
+        b2: plane.uv_2d(sb3),
+    });
+}
+
 fn push_oriented_quadric_segment(
     face_id: FaceId,
     face: &Face,
@@ -1562,6 +1927,128 @@ mod tests {
             }
         }
         assert!(norm3(sub3(hyper_sec.loops[0].world_points[0], apex)) > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn torus_meridional_and_equatorial_sections_match_exact_analytical_area() -> Result<(), HlrError>
+    {
+        use std::f64::consts::PI;
+
+        use cadr_brep::make_torus;
+
+        let major_r = 3.0_f64;
+        let minor_r = 1.0_f64;
+        let (model, torus) = make_torus(major_r, minor_r)?;
+
+        // Meridional cut (y = 0) yields two disjoint circles of radius r, total area 2 * pi * r^2.
+        let meridional = SectionPlane::vertical([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
+        let merid_sec = slice_solid(&model, torus, &meridional, 5e-6)?;
+        assert_eq!(merid_sec.loops.len(), 2);
+        let mut merid_area = 0.0;
+        for lp in &merid_sec.loops {
+            assert!(lp.is_outer);
+            assert!(lp.plane_points.len() >= 16);
+            merid_area += 0.5 * signed_twice_area_2d(&lp.plane_points);
+            for &p in &lp.world_points {
+                assert!(meridional.signed_distance(p).abs() < 1e-8);
+                let rho = p[0].hypot(p[1]);
+                let tube_r = (rho - major_r).hypot(p[2]);
+                assert!(
+                    (tube_r - minor_r).abs() < 1e-6,
+                    "torus point off surface: tube_r={tube_r}, expected={minor_r}"
+                );
+            }
+        }
+        let expected_merid = 2.0 * PI * minor_r * minor_r;
+        let merid_rel_err = (merid_area - expected_merid).abs() / expected_merid;
+        assert!(
+            merid_rel_err < 1e-5,
+            "meridional torus area rel_err={merid_rel_err} (got {merid_area}, expected {expected_merid})"
+        );
+
+        // Equatorial cut (z = 0) yields two concentric circles (R + r outer, R - r inner).
+        let equatorial = SectionPlane::horizontal(0.0)?;
+        let eq_sec = slice_solid(&model, torus, &equatorial, 5e-6)?;
+        assert_eq!(eq_sec.loops.len(), 2);
+        assert_eq!(eq_sec.loops.iter().filter(|l| l.is_outer).count(), 1);
+        assert_eq!(eq_sec.loops.iter().filter(|l| !l.is_outer).count(), 1);
+        let eq_area: f64 = eq_sec
+            .loops
+            .iter()
+            .map(|l| 0.5 * signed_twice_area_2d(&l.plane_points))
+            .sum();
+        let expected_eq = 4.0 * PI * major_r * minor_r;
+        let eq_rel_err = (eq_area - expected_eq).abs() / expected_eq;
+        assert!(
+            eq_rel_err < 1e-5,
+            "equatorial torus area rel_err={eq_rel_err} (got {eq_area}, expected {expected_eq})"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_loft_horizontal_section_produces_closed_loop_with_exact_area() -> Result<(), HlrError>
+    {
+        use std::f64::consts::PI;
+
+        use cadr_brep::{EndCondition, NurbsLoftSpec, loft_nurbs_solid};
+        use cadr_nurbs::NurbsCurve;
+
+        let sec0 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let sec1 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 1.5],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.5,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let sec2 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 3.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            1.5,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let mut model = BrepModel::new();
+        let (loft_solid, _) = loft_nurbs_solid(
+            &mut model,
+            &NurbsLoftSpec {
+                sections: vec![sec0, sec1, sec2],
+                start_condition: EndCondition::Free,
+                end_condition: EndCondition::Free,
+                guides: Vec::new(),
+            },
+        )?;
+
+        let plane = SectionPlane::horizontal(1.5)?;
+        let res = slice_solid(&model, loft_solid, &plane, 5e-6)?;
+        assert_eq!(res.loops.len(), 1);
+        let lp = &res.loops[0];
+        assert!(lp.is_outer);
+        assert!(lp.plane_points.len() >= 16);
+
+        let area = 0.5 * signed_twice_area_2d(&lp.plane_points);
+        let expected = PI * 2.5 * 2.5;
+        let rel_err = (area - expected).abs() / expected;
+        assert!(
+            rel_err < 1e-5,
+            "NURBS loft section area rel_err={rel_err} (got {area}, expected {expected})"
+        );
         Ok(())
     }
 }

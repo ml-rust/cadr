@@ -1,6 +1,6 @@
 //! Non-manifold Radial-Edge B-Rep topology, primitive builders, and manifold/Euler checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_predicates::{ExactPlane, ExactRational};
@@ -897,7 +897,7 @@ impl BrepModel {
         }
 
         let mut pts_rat: Vec<[ExactRational; 2]> = Vec::with_capacity(profile.len());
-        let mut seen = HashSet::with_capacity(profile.len());
+        let mut seen = BTreeSet::new();
         for &[x, y] in profile {
             let rx = ExactRational::from_f64(x)?;
             let ry = ExactRational::from_f64(y)?;

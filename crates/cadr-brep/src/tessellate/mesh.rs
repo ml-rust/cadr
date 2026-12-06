@@ -306,19 +306,55 @@ pub fn tessellate_solid(
     }
 
     // 3. Face pass: watertight planar and curved tessellation sharing edge_chains.
-    let mut out = MeshBuffers::default();
-    let mut ctx = TessContext {
-        model,
-        config: &config,
-        edge_chains: &edge_chains,
-        edge_params: &edge_params,
-        welded_positions: &mut welded_positions,
-        out: &mut out,
+    //    Per-face tessellation runs independently into a deterministic BTreeMap<FaceId, FaceTessellation>,
+    //    followed by sequential BTreeMap-ordered vertex welding & index assembly for bit-identical output.
+    let base_welded_len = welded_positions.len();
+    let all_face_loops: Vec<&CheckedFaceLoops> = checked
+        .shell_faces
+        .iter()
+        .flat_map(|sf| sf.iter())
+        .collect();
+
+    let face_results: BTreeMap<FaceId, FaceTessellation> = {
+        let ctx = TessContext {
+            model,
+            config: &config,
+            edge_chains: &edge_chains,
+            edge_params: &edge_params,
+            welded_positions: &welded_positions,
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            all_face_loops
+                .par_iter()
+                .map(|fl| tessellate_face(&ctx, fl).map(|ft| (fl.face_id, ft)))
+                .collect::<Result<BTreeMap<FaceId, FaceTessellation>, BrepError>>()?
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            all_face_loops
+                .iter()
+                .map(|fl| tessellate_face(&ctx, fl).map(|ft| (fl.face_id, ft)))
+                .collect::<Result<BTreeMap<FaceId, FaceTessellation>, BrepError>>()?
+        }
     };
 
-    for shell_faces in &checked.shell_faces {
-        for fl in shell_faces {
-            tessellate_face(&mut ctx, fl)?;
+    let mut out = MeshBuffers::default();
+    for (face_id, ft) in face_results {
+        let steiner_offset = welded_positions.len();
+        welded_positions.extend_from_slice(&ft.local_positions);
+        let remap = |idx: usize| {
+            if idx < base_welded_len {
+                idx
+            } else {
+                steiner_offset + (idx - base_welded_len)
+            }
+        };
+        for ([ia, ib, ic], nrm) in ft.welded_triangles.into_iter().zip(ft.face_normals) {
+            out.welded_triangles.push([remap(ia), remap(ib), remap(ic)]);
+            out.face_normals.push(nrm);
+            out.triangle_faces.push(face_id);
         }
     }
 
@@ -339,13 +375,19 @@ struct MeshBuffers {
     triangle_faces: Vec<FaceId>,
 }
 
+#[derive(Default)]
+struct FaceTessellation {
+    local_positions: Vec<[f64; 3]>,
+    welded_triangles: Vec<[usize; 3]>,
+    face_normals: Vec<[[f64; 3]; 3]>,
+}
+
 struct TessContext<'a> {
     model: &'a BrepModel,
     config: &'a TessellationConfig,
     edge_chains: &'a BTreeMap<EdgeId, Vec<usize>>,
     edge_params: &'a BTreeMap<EdgeId, Vec<f64>>,
-    welded_positions: &'a mut Vec<[f64; 3]>,
-    out: &'a mut MeshBuffers,
+    welded_positions: &'a [[f64; 3]],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -719,7 +761,10 @@ fn face_sample_interior_hint(model: &BrepModel, face: &Face) -> Result<[f64; 2],
     }
 }
 
-fn tessellate_face(ctx: &mut TessContext<'_>, fl: &CheckedFaceLoops) -> Result<(), BrepError> {
+fn tessellate_face(
+    ctx: &TessContext<'_>,
+    fl: &CheckedFaceLoops,
+) -> Result<FaceTessellation, BrepError> {
     let face = ctx
         .model
         .faces
@@ -731,7 +776,7 @@ fn tessellate_face(ctx: &mut TessContext<'_>, fl: &CheckedFaceLoops) -> Result<(
         | Surface::Cone { .. }
         | Surface::Sphere { .. }
         | Surface::Torus { .. }
-        | Surface::Nurbs(_) => tessellate_curved_face(ctx, fl.face_id, face, fl),
+        | Surface::Nurbs(_) => tessellate_curved_face(ctx, face, fl),
     }
 }
 
@@ -777,11 +822,11 @@ fn assemble_planar_loop_indices(
 }
 
 fn tessellate_planar_face(
-    ctx: &mut TessContext<'_>,
+    ctx: &TessContext<'_>,
     face_id: FaceId,
     face: &Face,
     fl: &CheckedFaceLoops,
-) -> Result<(), BrepError> {
+) -> Result<FaceTessellation, BrepError> {
     let Surface::Plane {
         origin,
         u_axis,
@@ -815,6 +860,8 @@ fn tessellate_planar_face(
         [dot3(d, u_axis), dot3(d, v_axis)]
     };
 
+    let mut face_out = FaceTessellation::default();
+
     // Fast path for 4-vertex simple planar quads (convex or single-reflex concave).
     if inner_welded_list.is_empty() && outer_welded.len() == 4 {
         let q = [
@@ -825,9 +872,9 @@ fn tessellate_planar_face(
         ];
         if let Some(tris) = try_triangulate_simple_quad(&outer_welded, &q, ctx.welded_positions)? {
             for [a, b, c] in tris {
-                emit_planar_tri(ctx, face_id, face_normal, [a, b, c]);
+                emit_planar_tri(ctx, &mut face_out, face_normal, [a, b, c]);
             }
-            return Ok(());
+            return Ok(face_out);
         }
     }
 
@@ -857,9 +904,9 @@ fn tessellate_planar_face(
         let wa = local_to_welded[a];
         let wb = local_to_welded[b];
         let wc = local_to_welded[c];
-        emit_planar_tri(ctx, face_id, face_normal, [wa, wb, wc]);
+        emit_planar_tri(ctx, &mut face_out, face_normal, [wa, wb, wc]);
     }
-    Ok(())
+    Ok(face_out)
 }
 
 fn try_triangulate_simple_quad(
@@ -907,8 +954,8 @@ fn try_triangulate_simple_quad(
 }
 
 fn emit_planar_tri(
-    ctx: &mut TessContext<'_>,
-    face_id: FaceId,
+    ctx: &TessContext<'_>,
+    face_out: &mut FaceTessellation,
     face_normal: [f64; 3],
     tri: [usize; 3],
 ) {
@@ -923,17 +970,15 @@ fn emit_planar_tri(
     if dot3(tri_cross, face_normal) < 0.0 {
         std::mem::swap(&mut ib, &mut ic);
     }
-    ctx.out.welded_triangles.push([ia, ib, ic]);
-    ctx.out.face_normals.push([face_normal; 3]);
-    ctx.out.triangle_faces.push(face_id);
+    face_out.welded_triangles.push([ia, ib, ic]);
+    face_out.face_normals.push([face_normal; 3]);
 }
 
 fn tessellate_curved_face(
-    ctx: &mut TessContext<'_>,
-    face_id: FaceId,
+    ctx: &TessContext<'_>,
     face: &Face,
     fl: &CheckedFaceLoops,
-) -> Result<(), BrepError> {
+) -> Result<FaceTessellation, BrepError> {
     let mut boundary = extract_curved_uv_boundary(ctx, face, fl)?;
     let (u_dom, v_dom) = uv_nodes_bounds(&boundary.outer)?;
 
@@ -992,7 +1037,9 @@ fn tessellate_curved_face(
 
     let cdt_tris = triangulate_2d_cdt(&uv_pts, &outer_local, &hole_locals, &steiner_local)?;
 
-    // Lazily intern surviving interior Steiner points so zero unused vertices enter the mesh.
+    // Lazily intern surviving interior Steiner points into local face storage.
+    let base_len = ctx.welded_positions.len();
+    let mut face_out = FaceTessellation::default();
     let mut steiner_welded: BTreeMap<usize, usize> = BTreeMap::new();
     let mut corner_welded = [0usize; 3];
 
@@ -1013,8 +1060,8 @@ fn tessellate_curved_face(
                 } else {
                     let uv = uv_pts[loc];
                     let p3 = face.surface.try_eval(uv[0], uv[1])?;
-                    let new_wi = ctx.welded_positions.len();
-                    ctx.welded_positions.push(p3);
+                    let new_wi = base_len + face_out.local_positions.len();
+                    face_out.local_positions.push(p3);
                     steiner_welded.insert(loc, new_wi);
                     *slot = new_wi;
                 }
@@ -1037,9 +1084,16 @@ fn tessellate_curved_face(
         ];
         let n_ref = outward_normal_with_probe(face, uv_centroid, uv_centroid)?;
 
-        let pa = ctx.welded_positions[wa];
-        let pb = ctx.welded_positions[wb];
-        let pc = ctx.welded_positions[wc];
+        let pos_of = |idx: usize| {
+            if idx < base_len {
+                ctx.welded_positions[idx]
+            } else {
+                face_out.local_positions[idx - base_len]
+            }
+        };
+        let pa = pos_of(wa);
+        let pb = pos_of(wb);
+        let pc = pos_of(wc);
         let tri_cross = cross3(sub3(pb, pa), sub3(pc, pa));
         if dot3(tri_cross, n_ref) < 0.0 {
             std::mem::swap(&mut wb, &mut wc);
@@ -1050,12 +1104,11 @@ fn tessellate_curved_face(
         let nb = outward_normal_with_probe(face, uvb, uv_centroid)?;
         let nc = outward_normal_with_probe(face, uvc, uv_centroid)?;
 
-        ctx.out.welded_triangles.push([wa, wb, wc]);
-        ctx.out.face_normals.push([na, nb, nc]);
-        ctx.out.triangle_faces.push(face_id);
+        face_out.welded_triangles.push([wa, wb, wc]);
+        face_out.face_normals.push([na, nb, nc]);
     }
 
-    Ok(())
+    Ok(face_out)
 }
 
 fn extract_curved_uv_boundary(
@@ -2288,6 +2341,75 @@ mod tests {
             tessellate_solid(&model, stale, TessellationLod::Drag),
             Err(BrepError::InvalidEntityId(_))
         ));
+        Ok(())
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parallel_tessellation_bit_identical_single_vs_multi_thread() -> Result<(), BrepError> {
+        use crate::fillet::fillet_edges;
+
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([0.0, 0.0, 0.0], [4.0, 3.0, 2.5])?;
+
+        // Collect 3 orthogonal edges meeting at the origin corner to create cylindrical fillets
+        // plus a spherical corner blend and trimmed planar faces.
+        let origin_v = model
+            .vertices
+            .iter()
+            .find(|(_, v)| {
+                v.point[0].abs() < 1e-9 && v.point[1].abs() < 1e-9 && v.point[2].abs() < 1e-9
+            })
+            .map(|(vid, _)| vid)
+            .ok_or_else(|| BrepError::DegenerateTopology("missing origin vertex".to_string()))?;
+        let target_edges: Vec<EdgeId> = model
+            .edges
+            .iter()
+            .filter(|(_, e)| e.start == origin_v || e.end == origin_v)
+            .map(|(eid, _)| eid)
+            .collect();
+        assert_eq!(target_edges.len(), 3);
+
+        let (filleted_solid, _) = fillet_edges(&mut model, box_s, &target_edges, 0.4)?;
+
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(|e| BrepError::DegenerateTopology(format!("thread pool error: {e}")))?;
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .map_err(|e| BrepError::DegenerateTopology(format!("thread pool error: {e}")))?;
+
+        let mesh_1 =
+            pool_1.install(|| tessellate_solid(&model, filleted_solid, TessellationLod::Fine))?;
+        let mesh_4 =
+            pool_4.install(|| tessellate_solid(&model, filleted_solid, TessellationLod::Fine))?;
+
+        assert_eq!(mesh_1.welded_positions.len(), mesh_4.welded_positions.len());
+        for (a, b) in mesh_1
+            .welded_positions
+            .iter()
+            .zip(mesh_4.welded_positions.iter())
+        {
+            assert_eq!(
+                [a[0].to_bits(), a[1].to_bits(), a[2].to_bits()],
+                [b[0].to_bits(), b[1].to_bits(), b[2].to_bits()]
+            );
+        }
+        assert_eq!(mesh_1.face_normals.len(), mesh_4.face_normals.len());
+        for (na, nb) in mesh_1.face_normals.iter().zip(mesh_4.face_normals.iter()) {
+            for (va, vb) in na.iter().zip(nb.iter()) {
+                assert_eq!(
+                    [va[0].to_bits(), va[1].to_bits(), va[2].to_bits()],
+                    [vb[0].to_bits(), vb[1].to_bits(), vb[2].to_bits()]
+                );
+            }
+        }
+        assert_eq!(mesh_1.welded_triangles, mesh_4.welded_triangles);
+        assert_eq!(mesh_1.triangle_faces, mesh_4.triangle_faces);
+        assert_eq!(mesh_1.edges, mesh_4.edges);
+        assert_eq!(mesh_1.vertices, mesh_4.vertices);
         Ok(())
     }
 }

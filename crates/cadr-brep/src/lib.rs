@@ -2,6 +2,7 @@
 
 mod arena;
 mod boolean;
+mod bvh;
 mod error;
 mod fillet;
 mod generators;
@@ -20,6 +21,7 @@ mod trim;
 
 pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 pub use boolean::{BooleanOp, boolean_solids};
+pub use bvh::{BvhAabb, BvhClosestPoint, BvhTriangleHit, TriangleBvh};
 pub use error::BrepError;
 pub use fillet::{RadiusLaw, chamfer_edges, fillet_edges, fillet_edges_variable};
 pub use generators::{

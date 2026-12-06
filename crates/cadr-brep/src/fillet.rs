@@ -4137,26 +4137,19 @@ fn compute_variable_fillet_data(
     }
 
     let n_u = 33usize;
-    let mut u_params = Vec::with_capacity(n_u);
-    let mut arcs = Vec::with_capacity(n_u);
-    let mut stations = Vec::with_capacity(n_u);
-    let mut prev_uv: Option<[f64; 4]> = None;
+    let solve_station =
+        |k: usize| -> Result<(f64, NurbsCurve, RollingBallStation, [f64; 4]), BrepError> {
+            let s = if k + 1 == n_u {
+                1.0
+            } else {
+                (k as f64) / ((n_u - 1) as f64)
+            };
+            let tau = tau0 + s * (tau1 - tau0);
+            let r_k = law.evaluate(s)?;
+            let p_e = edge.curve.try_eval(tau)?;
+            let raw_t = edge.curve.tangent(tau)?;
+            let t_e = if tau1 >= tau0 { raw_t } else { neg3(raw_t) };
 
-    for k in 0..n_u {
-        let s = if k + 1 == n_u {
-            1.0
-        } else {
-            (k as f64) / ((n_u - 1) as f64)
-        };
-        let tau = tau0 + s * (tau1 - tau0);
-        let r_k = law.evaluate(s)?;
-        let p_e = edge.curve.try_eval(tau)?;
-        let raw_t = edge.curve.tangent(tau)?;
-        let t_e = if tau1 >= tau0 { raw_t } else { neg3(raw_t) };
-
-        let init_uv = if let Some(prev) = prev_uv {
-            prev
-        } else {
             let (u1_0, v1_0) = s1.uv_project(p_e)?;
             let (u2_0, v2_0) = s2.uv_project(p_e)?;
             let n1 = f1.face_normal_at(u1_0, v1_0);
@@ -4173,27 +4166,93 @@ fn compute_variable_fillet_data(
             let d_est = r_k * tan_half;
             let (iu1, iv1) = s1.uv_project(add3(p_e, scale3(m1, d_est)))?;
             let (iu2, iv2) = s2.uv_project(add3(p_e, scale3(m2, d_est)))?;
-            [iu1, iv1, iu2, iv2]
+            let init_uv = [iu1, iv1, iu2, iv2];
+
+            let (solved_uv, c_pt, q1, q2) =
+                solve_rolling_ball_station(s1, tg.s1_sign, s2, tg.s2_sign, p_e, t_e, r_k, init_uv)?;
+
+            let d1_dir = normalize3(sub3(q1, c_pt), "var arc d1")?;
+            let d2_dir = normalize3(sub3(q2, c_pt), "var arc d2")?;
+            let arc_n = normalize3(cross3(d1_dir, d2_dir), "var arc n")?;
+            let y_dir = cross3(arc_n, d1_dir);
+            let sweep = dot3(d1_dir, d2_dir).clamp(-1.0, 1.0).acos();
+            let arc_k = circle_arc_2span(c_pt, d1_dir, y_dir, r_k, sweep)?;
+
+            Ok((
+                s,
+                arc_k,
+                RollingBallStation {
+                    s,
+                    center: c_pt,
+                    radius: r_k,
+                },
+                solved_uv,
+            ))
         };
 
-        let (solved_uv, c_pt, q1, q2) =
-            solve_rolling_ball_station(s1, tg.s1_sign, s2, tg.s2_sign, p_e, t_e, r_k, init_uv)?;
+    type StationOutcome = Result<(f64, NurbsCurve, RollingBallStation, [f64; 4]), BrepError>;
+    let station_map: BTreeMap<usize, StationOutcome> = {
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            (0..n_u)
+                .into_par_iter()
+                .map(|k| (k, solve_station(k)))
+                .collect()
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            (0..n_u).map(|k| (k, solve_station(k))).collect()
+        }
+    };
+
+    let mut u_params = Vec::with_capacity(n_u);
+    let mut arcs = Vec::with_capacity(n_u);
+    let mut stations = Vec::with_capacity(n_u);
+    let mut prev_uv: Option<[f64; 4]> = None;
+
+    for (k, outcome) in station_map {
+        let (s, arc_k, station, solved_uv) = match outcome {
+            Ok(val) => val,
+            Err(err) => {
+                let Some(prev) = prev_uv else {
+                    return Err(err);
+                };
+                let s = if k + 1 == n_u {
+                    1.0
+                } else {
+                    (k as f64) / ((n_u - 1) as f64)
+                };
+                let tau = tau0 + s * (tau1 - tau0);
+                let r_k = law.evaluate(s)?;
+                let p_e = edge.curve.try_eval(tau)?;
+                let raw_t = edge.curve.tangent(tau)?;
+                let t_e = if tau1 >= tau0 { raw_t } else { neg3(raw_t) };
+                let (solved_uv, c_pt, q1, q2) = solve_rolling_ball_station(
+                    s1, tg.s1_sign, s2, tg.s2_sign, p_e, t_e, r_k, prev,
+                )?;
+                let d1_dir = normalize3(sub3(q1, c_pt), "var arc d1")?;
+                let d2_dir = normalize3(sub3(q2, c_pt), "var arc d2")?;
+                let arc_n = normalize3(cross3(d1_dir, d2_dir), "var arc n")?;
+                let y_dir = cross3(arc_n, d1_dir);
+                let sweep = dot3(d1_dir, d2_dir).clamp(-1.0, 1.0).acos();
+                let arc_k = circle_arc_2span(c_pt, d1_dir, y_dir, r_k, sweep)?;
+                (
+                    s,
+                    arc_k,
+                    RollingBallStation {
+                        s,
+                        center: c_pt,
+                        radius: r_k,
+                    },
+                    solved_uv,
+                )
+            }
+        };
         prev_uv = Some(solved_uv);
-
-        let d1_dir = normalize3(sub3(q1, c_pt), "var arc d1")?;
-        let d2_dir = normalize3(sub3(q2, c_pt), "var arc d2")?;
-        let arc_n = normalize3(cross3(d1_dir, d2_dir), "var arc n")?;
-        let y_dir = cross3(arc_n, d1_dir);
-        let sweep = dot3(d1_dir, d2_dir).clamp(-1.0, 1.0).acos();
-        let arc_k = circle_arc_2span(c_pt, d1_dir, y_dir, r_k, sweep)?;
-
         arcs.push(arc_k);
         u_params.push(s);
-        stations.push(RollingBallStation {
-            s,
-            center: c_pt,
-            radius: r_k,
-        });
+        stations.push(station);
     }
 
     let deg_u = 3usize;

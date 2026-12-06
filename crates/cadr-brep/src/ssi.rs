@@ -1,5 +1,6 @@
 //! Hybrid analytic and marching Surface-Surface Intersection (SSI).
 
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_nurbs::{NurbsCurve, NurbsCurve2d};
@@ -1575,17 +1576,34 @@ fn march_surfaces(
     collect_boundary_seeds(s2, &bx2, s1, &bx1, &tris1, false, &mut raw_seeds)?;
 
     // 2. Coarse (u1, v1, u2, v2) triangle-triangle intersection seeding.
-    for t1 in &tris1 {
-        for t2 in &tris2 {
-            if !aabb_overlap(t1.bmin, t1.bmax, t2.bmin, t2.bmax) {
-                continue;
+    let pair_seeds: BTreeMap<usize, Vec<SeedCandidate>> = {
+        let eval_row = |i1: usize| -> (usize, Vec<SeedCandidate>) {
+            let t1 = &tris1[i1];
+            let mut local = Vec::new();
+            for t2 in &tris2 {
+                if !aabb_overlap(t1.bmin, t1.bmax, t2.bmin, t2.bmax) {
+                    continue;
+                }
+                if let Some((uv1_0, uv2_0)) = tri_tri_seed(t1, t2)
+                    && let Some(cand) = polish_interior_seed(s1, &bx1, s2, &bx2, uv1_0, uv2_0)
+                {
+                    local.push(cand);
+                }
             }
-            if let Some((uv1_0, uv2_0)) = tri_tri_seed(t1, t2)
-                && let Some(cand) = polish_interior_seed(s1, &bx1, s2, &bx2, uv1_0, uv2_0)
-            {
-                raw_seeds.push(cand);
-            }
+            (i1, local)
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            (0..tris1.len()).into_par_iter().map(eval_row).collect()
         }
+        #[cfg(not(feature = "rayon"))]
+        {
+            (0..tris1.len()).map(eval_row).collect()
+        }
+    };
+    for (_, local) in pair_seeds {
+        raw_seeds.extend(local);
     }
 
     if raw_seeds.is_empty() {

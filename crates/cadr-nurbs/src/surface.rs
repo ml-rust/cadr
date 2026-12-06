@@ -5,14 +5,17 @@ use crate::basis::{
     find_span_named,
 };
 use crate::curve::{
-    KnotInsertionPlan, NurbsCurve, add3, check_finite3, check_homogeneous_ctrl_pts,
-    control_polygon_aabb, cross3, dot3, knot_multiplicity_at_span, norm_sq3, norm3, normalize3,
+    KNOT_MERGE_TOL, KnotInsertionPlan, NurbsCurve, add3, check_finite3, check_homogeneous_ctrl_pts,
+    control_polygon_aabb, cross3, dot3, elevate_curve_degree, interior_knot_multiplicity,
+    knot_multiplicity_at_span, merge_interior_knots, norm_sq3, norm3, normalize3,
     project_homogeneous, quadratic_arc_layout, scale3, split_clamped_knots, sub3, to_homogeneous,
 };
 use crate::error::NurbsError;
+use crate::fit::{averaged_knots, build_collocation_matrix, solve_linear_multi};
 
 const POLE_RADIAL_TOL: f64 = 1e-14;
 const NORMAL_DEGEN_TOL: f64 = 1e-12;
+const CORNER_MATCH_TOL: f64 = 1e-7;
 
 /// A clamped tensor-product 3D NURBS surface in homogeneous coordinates `[w*x, w*y, w*z, w]`.
 ///
@@ -663,6 +666,224 @@ impl NurbsSurface {
         )
     }
 
+    /// Elevates the surface polynomial degree along `u` by `times` without altering geometry.
+    pub fn elevate_degree_u(&self, times: usize) -> Result<Self, NurbsError> {
+        if times == 0 {
+            return Ok(self.clone());
+        }
+        let mut new_knots_u = Vec::new();
+        let mut cols: Vec<Vec<[f64; 4]>> = Vec::with_capacity(self.num_v);
+        let mut col_buf = vec![[0.0; 4]; self.num_u];
+        for j in 0..self.num_v {
+            for (i, slot) in col_buf.iter_mut().enumerate() {
+                *slot = self.ctrl_pts[i * self.num_v + j];
+            }
+            let data = elevate_curve_degree(self.degree_u, &self.knots_u, &col_buf, times)?;
+            if j == 0 {
+                new_knots_u = data.knots;
+            }
+            cols.push(data.ctrl_pts);
+        }
+        let new_num_u = cols[0].len();
+        let mut new_ctrl = Vec::with_capacity(new_num_u * self.num_v);
+        for i in 0..new_num_u {
+            for col in &cols {
+                new_ctrl.push(col[i]);
+            }
+        }
+        Self::new(
+            self.degree_u + times,
+            self.degree_v,
+            new_knots_u,
+            self.knots_v.clone(),
+            new_num_u,
+            self.num_v,
+            new_ctrl,
+        )
+    }
+
+    /// Elevates the surface polynomial degree along `v` by `times` without altering geometry.
+    pub fn elevate_degree_v(&self, times: usize) -> Result<Self, NurbsError> {
+        if times == 0 {
+            return Ok(self.clone());
+        }
+        let mut new_knots_v = Vec::new();
+        let mut new_ctrl = Vec::new();
+        let mut new_num_v = 0usize;
+        for i in 0..self.num_u {
+            let row = &self.ctrl_pts[i * self.num_v..(i + 1) * self.num_v];
+            let data = elevate_curve_degree(self.degree_v, &self.knots_v, row, times)?;
+            if i == 0 {
+                new_knots_v = data.knots;
+                new_num_v = data.ctrl_pts.len();
+                new_ctrl.reserve(self.num_u * new_num_v);
+            }
+            new_ctrl.extend_from_slice(&data.ctrl_pts);
+        }
+        Self::new(
+            self.degree_u,
+            self.degree_v + times,
+            self.knots_u.clone(),
+            new_knots_v,
+            self.num_u,
+            new_num_v,
+            new_ctrl,
+        )
+    }
+
+    /// Constructs an exact bilinearly blended Coons patch `S_u + S_v - S_bilinear` bounded by
+    /// `u0 = S(u, 0)`, `u1 = S(u, 1)`, `v0 = S(0, v)`, and `v1 = S(1, v)`.
+    ///
+    /// Reparameterizes opposing pairs to `[0, 1]`, checks corner consistency, elevates and merges
+    /// knot vectors, and combines the three tensor-product surfaces in homogeneous space.
+    pub fn coons_patch(
+        u0: &NurbsCurve,
+        u1: &NurbsCurve,
+        v0: &NurbsCurve,
+        v1: &NurbsCurve,
+    ) -> Result<Self, NurbsError> {
+        let u_compat = NurbsCurve::make_compatible(&[u0.clone(), u1.clone()])?;
+        let v_compat = NurbsCurve::make_compatible(&[v0.clone(), v1.clone()])?;
+        let (cu0, cu1) = (&u_compat[0], &u_compat[1]);
+        let (cv0, cv1) = (&v_compat[0], &v_compat[1]);
+
+        let p00_u = cu0.eval(0.0)?;
+        let p10_u = cu0.eval(1.0)?;
+        let p01_u = cu1.eval(0.0)?;
+        let p11_u = cu1.eval(1.0)?;
+
+        let p00_v = cv0.eval(0.0)?;
+        let p01_v = cv0.eval(1.0)?;
+        let p10_v = cv1.eval(0.0)?;
+        let p11_v = cv1.eval(1.0)?;
+
+        let corners = [
+            ("P00 (u0(0) vs v0(0))", p00_u, p00_v),
+            ("P10 (u0(1) vs v1(0))", p10_u, p10_v),
+            ("P01 (u1(0) vs v0(1))", p01_u, p01_v),
+            ("P11 (u1(1) vs v1(1))", p11_u, p11_v),
+        ];
+        for (label, a, b) in corners {
+            let err = norm3(sub3(a, b));
+            if err > CORNER_MATCH_TOL {
+                return Err(NurbsError::InvalidDefinition(format!(
+                    "Coons patch corner mismatch at {label}: distance {err} exceeds tolerance {CORNER_MATCH_TOL}"
+                )));
+            }
+        }
+
+        let p00 = scale3(add3(p00_u, p00_v), 0.5);
+        let p10 = scale3(add3(p10_u, p10_v), 0.5);
+        let p01 = scale3(add3(p01_u, p01_v), 0.5);
+        let p11 = scale3(add3(p11_u, p11_v), 0.5);
+
+        // Normalize boundary curves so corner weights are unit when all corner weights match.
+        let su = ruled_surface_u(cu0, cu1)?;
+        let sv = ruled_surface_v(cv0, cv1)?;
+        let sb = Self::bilinear_patch(p00, p10, p01, p11)?;
+
+        combine_boolean_sum(&su, &sv, &sb)
+    }
+
+    /// Constructs an exact Gordon surface `S_u + S_v - T` interpolating a compatible network of
+    /// `u_curves` (`>= 2`, running along `u`) and `v_curves` (`>= 2`, running along `v`).
+    pub fn gordon_surface(
+        u_curves: &[NurbsCurve],
+        v_curves: &[NurbsCurve],
+    ) -> Result<Self, NurbsError> {
+        let m = u_curves.len();
+        let n = v_curves.len();
+        if m < 2 || n < 2 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "Gordon surface requires at least 2 u-curves and 2 v-curves, got {m} and {n}"
+            )));
+        }
+
+        let u_compat = NurbsCurve::make_compatible(u_curves)?;
+        let v_compat = NurbsCurve::make_compatible(v_curves)?;
+
+        // Determine network intersection parameters u_bar[0..n] and v_bar[0..m].
+        let mut u_bar = vec![0.0; n];
+        u_bar[n - 1] = 1.0;
+        for l in 1..(n - 1) {
+            let pt = v_compat[l].eval(0.0)?;
+            let (u_proj, _, dist) = u_compat[0].project_point(pt, 1e-13)?;
+            if dist > CORNER_MATCH_TOL {
+                return Err(NurbsError::InvalidDefinition(format!(
+                    "Gordon v-curve {l} start does not intersect u-curve 0 (distance {dist})"
+                )));
+            }
+            u_bar[l] = u_proj;
+        }
+        for pair in u_bar.windows(2) {
+            if pair[1] <= pair[0] + 1e-12 {
+                return Err(NurbsError::InvalidDefinition(
+                    "Gordon v-curves must intersect u-curves at strictly increasing u parameters"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let mut v_bar = vec![0.0; m];
+        v_bar[m - 1] = 1.0;
+        for k in 1..(m - 1) {
+            let pt = u_compat[k].eval(0.0)?;
+            let (v_proj, _, dist) = v_compat[0].project_point(pt, 1e-13)?;
+            if dist > CORNER_MATCH_TOL {
+                return Err(NurbsError::InvalidDefinition(format!(
+                    "Gordon u-curve {k} start does not intersect v-curve 0 (distance {dist})"
+                )));
+            }
+            v_bar[k] = v_proj;
+        }
+        for pair in v_bar.windows(2) {
+            if pair[1] <= pair[0] + 1e-12 {
+                return Err(NurbsError::InvalidDefinition(
+                    "Gordon u-curves must intersect v-curves at strictly increasing v parameters"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // Validate every (l, k) intersection and build intersection grid Q[l][k].
+        let mut q_grid = vec![vec![[0.0; 3]; m]; n];
+        for (l, &u_val) in u_bar.iter().enumerate() {
+            for (k, &v_val) in v_bar.iter().enumerate() {
+                let pu = u_compat[k].eval(u_val)?;
+                let pv = v_compat[l].eval(v_val)?;
+                let err = norm3(sub3(pu, pv));
+                if err > CORNER_MATCH_TOL {
+                    return Err(NurbsError::InvalidDefinition(format!(
+                        "Gordon curve network mismatch at intersection (u_idx={l}, v_idx={k}): distance {err}"
+                    )));
+                }
+                q_grid[l][k] = scale3(add3(pu, pv), 0.5);
+            }
+        }
+
+        let deg_v_skin = 3.min(m - 1);
+        let deg_u_skin = 3.min(n - 1);
+        let knots_v_skin = averaged_knots(&v_bar, deg_v_skin);
+        let knots_u_skin = averaged_knots(&u_bar, deg_u_skin);
+
+        // S_u: skin u_compat along v using v_bar and knots_v_skin.
+        let su = skin_u_curves(&u_compat, &v_bar, deg_v_skin, &knots_v_skin)?;
+        // S_v: skin v_compat along u using u_bar and knots_u_skin.
+        let sv = skin_v_curves(&v_compat, &u_bar, deg_u_skin, &knots_u_skin)?;
+        // T: tensor-product interpolation through q_grid using the exact same parameters and knots.
+        let t_surf = interpolate_grid_with_knots(
+            &q_grid,
+            &u_bar,
+            &v_bar,
+            deg_u_skin,
+            deg_v_skin,
+            &knots_u_skin,
+            &knots_v_skin,
+        )?;
+
+        combine_boolean_sum(&su, &sv, &t_surf)
+    }
+
     fn find_uv_spans(&self, u: f64, v: f64) -> Result<(usize, usize), NurbsError> {
         let uspan = find_span_named(self.num_u, self.degree_u, u, &self.knots_u, "u")?;
         let vspan = find_span_named(self.num_v, self.degree_v, v, &self.knots_v, "v")?;
@@ -676,6 +897,267 @@ fn add_scaled4(acc: &mut [f64; 4], s: f64, pt: [f64; 4]) {
     acc[1] += s * pt[1];
     acc[2] += s * pt[2];
     acc[3] += s * pt[3];
+}
+
+fn ruled_surface_u(u0: &NurbsCurve, u1: &NurbsCurve) -> Result<NurbsSurface, NurbsError> {
+    let num_u = u0.num_control_points();
+    let mut ctrl = Vec::with_capacity(num_u * 2);
+    for (p0, p1) in u0.control_points().iter().zip(u1.control_points().iter()) {
+        ctrl.push(*p0);
+        ctrl.push(*p1);
+    }
+    NurbsSurface::new(
+        u0.degree(),
+        1,
+        u0.knots().to_vec(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        num_u,
+        2,
+        ctrl,
+    )
+}
+
+fn ruled_surface_v(v0: &NurbsCurve, v1: &NurbsCurve) -> Result<NurbsSurface, NurbsError> {
+    let num_v = v0.num_control_points();
+    let mut ctrl = Vec::with_capacity(2 * num_v);
+    ctrl.extend_from_slice(v0.control_points());
+    ctrl.extend_from_slice(v1.control_points());
+    NurbsSurface::new(
+        1,
+        v0.degree(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        v0.knots().to_vec(),
+        2,
+        num_v,
+        ctrl,
+    )
+}
+
+fn skin_u_curves(
+    u_compat: &[NurbsCurve],
+    v_bar: &[f64],
+    deg_v: usize,
+    knots_v: &[f64],
+) -> Result<NurbsSurface, NurbsError> {
+    let num_u = u_compat[0].num_control_points();
+    let num_v = u_compat.len();
+    let mut mat_v = build_collocation_matrix(v_bar, knots_v, deg_v)?;
+    let mut cols: Vec<Vec<[f64; 4]>> = Vec::with_capacity(num_u);
+    for i in 0..num_u {
+        let mut col = Vec::with_capacity(num_v);
+        for c in u_compat {
+            col.push(c.control_points()[i]);
+        }
+        cols.push(col);
+    }
+    solve_linear_multi(&mut mat_v, num_v, &mut cols)?;
+    let mut ctrl = Vec::with_capacity(num_u * num_v);
+    for col in &cols {
+        ctrl.extend_from_slice(col);
+    }
+    NurbsSurface::new(
+        u_compat[0].degree(),
+        deg_v,
+        u_compat[0].knots().to_vec(),
+        knots_v.to_vec(),
+        num_u,
+        num_v,
+        ctrl,
+    )
+}
+
+fn skin_v_curves(
+    v_compat: &[NurbsCurve],
+    u_bar: &[f64],
+    deg_u: usize,
+    knots_u: &[f64],
+) -> Result<NurbsSurface, NurbsError> {
+    let num_u = v_compat.len();
+    let num_v = v_compat[0].num_control_points();
+    let mut mat_u = build_collocation_matrix(u_bar, knots_u, deg_u)?;
+    let mut cols: Vec<Vec<[f64; 4]>> = Vec::with_capacity(num_v);
+    for j in 0..num_v {
+        let mut col = Vec::with_capacity(num_u);
+        for c in v_compat {
+            col.push(c.control_points()[j]);
+        }
+        cols.push(col);
+    }
+    solve_linear_multi(&mut mat_u, num_u, &mut cols)?;
+    let mut ctrl = Vec::with_capacity(num_u * num_v);
+    for i in 0..num_u {
+        for col in &cols {
+            ctrl.push(col[i]);
+        }
+    }
+    NurbsSurface::new(
+        deg_u,
+        v_compat[0].degree(),
+        knots_u.to_vec(),
+        v_compat[0].knots().to_vec(),
+        num_u,
+        num_v,
+        ctrl,
+    )
+}
+
+fn interpolate_grid_with_knots(
+    grid: &[Vec<[f64; 3]>],
+    u_bar: &[f64],
+    v_bar: &[f64],
+    deg_u: usize,
+    deg_v: usize,
+    knots_u: &[f64],
+    knots_v: &[f64],
+) -> Result<NurbsSurface, NurbsError> {
+    let num_u = grid.len();
+    let num_v = grid[0].len();
+    let mut mat_v = build_collocation_matrix(v_bar, knots_v, deg_v)?;
+    let mut rows_rhs = grid.to_vec();
+    solve_linear_multi(&mut mat_v, num_v, &mut rows_rhs)?;
+
+    let mut cols_rhs: Vec<Vec<[f64; 3]>> = vec![Vec::with_capacity(num_u); num_v];
+    for row in &rows_rhs {
+        for (j, &pt) in row.iter().enumerate() {
+            cols_rhs[j].push(pt);
+        }
+    }
+    let mut mat_u = build_collocation_matrix(u_bar, knots_u, deg_u)?;
+    solve_linear_multi(&mut mat_u, num_u, &mut cols_rhs)?;
+
+    let mut ctrl = Vec::with_capacity(num_u * num_v);
+    for i in 0..num_u {
+        for col in &cols_rhs {
+            let p = col[i];
+            ctrl.push([p[0], p[1], p[2], 1.0]);
+        }
+    }
+    NurbsSurface::new(
+        deg_u,
+        deg_v,
+        knots_u.to_vec(),
+        knots_v.to_vec(),
+        num_u,
+        num_v,
+        ctrl,
+    )
+}
+
+fn make_surfaces_compatible(surfaces: &[NurbsSurface]) -> Result<Vec<NurbsSurface>, NurbsError> {
+    let max_du = surfaces
+        .iter()
+        .map(NurbsSurface::degree_u)
+        .max()
+        .unwrap_or(0);
+    let max_dv = surfaces
+        .iter()
+        .map(NurbsSurface::degree_v)
+        .max()
+        .unwrap_or(0);
+
+    let mut elevated = Vec::with_capacity(surfaces.len());
+    for s in surfaces {
+        let s_u = s.elevate_degree_u(max_du - s.degree_u())?;
+        let s_uv = s_u.elevate_degree_v(max_dv - s_u.degree_v())?;
+        elevated.push(s_uv);
+    }
+
+    let merged_u = merge_interior_knots(
+        &elevated
+            .iter()
+            .map(|s| (s.knots_u(), s.degree_u(), s.num_u()))
+            .collect::<Vec<_>>(),
+    );
+    let merged_v = merge_interior_knots(
+        &elevated
+            .iter()
+            .map(|s| (s.knots_v(), s.degree_v(), s.num_v()))
+            .collect::<Vec<_>>(),
+    );
+
+    let mut out = Vec::with_capacity(elevated.len());
+    for mut s in elevated {
+        snap_surface_interior_knots(&mut s, &merged_u, &merged_v)?;
+        for &(u_val, target_mult) in &merged_u {
+            let existing = interior_knot_multiplicity(s.knots_u(), s.degree_u(), s.num_u(), u_val);
+            let needed = target_mult.saturating_sub(existing);
+            if needed > 0 {
+                s = s.insert_knot_u(u_val, needed)?;
+            }
+        }
+        for &(v_val, target_mult) in &merged_v {
+            let existing = interior_knot_multiplicity(s.knots_v(), s.degree_v(), s.num_v(), v_val);
+            let needed = target_mult.saturating_sub(existing);
+            if needed > 0 {
+                s = s.insert_knot_v(v_val, needed)?;
+            }
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn snap_surface_interior_knots(
+    s: &mut NurbsSurface,
+    merged_u: &[(f64, usize)],
+    merged_v: &[(f64, usize)],
+) -> Result<(), NurbsError> {
+    let mut ku = s.knots_u().to_vec();
+    let du = s.degree_u();
+    let nu = s.num_u();
+    for slot in &mut ku[(du + 1)..nu] {
+        if let Some(&(m_val, _)) = merged_u
+            .iter()
+            .find(|&&(val, _)| (*slot - val).abs() <= KNOT_MERGE_TOL)
+        {
+            *slot = m_val;
+        }
+    }
+    let mut kv = s.knots_v().to_vec();
+    let dv = s.degree_v();
+    let nv = s.num_v();
+    for slot in &mut kv[(dv + 1)..nv] {
+        if let Some(&(m_val, _)) = merged_v
+            .iter()
+            .find(|&&(val, _)| (*slot - val).abs() <= KNOT_MERGE_TOL)
+        {
+            *slot = m_val;
+        }
+    }
+    *s = NurbsSurface::new(du, dv, ku, kv, nu, nv, s.control_points().to_vec())?;
+    Ok(())
+}
+
+fn combine_boolean_sum(
+    su: &NurbsSurface,
+    sv: &NurbsSurface,
+    st: &NurbsSurface,
+) -> Result<NurbsSurface, NurbsError> {
+    let compat = make_surfaces_compatible(&[su.clone(), sv.clone(), st.clone()])?;
+    let (a, b, c) = (&compat[0], &compat[1], &compat[2]);
+    let mut ctrl = Vec::with_capacity(a.control_points().len());
+    for ((&pa, &pb), &pc) in a
+        .control_points()
+        .iter()
+        .zip(b.control_points().iter())
+        .zip(c.control_points().iter())
+    {
+        ctrl.push([
+            pa[0] + pb[0] - pc[0],
+            pa[1] + pb[1] - pc[1],
+            pa[2] + pb[2] - pc[2],
+            pa[3] + pb[3] - pc[3],
+        ]);
+    }
+    NurbsSurface::new(
+        a.degree_u(),
+        a.degree_v(),
+        a.knots_u().to_vec(),
+        a.knots_v().to_vec(),
+        a.num_u(),
+        a.num_v(),
+        ctrl,
+    )
 }
 
 fn unit_normal_from_tangents(
@@ -992,6 +1474,154 @@ mod tests {
         let (k1, k2) = saddle.principal_curvatures(0.5, 0.5)?;
         assert!((k1 - 2.0).abs() < 1e-12);
         assert!((k2 + 2.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn coons_and_gordon_reproduce_saddle_cylinder_and_bicubic_to_1e12() -> Result<(), NurbsError> {
+        let line_curve = |a: [f64; 3], b: [f64; 3]| -> Result<NurbsCurve, NurbsError> {
+            NurbsCurve::from_cartesian_weights(1, vec![0.0, 0.0, 1.0, 1.0], &[a, b], &[1.0, 1.0])
+        };
+
+        // 1. Bilinear saddle z = x * y on [0, 1]^2.
+        let s_u0 = line_curve([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?;
+        let s_u1 = line_curve([0.0, 1.0, 0.0], [1.0, 1.0, 1.0])?;
+        let s_v0 = line_curve([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
+        let s_v1 = line_curve([1.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+        let coons_saddle = NurbsSurface::coons_patch(&s_u0, &s_u1, &s_v0, &s_v1)?;
+        let gordon_saddle = NurbsSurface::gordon_surface(&[s_u0, s_u1], &[s_v0, s_v1])?;
+        for surf in [&coons_saddle, &gordon_saddle] {
+            for iu in 0..=8 {
+                let u = (iu as f64) / 8.0;
+                for iv in 0..=8 {
+                    let v = (iv as f64) / 8.0;
+                    let p = surf.eval(u, v)?;
+                    assert!(norm3(sub3(p, [u, v, u * v])) < 1e-12);
+                    let n = surf.normal(u, v)?;
+                    let raw_n = [-v, -u, 1.0];
+                    let exp_n = scale3(raw_n, 1.0 / norm3(raw_n));
+                    assert!(norm3(sub3(n, exp_n)) < 1e-12);
+                }
+            }
+        }
+
+        // 2. Cylinder arc patch (radius R = 2.0, height H = 3.0, quarter circle).
+        let r = 2.0;
+        let h = 3.0;
+        let c_u0 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            0.0,
+            FRAC_PI_2,
+        )?;
+        let c_u1 = NurbsCurve::circle_arc(
+            [0.0, 0.0, h],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            0.0,
+            FRAC_PI_2,
+        )?;
+        let c_v0 = line_curve([r, 0.0, 0.0], [r, 0.0, h])?;
+        let c_v1 = line_curve([0.0, r, 0.0], [0.0, r, h])?;
+        let coons_cyl = NurbsSurface::coons_patch(&c_u0, &c_u1, &c_v0, &c_v1)?;
+        let gordon_cyl = NurbsSurface::gordon_surface(&[c_u0, c_u1], &[c_v0, c_v1])?;
+        for surf in [&coons_cyl, &gordon_cyl] {
+            for iu in 0..=10 {
+                let u = (iu as f64) / 10.0;
+                for iv in 0..=6 {
+                    let v = (iv as f64) / 6.0;
+                    let p = surf.eval(u, v)?;
+                    assert!((p[0].hypot(p[1]) - r).abs() < 1e-12);
+                    assert!((p[2] - h * v).abs() < 1e-12);
+                    let n = surf.normal(u, v)?;
+                    let radial = [p[0] / r, p[1] / r, 0.0];
+                    assert!(norm3(sub3(n, radial)) < 1e-12);
+                }
+            }
+        }
+
+        // 3. Bicubic polynomial z = x^3 - y^3 on [0, 1]^2 (exact for Coons & 4x4 Gordon).
+        // Cubic Bernstein control values for t^3 on [0, 1] are [0, 0, 0, 1], and for t are [0, 1/3, 2/3, 1].
+        let cubic_knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let u_cubic = |y: f64| -> Result<NurbsCurve, NurbsError> {
+            let y3 = y * y * y;
+            NurbsCurve::from_cartesian_weights(
+                3,
+                cubic_knots.clone(),
+                &[
+                    [0.0, y, -y3],
+                    [1.0 / 3.0, y, -y3],
+                    [2.0 / 3.0, y, -y3],
+                    [1.0, y, 1.0 - y3],
+                ],
+                &[1.0, 1.0, 1.0, 1.0],
+            )
+        };
+        let v_cubic = |x: f64| -> Result<NurbsCurve, NurbsError> {
+            let x3 = x * x * x;
+            NurbsCurve::from_cartesian_weights(
+                3,
+                cubic_knots.clone(),
+                &[
+                    [x, 0.0, x3],
+                    [x, 1.0 / 3.0, x3],
+                    [x, 2.0 / 3.0, x3],
+                    [x, 1.0, x3 - 1.0],
+                ],
+                &[1.0, 1.0, 1.0, 1.0],
+            )
+        };
+
+        let coons_cubic = NurbsSurface::coons_patch(
+            &u_cubic(0.0)?,
+            &u_cubic(1.0)?,
+            &v_cubic(0.0)?,
+            &v_cubic(1.0)?,
+        )?;
+        let gordon_cubic = NurbsSurface::gordon_surface(
+            &[
+                u_cubic(0.0)?,
+                u_cubic(1.0 / 3.0)?,
+                u_cubic(2.0 / 3.0)?,
+                u_cubic(1.0)?,
+            ],
+            &[
+                v_cubic(0.0)?,
+                v_cubic(1.0 / 3.0)?,
+                v_cubic(2.0 / 3.0)?,
+                v_cubic(1.0)?,
+            ],
+        )?;
+        for surf in [&coons_cubic, &gordon_cubic] {
+            for iu in 0..=10 {
+                let x = (iu as f64) / 10.0;
+                for iv in 0..=10 {
+                    let y = (iv as f64) / 10.0;
+                    let p = surf.eval(x, y)?;
+                    let expected_p = [x, y, x * x * x - y * y * y];
+                    assert!(norm3(sub3(p, expected_p)) < 1e-12);
+                    let n = surf.normal(x, y)?;
+                    let raw_n = [-3.0 * x * x, 3.0 * y * y, 1.0];
+                    let exp_n = scale3(raw_n, 1.0 / norm3(raw_n));
+                    assert!(norm3(sub3(n, exp_n)) < 1e-12);
+                }
+            }
+        }
+
+        // Corner mismatch rejection.
+        let bad_v1 = line_curve([1.0, 0.0, 0.5], [1.0, 1.0, 1.0])?;
+        assert!(
+            NurbsSurface::coons_patch(
+                &line_curve([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+                &line_curve([0.0, 1.0, 0.0], [1.0, 1.0, 1.0])?,
+                &line_curve([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?,
+                &bad_v1,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

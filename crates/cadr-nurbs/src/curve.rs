@@ -111,6 +111,75 @@ impl NurbsCurve {
         }
     }
 
+    /// Elevates the polynomial degree of the curve by `times` without changing its geometry
+    /// or parameterization (Piegl & Tiller A5.9).
+    pub fn elevate_degree(&self, times: usize) -> Result<Self, NurbsError> {
+        if times == 0 {
+            return Ok(self.clone());
+        }
+        let data = elevate_curve_degree(self.degree, &self.knots, &self.ctrl_pts, times)?;
+        Self::new(self.degree + times, data.knots, data.ctrl_pts)
+    }
+
+    /// Makes a non-empty slice of curves mutually compatible by affine reparameterization to
+    /// `[0, 1]`, degree elevation to the maximum degree, and exact knot vector merging.
+    pub fn make_compatible(curves: &[Self]) -> Result<Vec<Self>, NurbsError> {
+        if curves.is_empty() {
+            return Err(NurbsError::InvalidDefinition(
+                "make_compatible requires at least one curve".to_string(),
+            ));
+        }
+        let max_deg = curves.iter().map(Self::degree).max().unwrap_or(0);
+
+        let mut elevated = Vec::with_capacity(curves.len());
+        for curve in curves {
+            let unit_knots =
+                reparameterize_knots_unit(&curve.knots, curve.degree, curve.ctrl_pts.len())?;
+            let unit_curve = Self::new(curve.degree, unit_knots, curve.ctrl_pts.clone())?;
+            let delta = max_deg - unit_curve.degree;
+            let elev = if delta > 0 {
+                unit_curve.elevate_degree(delta)?
+            } else {
+                unit_curve
+            };
+            elevated.push(elev);
+        }
+
+        let merged = merge_interior_knots(
+            &elevated
+                .iter()
+                .map(|c| (c.knots.as_slice(), c.degree, c.ctrl_pts.len()))
+                .collect::<Vec<_>>(),
+        );
+
+        let mut out = Vec::with_capacity(elevated.len());
+        for mut curve in elevated {
+            // Align existing interior knots within KNOT_MERGE_TOL to canonical merged values
+            // before insertion so near-duplicate knots never produce micro-spans.
+            let n_ctrl = curve.ctrl_pts.len();
+            let deg = curve.degree;
+            for slot in &mut curve.knots[(deg + 1)..n_ctrl] {
+                if let Some(&(u_val, _)) = merged
+                    .iter()
+                    .find(|&&(m_val, _)| (*slot - m_val).abs() <= KNOT_MERGE_TOL)
+                {
+                    *slot = u_val;
+                }
+            }
+            for &(u_val, target_mult) in &merged {
+                let existing =
+                    interior_knot_multiplicity(&curve.knots, deg, curve.ctrl_pts.len(), u_val);
+                let needed = target_mult.saturating_sub(existing);
+                if needed > 0 {
+                    curve = curve.insert_knot(u_val, needed)?;
+                }
+            }
+            out.push(Self::new(max_deg, curve.knots, curve.ctrl_pts)?);
+        }
+
+        Ok(out)
+    }
+
     /// Returns the tight axis-aligned bounding box `(min, max)` of the Cartesian control polygon.
     pub fn bounding_box(&self) -> ([f64; 3], [f64; 3]) {
         control_polygon_aabb::<3, 4>(&self.ctrl_pts)
@@ -376,6 +445,271 @@ fn insert_curve_knot<const H: usize>(
     Ok(CurveData {
         knots: plan.new_knots,
         ctrl_pts: new_ctrl,
+    })
+}
+
+pub(crate) const KNOT_MERGE_TOL: f64 = 1e-12;
+
+/// Affinely maps a clamped knot vector from `[u_min, u_max]` to `[0.0, 1.0]`.
+pub(crate) fn reparameterize_knots_unit(
+    knots: &[f64],
+    degree: usize,
+    num_ctrl: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let a = knots[degree];
+    let b = knots[num_ctrl];
+    let span = b - a;
+    if !span.is_finite() || span <= 0.0 {
+        return Err(NurbsError::InvalidDefinition(format!(
+            "cannot reparameterize degenerate knot domain [{a}, {b}]"
+        )));
+    }
+    let mut out = vec![0.0; knots.len()];
+    out[..=degree].fill(0.0);
+    out[num_ctrl..].fill(1.0);
+    for idx in (degree + 1)..num_ctrl {
+        out[idx] = ((knots[idx] - a) / span).clamp(0.0, 1.0);
+    }
+    Ok(out)
+}
+
+/// Counts interior knot multiplicity of `u` within [`KNOT_MERGE_TOL`].
+pub(crate) fn interior_knot_multiplicity(
+    knots: &[f64],
+    degree: usize,
+    num_ctrl: usize,
+    u: f64,
+) -> usize {
+    knots[(degree + 1)..num_ctrl]
+        .iter()
+        .filter(|&&k| (k - u).abs() <= KNOT_MERGE_TOL)
+        .count()
+}
+
+/// Computes the union of interior knots `(u, max_multiplicity)` across clamped knot vectors on `[0, 1]`.
+pub(crate) fn merge_interior_knots(specs: &[(&[f64], usize, usize)]) -> Vec<(f64, usize)> {
+    let mut merged: Vec<(f64, usize)> = Vec::new();
+    for &(knots, degree, num_ctrl) in specs {
+        let interior = &knots[(degree + 1)..num_ctrl];
+        let mut idx = 0usize;
+        while idx < interior.len() {
+            let val = interior[idx];
+            let mut count = 1usize;
+            while idx + count < interior.len()
+                && (interior[idx + count] - val).abs() <= KNOT_MERGE_TOL
+            {
+                count += 1;
+            }
+            if let Some(entry) = merged
+                .iter_mut()
+                .find(|(existing, _)| (*existing - val).abs() <= KNOT_MERGE_TOL)
+            {
+                if count > entry.1 {
+                    entry.1 = count;
+                }
+            } else {
+                merged.push((val, count));
+            }
+            idx += count;
+        }
+    }
+    merged.sort_by(|a, b| a.0.total_cmp(&b.0));
+    merged
+}
+
+/// Elevates a clamped B-spline / NURBS curve in homogeneous coordinates by `times` (Piegl & Tiller A5.9).
+pub(crate) fn elevate_curve_degree<const H: usize>(
+    degree: usize,
+    knots: &[f64],
+    ctrl_pts: &[[f64; H]],
+    times: usize,
+) -> Result<CurveData<H>, NurbsError> {
+    if times == 0 {
+        return Ok(CurveData {
+            knots: knots.to_vec(),
+            ctrl_pts: ctrl_pts.to_vec(),
+        });
+    }
+
+    let p = degree;
+    let n = ctrl_pts.len() - 1;
+    let m = n + p + 1;
+    let ph = p + times;
+    let ph2 = ph / 2;
+
+    // Count distinct interior knots to pre-size the output buffers.
+    let mut distinct_knots = 1usize; // start knot
+    let mut idx = p + 1;
+    while idx < m {
+        if knots[idx] != knots[idx - 1] {
+            distinct_knots += 1;
+        }
+        idx += 1;
+    }
+    if knots[m] != knots[m - 1] {
+        distinct_knots += 1;
+    }
+    let out_knots_len = knots.len() + (distinct_knots + 1) * times;
+    let mut uh = vec![0.0; out_knots_len];
+    let mut qw = vec![[0.0; H]; out_knots_len];
+
+    // Bezier degree elevation coefficients bezalfs[i][j].
+    let binom = binomial_table(ph);
+    let mut bezalfs = vec![vec![0.0; p + 1]; ph + 1];
+    bezalfs[0][0] = 1.0;
+    bezalfs[ph][p] = 1.0;
+    for i in 1..=ph2 {
+        let inv = 1.0 / binom[ph][i];
+        let mpi = p.min(i);
+        let j_start = i.saturating_sub(times);
+        for j in j_start..=mpi {
+            bezalfs[i][j] = inv * binom[p][j] * binom[times][i - j];
+        }
+    }
+    for i in (ph2 + 1)..ph {
+        let mpi = p.min(i);
+        let j_start = i.saturating_sub(times);
+        for j in j_start..=mpi {
+            bezalfs[i][j] = bezalfs[ph - i][p - j];
+        }
+    }
+
+    let mut bpts = vec![[0.0; H]; p + 1];
+    let mut ebpts = vec![[0.0; H]; ph + 1];
+    let mut nextbpts = vec![[0.0; H]; p.saturating_sub(1)];
+    let mut alfs = vec![0.0; p.saturating_sub(1)];
+
+    let mut mh = ph;
+    let mut kind = ph + 1;
+    let mut r: isize = -1;
+    let mut a = p;
+    let mut b = p + 1;
+    let mut cind = 1usize;
+    let mut ua = knots[0];
+
+    qw[0] = ctrl_pts[0];
+    for slot in uh.iter_mut().take(ph + 1) {
+        *slot = ua;
+    }
+    bpts[..=p].copy_from_slice(&ctrl_pts[..=p]);
+
+    while b < m {
+        let i_start = b;
+        while b < m && knots[b] == knots[b + 1] {
+            b += 1;
+        }
+        let mul = b - i_start + 1;
+        mh += mul + times;
+        let ub = knots[b];
+        let oldr = r;
+        r = (p as isize) - (mul as isize);
+
+        let lbz = if oldr > 0 {
+            ((oldr + 2) / 2) as usize
+        } else {
+            1
+        };
+        let rbz = if r > 0 {
+            ph - (r as usize).div_ceil(2)
+        } else {
+            ph
+        };
+
+        if r > 0 {
+            let r_u = r as usize;
+            let numer = ub - ua;
+            for k in ((mul + 1)..=p).rev() {
+                alfs[k - mul - 1] = numer / (knots[a + k] - ua);
+            }
+            for j in 1..=r_u {
+                let save = r_u - j;
+                let s = mul + j;
+                for k in (s..=p).rev() {
+                    let alpha = alfs[k - s];
+                    bpts[k] = lerp_arr(bpts[k - 1], bpts[k], alpha);
+                }
+                nextbpts[save] = bpts[p];
+            }
+        }
+
+        for i in lbz..=ph {
+            let mut acc = [0.0; H];
+            let mpi = p.min(i);
+            let j_start = i.saturating_sub(times);
+            for j in j_start..=mpi {
+                let c = bezalfs[i][j];
+                for d in 0..H {
+                    acc[d] += c * bpts[j][d];
+                }
+            }
+            ebpts[i] = acc;
+        }
+
+        if oldr > 1 {
+            let oldr_u = oldr as usize;
+            let mut first = kind - 2;
+            let den = ub - ua;
+            let bet = (ub - uh[kind - 1]) / den;
+            for (last, tr) in (kind..).zip(1..oldr_u) {
+                let mut i = first;
+                let mut j = last;
+                let mut kj = j - kind + 1;
+                while (j as isize) - (i as isize) > (tr as isize) {
+                    if i < cind {
+                        let alf = (ub - uh[i]) / (ua - uh[i]);
+                        qw[i] = lerp_arr(qw[i - 1], qw[i], alf);
+                    }
+                    if j >= lbz {
+                        if j - tr <= kind - ph + oldr_u {
+                            let gam = (ub - uh[j - tr]) / den;
+                            ebpts[kj] = lerp_arr(ebpts[kj + 1], ebpts[kj], gam);
+                        } else {
+                            ebpts[kj] = lerp_arr(ebpts[kj + 1], ebpts[kj], bet);
+                        }
+                    }
+                    i += 1;
+                    j -= 1;
+                    kj = kj.saturating_sub(1);
+                }
+                first -= 1;
+            }
+        }
+
+        if a != p {
+            let count = ph - (oldr.max(0) as usize);
+            for _ in 0..count {
+                uh[kind] = ua;
+                kind += 1;
+            }
+        }
+        for pt in &ebpts[lbz..=rbz] {
+            qw[cind] = *pt;
+            cind += 1;
+        }
+
+        if b < m {
+            let r_u = r.max(0) as usize;
+            bpts[..r_u].copy_from_slice(&nextbpts[..r_u]);
+            for j in r_u..=p {
+                bpts[j] = ctrl_pts[b - p + j];
+            }
+            a = b;
+            b += 1;
+            ua = ub;
+        } else {
+            for i in 0..=ph {
+                uh[kind + i] = ub;
+            }
+        }
+    }
+
+    let new_num_ctrl = mh - ph;
+    uh.truncate(mh + 1);
+    qw.truncate(new_num_ctrl);
+
+    Ok(CurveData {
+        knots: uh,
+        ctrl_pts: qw,
     })
 }
 
@@ -1066,6 +1400,102 @@ mod tests {
             qcircle.eval(1.1),
             Err(NurbsError::ParameterOutOfDomain { param: "u", .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn elevate_degree_and_make_compatible_preserve_geometry_and_derivatives()
+    -> Result<(), NurbsError> {
+        // 1. Rational circular arc (multi-span with interior double knots).
+        let arc = NurbsCurve::circle_arc(
+            [1.0, -0.5, 2.0],
+            [1.0, 0.2, 0.0],
+            [0.0, 1.0, 0.3],
+            2.25,
+            0.15,
+            1.65 * PI,
+        )?;
+        for times in [0usize, 1, 2, 3] {
+            let elev = arc.elevate_degree(times)?;
+            assert_eq!(elev.degree(), arc.degree() + times);
+            assert_eq!(elev.domain(), arc.domain());
+            for i in 0..=32 {
+                let u = (i as f64) / 32.0;
+                let d0 = arc.eval_derivatives(u, 2)?;
+                let d1 = elev.eval_derivatives(u, 2)?;
+                for order in 0..=2 {
+                    assert!(
+                        norm3(sub3(d0[order], d1[order])) < 1e-12,
+                        "circle elevate_degree({times}) order {order} err at u={u}"
+                    );
+                }
+            }
+        }
+
+        // 2. Multi-span cubic B-spline with simple and double interior knots on non-unit domain.
+        let cubic = NurbsCurve::from_cartesian_weights(
+            3,
+            vec![2.0, 2.0, 2.0, 2.0, 3.0, 4.5, 4.5, 6.0, 7.0, 7.0, 7.0, 7.0],
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 2.0, 0.5],
+                [2.5, 1.0, 1.5],
+                [4.0, -1.0, 2.0],
+                [5.5, 0.5, 1.0],
+                [6.0, 2.5, -0.5],
+                [7.5, 1.5, 0.0],
+                [9.0, 0.0, 1.0],
+            ],
+            &[1.0, 1.2, 0.8, 1.5, 0.9, 1.1, 1.3, 1.0],
+        )?;
+        for times in [1usize, 2] {
+            let elev = cubic.elevate_degree(times)?;
+            assert_eq!(elev.degree(), 3 + times);
+            let (u0, u1) = cubic.domain();
+            for i in 0..=40 {
+                let u = u0 + (u1 - u0) * ((i as f64) / 40.0);
+                let d0 = cubic.eval_derivatives(u, 2)?;
+                let d1 = elev.eval_derivatives(u, 2)?;
+                for order in 0..=2 {
+                    assert!(
+                        norm3(sub3(d0[order], d1[order])) < 1e-12,
+                        "cubic elevate_degree({times}) order {order} err at u={u}"
+                    );
+                }
+            }
+        }
+
+        // 3. make_compatible across degree-1 line, degree-2 rational arc, and degree-3 spline.
+        let line = NurbsCurve::from_cartesian_weights(
+            1,
+            vec![-1.0, -1.0, 3.0, 3.0],
+            &[[0.0, 0.0, 0.0], [4.0, 2.0, -1.0]],
+            &[1.0, 1.0],
+        )?;
+        let inputs = vec![line.clone(), arc.clone(), cubic.clone()];
+        let compat = NurbsCurve::make_compatible(&inputs)?;
+        assert_eq!(compat.len(), 3);
+        let shared_deg = compat[0].degree();
+        let shared_knots = compat[0].knots();
+        assert_eq!(shared_deg, 3);
+        for (orig, c) in inputs.iter().zip(compat.iter()) {
+            assert_eq!(c.degree(), shared_deg);
+            assert_eq!(c.knots(), shared_knots);
+            assert_eq!(c.domain(), (0.0, 1.0));
+            let (a, b) = orig.domain();
+            let scale = b - a;
+            for i in 0..=30 {
+                let t = (i as f64) / 30.0;
+                let u_orig = a + t * scale;
+                let d_orig = orig.eval_derivatives(u_orig, 2)?;
+                let d_comp = c.eval_derivatives(t, 2)?;
+                assert!(norm3(sub3(d_orig[0], d_comp[0])) < 1e-12);
+                assert!(norm3(sub3(d_orig[1], scale3(d_comp[1], 1.0 / scale))) < 1e-12);
+                assert!(norm3(sub3(d_orig[2], scale3(d_comp[2], 1.0 / (scale * scale)))) < 1e-12);
+            }
+        }
+
+        assert!(NurbsCurve::make_compatible(&[]).is_err());
         Ok(())
     }
 }

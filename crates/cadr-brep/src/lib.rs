@@ -6,6 +6,7 @@ mod error;
 mod fillet;
 mod generators;
 mod history;
+mod knit;
 mod mass_props;
 mod sewing;
 mod ssi;
@@ -32,6 +33,9 @@ pub use history::{
     VertexSignature, resolve_edge, resolve_edge_in_model, resolve_face, resolve_face_in_model,
     resolve_vertex, resolve_vertex_in_model,
 };
+pub use knit::{
+    BoundaryFillSpec, KnitReport, boundary_surface, boundary_surface_with_spec, knit_faces,
+};
 pub use mass_props::{MassProperties, combine_mass_properties};
 pub use sewing::{SewConfig, SewReport, sew_faces};
 pub use ssi::{
@@ -46,8 +50,9 @@ pub use surface::{
     intersect_line_sphere, intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere,
 };
 pub use sweep::{
-    LoftSpec, SweepFrame, SweepSpec, compute_rmf_frames, loft_solid, loft_solid_into, sweep_solid,
-    sweep_solid_into,
+    EndCondition, LoftSpec, NurbsLoftSpec, NurbsSweepSpec, SweepFrame, SweepSpec,
+    compute_rmf_frames, loft_nurbs_solid, loft_solid, loft_solid_into, sweep_nurbs_solid,
+    sweep_solid, sweep_solid_into,
 };
 pub use tessellate::{
     RenderMeshF32, TessellatedEdge, TessellatedMesh, TessellationConfig, TessellationLod,

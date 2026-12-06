@@ -235,7 +235,7 @@ pub fn orient2d(pa: [f64; 2], pb: [f64; 2], pc: [f64; 2]) -> Result<Orientation,
 
     let errbound = CCWERRBOUND_A * detsum;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     orient2d_adapt(pa, pb, pc, detsum)
@@ -270,7 +270,7 @@ fn orient2d_adapt(
     let mut det = estimate(&b_exp);
     let mut errbound = CCWERRBOUND_B * detsum;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let acxtail = two_diff_tail(pa[0], pc[0], acx);
@@ -285,7 +285,7 @@ fn orient2d_adapt(
     errbound = CCWERRBOUND_C * detsum + RESULTERRBOUND * det.abs();
     det += (acx * bcytail + bcy * acxtail) - (acy * bcxtail + bcx * acytail);
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let mut c1 = SmallExpansion::<16>::new();
@@ -445,7 +445,7 @@ fn orient3d_adapt(
     let mut det = estimate(fin1.as_slice());
     let mut errbound = O3DERRBOUND_B * permanent;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let adxtail = two_diff_tail(pa[0], pd[0], adx);
@@ -479,7 +479,7 @@ fn orient3d_adapt(
         + (cdz * ((adx * bdytail + bdy * adxtail) - (ady * bdxtail + bdx * adytail))
             + cdztail * (adx * bdy - ady * bdx));
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let mut fin2 = SmallExpansion::<192>::new();
@@ -727,7 +727,7 @@ fn incircle_adapt(
     let mut det = estimate(fin.as_slice());
     let mut errbound = ICCERRBOUND_B * permanent;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let adxtail = two_diff_tail(pa[0], pd[0], adx);
@@ -759,7 +759,7 @@ fn incircle_adapt(
             + 2.0 * (cdx * cdxtail + cdy * cdytail) * (adx * bdy - ady * bdx));
 
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     incircle_exact(pa, pb, pc, pd)
@@ -1019,7 +1019,7 @@ fn insphere_adapt(
     let mut det = estimate(fin.as_slice());
     let mut errbound = ISPERRBOUND_B * permanent;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     let aextail = two_diff_tail(pa[0], pe[0], aex);
@@ -1098,7 +1098,7 @@ fn insphere_adapt(
     errbound = ISPERRBOUND_C * permanent + RESULTERRBOUND * det.abs();
     det += corr_a + corr_b + corr_c + corr_d;
     if det >= errbound || -det >= errbound {
-        return Ok(Orientation::from_sign_nonzero(det));
+        return Ok(Orientation::from_f64(det));
     }
 
     insphere_exact(pa, pb, pc, pd, pe)
@@ -1709,6 +1709,38 @@ mod tests {
         assert_eq!(
             insphere(ba, bb, bc, bd, [2.0 * tiny_tail, 1.0, 1.0])?,
             insphere_rational(ba, bb, bc, bd, [2.0 * tiny_tail, 1.0, 1.0])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_permanent_exact_zero_predicates() -> Result<(), PredicateError> {
+        assert_eq!(
+            orient2d([2000.0, 0.0], [3250.0, 0.0], [2000.0, 0.0])?,
+            Orientation::Zero
+        );
+        assert_eq!(
+            orient3d(
+                [2000.0, 0.0, 300.0],
+                [3250.0, 0.0, 0.0],
+                [2000.0, 0.0, 0.0],
+                [2000.0, 0.0, 600.0],
+            )?,
+            Orientation::Zero
+        );
+        assert_eq!(
+            incircle([0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0])?,
+            Orientation::Zero
+        );
+        assert_eq!(
+            insphere(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [2.0, 2.0, 0.0],
+            )?,
+            Orientation::Zero
         );
         Ok(())
     }

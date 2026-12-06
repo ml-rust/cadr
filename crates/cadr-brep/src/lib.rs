@@ -10,6 +10,8 @@ mod mass_props;
 mod sewing;
 mod ssi;
 mod surface;
+mod sweep;
+mod tessellate;
 mod tolerant;
 mod topology;
 mod trim;
@@ -42,6 +44,14 @@ pub use surface::{
     PlaneCylinderIntersection, PlanePlaneIntersection, PlaneSphereIntersection, Surface,
     SurfaceDerivatives, SurfaceKind, intersect_line_cylinder, intersect_line_plane,
     intersect_line_sphere, intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere,
+};
+pub use sweep::{
+    LoftSpec, SweepFrame, SweepSpec, compute_rmf_frames, loft_solid, loft_solid_into, sweep_solid,
+    sweep_solid_into,
+};
+pub use tessellate::{
+    RenderMeshF32, TessellatedEdge, TessellatedMesh, TessellationConfig, TessellationLod,
+    tessellate_solid,
 };
 pub use tolerant::{
     DEFAULT_EXACT_TOL, DEFAULT_SEWING_MAX_TOL, ToleranceReport, ToleranceViolation,

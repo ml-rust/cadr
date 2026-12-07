@@ -3,6 +3,7 @@
 mod arena;
 mod boolean;
 mod bvh;
+pub mod continuity;
 mod error;
 mod fillet;
 mod generators;
@@ -23,6 +24,10 @@ mod trim;
 pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 pub use boolean::{BooleanOp, boolean_solids};
 pub use bvh::{BvhAabb, BvhClosestPoint, BvhTriangleHit, TriangleBvh};
+pub use continuity::{
+    ContinuityConfig, ContinuityGrade, ContinuityReport, EdgeContinuitySample,
+    measure_surface_continuity,
+};
 pub use error::BrepError;
 pub use fillet::{RadiusLaw, chamfer_edges, fillet_edges, fillet_edges_variable};
 pub use generators::{

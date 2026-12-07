@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr_brep::{BrepModel, Curve, Curve2d, FaceId, SewConfig, SolidId, Surface, sew_faces};
+use cadr_nurbs::{NurbsCurve, NurbsCurve2d, basis_funs, find_span};
 
 use crate::error::MeshError;
 use crate::half_edge::{
@@ -12,7 +13,8 @@ use crate::half_edge::{
 };
 use crate::surface_fit::{
     FitConfig, FittedSurface, MeshFaceGeom, MeshToBRepReport, PcaUvFrame,
-    collect_cluster_boundary_edges, fit_patch_surface, segment_mesh, vertex_cluster_incidence,
+    collect_cluster_boundary_edges, fit_circle_2d, fit_patch_surface, jacobi_eigen_3x3,
+    segment_mesh, solve_linear_multi, vertex_cluster_incidence,
 };
 
 /// Clusters coplanar triangles of a closed manifold `mesh` within `angle_tol_deg` degrees,
@@ -256,7 +258,7 @@ pub fn mesh_to_brep(
 }
 
 /// Segments a manifold triangle `mesh` into smooth regions via dihedral angle and curvature
-/// clustering, fits analytic (`Plane`, `Cylinder`, `Sphere`, `Cone`) or freeform `Nurbs`
+/// clustering, fits analytic (`Plane`, `Cylinder`, `Sphere`, `Cone`, `Torus`) or freeform `Nurbs`
 /// surfaces within `config.tolerance_mm`, and sews the resulting faces into a B-Rep model.
 ///
 /// Returns `(model, solid_id, report)` where `solid_id` is `Some` and `report.watertight` is
@@ -291,6 +293,7 @@ pub fn mesh_to_brep_analytic(
         cylinder_count: 0,
         sphere_count: 0,
         cone_count: 0,
+        torus_count: 0,
         nurbs_count: 0,
         max_fit_error_mm: 0.0,
         watertight: false,
@@ -317,6 +320,7 @@ pub fn mesh_to_brep_analytic(
                 curved_clusters.insert(cid);
             }
             Surface::Torus { .. } => {
+                report.torus_count += 1;
                 curved_clusters.insert(cid);
             }
         }
@@ -348,6 +352,12 @@ pub fn mesh_to_brep_analytic(
 
     // Tight collinearity threshold for planar boundary simplification so curved rims stay intact.
     let planar_sin_tol = 1e-3_f64;
+    let curve_ctx = CurvedTrimContext {
+        vert_clusters: &vert_clusters,
+        corner_cos: config.feature_angle_deg.to_radians().cos(),
+        tol: (config.tolerance_mm * 0.25).max(1e-4),
+        bbox_diag: geom.bbox_diag,
+    };
 
     for (cid, (raw_loops, fit)) in cluster_loops.iter().zip(fitted_patches.iter()).enumerate() {
         let fid = match &fit.surface {
@@ -363,6 +373,22 @@ pub fn mesh_to_brep_analytic(
                 *axis,
                 *ref_dir,
                 *radius,
+                fit.sense,
+            )?,
+            Surface::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                minor_radius,
+            } if raw_loops.is_empty() => build_closed_torus_face(
+                &mut model,
+                staging_shell,
+                *center,
+                *axis,
+                *ref_dir,
+                *major_radius,
+                *minor_radius,
                 fit.sense,
             )?,
             Surface::Cylinder { .. } if raw_loops.len() == 2 => {
@@ -403,6 +429,7 @@ pub fn mesh_to_brep_analytic(
                         fit.sense,
                         &raw_loops[0],
                         vertices,
+                        &curve_ctx,
                     )?
                 }
             }
@@ -459,6 +486,22 @@ pub fn mesh_to_brep_analytic(
                         let ce_sense = if is_outer { aligned } else { !aligned };
                         return Ok(vec![(e_rim, ce_sense, None)]);
                     }
+                    let touches_curved = ring.iter().any(|&vi| {
+                        vert_clusters[vi]
+                            .iter()
+                            .any(|other| curved_clusters.contains(other))
+                    });
+                    if touches_curved {
+                        return build_curved_loop_coedges(
+                            model,
+                            ring,
+                            vertices,
+                            &curve_ctx,
+                            None::<&dyn Fn([f64; 3]) -> Result<[f64; 2], MeshError>>,
+                            false,
+                            false,
+                        );
+                    }
                     let simp = simplify_collinear_loop_preserving_curved(
                         ring,
                         vertices,
@@ -510,6 +553,7 @@ pub fn mesh_to_brep_analytic(
                     raw_loops,
                     vertices,
                     frame,
+                    &curve_ctx,
                 )?
             }
             _ => {
@@ -518,19 +562,37 @@ pub fn mesh_to_brep_analytic(
                         "curved cluster {cid} produced no closed boundary loops"
                     )));
                 }
-                let outer_coedges = build_loop_coedges_with_surface_uv(
+                let periodic_u = matches!(
+                    fit.surface,
+                    Surface::Cylinder { .. }
+                        | Surface::Cone { .. }
+                        | Surface::Sphere { .. }
+                        | Surface::Torus { .. }
+                );
+                let periodic_v = matches!(fit.surface, Surface::Torus { .. });
+                let uv_proj = |p: [f64; 3]| -> Result<[f64; 2], MeshError> {
+                    let (u, v) = fit.surface.uv_project(p)?;
+                    Ok([u, v])
+                };
+                let outer_coedges = build_curved_loop_coedges(
                     &mut model,
                     &raw_loops[0],
                     vertices,
-                    &fit.surface,
+                    &curve_ctx,
+                    Some(&uv_proj),
+                    periodic_u,
+                    periodic_v,
                 )?;
                 let mut inner_coedges_list = Vec::new();
                 for ring in raw_loops.iter().skip(1) {
-                    inner_coedges_list.push(build_loop_coedges_with_surface_uv(
+                    inner_coedges_list.push(build_curved_loop_coedges(
                         &mut model,
                         ring,
                         vertices,
-                        &fit.surface,
+                        &curve_ctx,
+                        Some(&uv_proj),
+                        periodic_u,
+                        periodic_v,
                     )?);
                 }
                 model.add_face_with_loops(
@@ -599,6 +661,72 @@ fn build_closed_sphere_face(
         ),
     ];
     let surf = Surface::sphere(center, axis, Some(ref_dir), radius)?;
+    Ok(model.add_face_with_loops(shell, surf, sense, &outer_coedges, &[])?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_closed_torus_face(
+    model: &mut BrepModel,
+    shell: cadr_brep::ShellId,
+    center: [f64; 3],
+    axis: [f64; 3],
+    ref_dir: [f64; 3],
+    major_radius: f64,
+    minor_radius: f64,
+    sense: bool,
+) -> Result<FaceId, MeshError> {
+    if minor_radius >= major_radius {
+        return Err(MeshError::DegenerateGeometry(format!(
+            "closed torus requires minor_radius < major_radius, got R={major_radius}, r={minor_radius}"
+        )));
+    }
+    let p0 = add3(center, scale3(ref_dir, major_radius + minor_radius));
+    let v0 = model.add_vertex(p0)?;
+
+    let c_u = Curve::circle(center, axis, Some(ref_dir), major_radius + minor_radius)?;
+    let tube_center = add3(center, scale3(ref_dir, major_radius));
+    let meridian_axis = cross3(ref_dir, axis);
+    let c_v = Curve::circle(tube_center, meridian_axis, Some(ref_dir), minor_radius)?;
+
+    let e_u = model.add_edge(v0, v0, c_u, (0.0, TAU));
+    let e_v = model.add_edge(v0, v0, c_v, (0.0, TAU));
+
+    let outer_coedges = vec![
+        (
+            e_u,
+            true,
+            Some(Curve2d::Line {
+                origin: [0.0, 0.0],
+                dir: [1.0, 0.0],
+            }),
+        ),
+        (
+            e_v,
+            true,
+            Some(Curve2d::Line {
+                origin: [TAU, 0.0],
+                dir: [0.0, 1.0],
+            }),
+        ),
+        (
+            e_u,
+            false,
+            Some(Curve2d::Line {
+                origin: [0.0, TAU],
+                dir: [1.0, 0.0],
+            }),
+        ),
+        (
+            e_v,
+            false,
+            Some(Curve2d::Line {
+                origin: [0.0, 0.0],
+                dir: [0.0, 1.0],
+            }),
+        ),
+    ];
+
+    let surf = Surface::torus(center, axis, Some(ref_dir), major_radius, minor_radius)?;
     Ok(model.add_face_with_loops(shell, surf, sense, &outer_coedges, &[])?)
 }
 
@@ -948,6 +1076,7 @@ fn build_cone_face(
     sense: bool,
     base_ring: &[usize],
     vertices: &[crate::half_edge::HalfEdgeVertex],
+    curve_ctx: &CurvedTrimContext<'_>,
 ) -> Result<FaceId, MeshError> {
     let Surface::Cone { apex, .. } = *surface else {
         return Err(MeshError::BrepConversionFailed(
@@ -1014,10 +1143,23 @@ fn build_cone_face(
         return Ok(model.add_face_with_loops(shell, surface.clone(), sense, &coedges, &[])?);
     }
 
-    let outer_coedges = build_loop_coedges_with_surface_uv(model, base_ring, vertices, surface)?;
+    let uv_proj = |p: [f64; 3]| -> Result<[f64; 2], MeshError> {
+        let (u, v) = surface.uv_project(p)?;
+        Ok([u, v])
+    };
+    let outer_coedges = build_curved_loop_coedges(
+        model,
+        base_ring,
+        vertices,
+        curve_ctx,
+        Some(&uv_proj),
+        true,
+        false,
+    )?;
     Ok(model.add_face_with_loops(shell, surface.clone(), sense, &outer_coedges, &[])?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_nurbs_face(
     model: &mut BrepModel,
     shell: cadr_brep::ShellId,
@@ -1026,6 +1168,7 @@ fn build_nurbs_face(
     raw_loops: &[Vec<usize>],
     vertices: &[crate::half_edge::HalfEdgeVertex],
     frame: PcaUvFrame,
+    curve_ctx: &CurvedTrimContext<'_>,
 ) -> Result<FaceId, MeshError> {
     let mut loop_areas: Vec<(usize, f64)> = Vec::with_capacity(raw_loops.len());
     for (li, ring) in raw_loops.iter().enumerate() {
@@ -1043,33 +1186,506 @@ fn build_nurbs_face(
             MeshError::BrepConversionFailed("NURBS patch has no outer boundary loop".to_string())
         })?;
 
-    let build_nurbs_loop =
-        |model: &mut BrepModel,
-         ring: &[usize]|
-         -> Result<Vec<(cadr_brep::EdgeId, bool, Option<Curve2d>)>, MeshError> {
-            let n = ring.len();
-            let mut brep_verts = Vec::with_capacity(n);
-            let mut uvs = Vec::with_capacity(n + 1);
-            for &vi in ring {
-                brep_verts.push(model.add_vertex(vertices[vi].position)?);
-                uvs.push(frame.project(vertices[vi].position));
-            }
-            uvs.push(uvs[0]);
-            let mut coedges = Vec::with_capacity(n);
-            push_ring_coedges_with_uvs(model, ring, &brep_verts, &uvs, vertices, &mut coedges)?;
-            Ok(coedges)
-        };
+    let uv_proj = |p: [f64; 3]| -> Result<[f64; 2], MeshError> { Ok(frame.project(p)) };
 
-    let outer_coedges = build_nurbs_loop(model, &raw_loops[outer_idx])?;
+    let outer_coedges = build_curved_loop_coedges(
+        model,
+        &raw_loops[outer_idx],
+        vertices,
+        curve_ctx,
+        Some(&uv_proj),
+        false,
+        false,
+    )?;
     let mut inner_coedges_list = Vec::new();
     for (li, ring) in raw_loops.iter().enumerate() {
         if li == outer_idx {
             continue;
         }
-        inner_coedges_list.push(build_nurbs_loop(model, ring)?);
+        inner_coedges_list.push(build_curved_loop_coedges(
+            model,
+            ring,
+            vertices,
+            curve_ctx,
+            Some(&uv_proj),
+            false,
+            false,
+        )?);
     }
 
     Ok(model.add_face_with_loops(shell, surface, sense, &outer_coedges, &inner_coedges_list)?)
+}
+
+struct CurvedTrimContext<'a> {
+    vert_clusters: &'a [BTreeSet<usize>],
+    corner_cos: f64,
+    tol: f64,
+    bbox_diag: f64,
+}
+
+fn build_curved_loop_coedges<F>(
+    model: &mut BrepModel,
+    ring: &[usize],
+    vertices: &[crate::half_edge::HalfEdgeVertex],
+    ctx: &CurvedTrimContext<'_>,
+    uv_proj: Option<&F>,
+    periodic_u: bool,
+    periodic_v: bool,
+) -> Result<Vec<(cadr_brep::EdgeId, bool, Option<Curve2d>)>, MeshError>
+where
+    F: Fn([f64; 3]) -> Result<[f64; 2], MeshError> + ?Sized,
+{
+    let n = ring.len();
+    if n < 3 {
+        return Err(MeshError::DegenerateGeometry(
+            "curved boundary loop has fewer than 3 vertices".to_string(),
+        ));
+    }
+
+    // Identify sharp geometric or topological corner indices along the closed ring.
+    let mut corners = Vec::new();
+    for i in 0..n {
+        let vi = ring[i];
+        if ctx.vert_clusters[vi].len() >= 3 {
+            corners.push(i);
+            continue;
+        }
+        let p_prev = vertices[ring[(i + n - 1) % n]].position;
+        let p_curr = vertices[vi].position;
+        let p_next = vertices[ring[(i + 1) % n]].position;
+        if let (Some(d1), Some(d2)) = (
+            normalize3(sub3(p_curr, p_prev)),
+            normalize3(sub3(p_next, p_curr)),
+        ) && dot3(d1, d2) < ctx.corner_cos
+        {
+            corners.push(i);
+        }
+    }
+
+    // Smooth closed loop with no corners: try a single closed Curve::Circle first.
+    if corners.is_empty() {
+        let ring_pts: Vec<[f64; 3]> = ring.iter().map(|&vi| vertices[vi].position).collect();
+        if let Some(arc) = try_fit_closed_circle_3d(&ring_pts, ctx.tol, ctx.bbox_diag) {
+            let p_start = add3(arc.center, scale3(arc.ref_dir, arc.radius));
+            let v_start = model.add_vertex(p_start)?;
+            let curve = Curve::circle(arc.center, arc.axis, Some(arc.ref_dir), arc.radius)?;
+            let t_range = (0.0, TAU);
+            let eid = model.add_edge(v_start, v_start, curve.clone(), t_range);
+            let pcurve = if let Some(proj) = uv_proj {
+                let uv0 = proj(p_start)?;
+                let (pc, _) = build_synchronized_pcurve_for_chain(
+                    &curve, t_range, proj, periodic_u, periodic_v, uv0,
+                )?;
+                Some(pc)
+            } else {
+                None
+            };
+            return Ok(vec![(eid, true, pcurve)]);
+        }
+
+        // Smooth closed non-circular loop: split into two clamped NURBS halves.
+        corners.push(0);
+        corners.push(n / 2);
+    }
+
+    let m = corners.len();
+    let mut corner_brep_verts = Vec::with_capacity(m);
+    for &ci in &corners {
+        corner_brep_verts.push(model.add_vertex(vertices[ring[ci]].position)?);
+    }
+
+    let mut uv_cursor = match uv_proj {
+        Some(proj) => Some(proj(vertices[ring[corners[0]]].position)?),
+        None => None,
+    };
+
+    let mut coedges = Vec::with_capacity(m);
+    for k in 0..m {
+        let start_idx = corners[k];
+        let end_idx = corners[(k + 1) % m];
+        let mut chain_pts = Vec::new();
+        let mut idx = start_idx;
+        loop {
+            chain_pts.push(vertices[ring[idx]].position);
+            if idx == end_idx {
+                break;
+            }
+            idx = (idx + 1) % n;
+        }
+
+        let (curve, t_range) = fit_chain_curve_3d(&chain_pts, ctx.tol, ctx.bbox_diag)?;
+        let eid = model.add_edge(
+            corner_brep_verts[k],
+            corner_brep_verts[(k + 1) % m],
+            curve.clone(),
+            t_range,
+        );
+        let pcurve = if let (Some(proj), Some(uv_start)) = (uv_proj, uv_cursor) {
+            let (pc, uv_end) = build_synchronized_pcurve_for_chain(
+                &curve, t_range, proj, periodic_u, periodic_v, uv_start,
+            )?;
+            uv_cursor = Some(uv_end);
+            Some(pc)
+        } else {
+            None
+        };
+        coedges.push((eid, true, pcurve));
+    }
+
+    Ok(coedges)
+}
+
+fn is_collinear_chain(pts: &[[f64; 3]], tol: f64) -> bool {
+    if pts.len() < 2 {
+        return false;
+    }
+    let p0 = pts[0];
+    let p_end = pts[pts.len() - 1];
+    let seg = sub3(p_end, p0);
+    let len = norm3(seg);
+    if len <= GEOM_EPS {
+        return false;
+    }
+    let dir = scale3(seg, 1.0 / len);
+    let mut prev_t = 0.0_f64;
+    for &p in &pts[1..pts.len() - 1] {
+        let d = sub3(p, p0);
+        let t = dot3(d, dir);
+        if t < prev_t - tol || t > len + tol {
+            return false;
+        }
+        prev_t = t;
+        let perp = sub3(d, scale3(dir, t));
+        if norm3(perp) > tol {
+            return false;
+        }
+    }
+    true
+}
+
+struct ChainPlane {
+    origin: [f64; 3],
+    normal: [f64; 3],
+    u_axis: [f64; 3],
+    v_axis: [f64; 3],
+}
+
+struct FittedCircleArc {
+    center: [f64; 3],
+    axis: [f64; 3],
+    ref_dir: [f64; 3],
+    radius: f64,
+    sweep: f64,
+}
+
+fn fit_chain_plane(pts: &[[f64; 3]], tol: f64) -> Option<ChainPlane> {
+    let n_pts = pts.len() as f64;
+    let mut mean = [0.0; 3];
+    for &p in pts {
+        mean = add3(mean, p);
+    }
+    mean = scale3(mean, 1.0 / n_pts);
+
+    let mut cov = [[0.0; 3]; 3];
+    for &p in pts {
+        let d = sub3(p, mean);
+        for r in 0..3 {
+            for c in 0..3 {
+                cov[r][c] += d[r] * d[c];
+            }
+        }
+    }
+    let (_evals, evecs) = jacobi_eigen_3x3(cov);
+    let normal = evecs[0];
+    for &p in pts {
+        if dot3(sub3(p, mean), normal).abs() > tol {
+            return None;
+        }
+    }
+    let (bx, mut by) = orthonormal_basis(normal)?;
+    if dot3(cross3(bx, by), normal) < 0.0 {
+        by = scale3(by, -1.0);
+    }
+    Some(ChainPlane {
+        origin: mean,
+        normal,
+        u_axis: bx,
+        v_axis: by,
+    })
+}
+
+fn try_fit_closed_circle_3d(pts: &[[f64; 3]], tol: f64, bbox_diag: f64) -> Option<FittedCircleArc> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let plane = fit_chain_plane(pts, tol)?;
+    let mut normal = plane.normal;
+    let pts_2d: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|&p| {
+            let d = sub3(p, plane.origin);
+            [dot3(d, plane.u_axis), dot3(d, plane.v_axis)]
+        })
+        .collect();
+    let (cx, cy, radius) = fit_circle_2d(&pts_2d)?;
+    if !radius.is_finite() || radius <= GEOM_EPS || radius > 1e3 * bbox_diag {
+        return None;
+    }
+    for &[x, y] in &pts_2d {
+        if ((x - cx).hypot(y - cy) - radius).abs() > tol {
+            return None;
+        }
+    }
+
+    let n = pts_2d.len();
+    let mut sweep = 0.0_f64;
+    for i in 0..n {
+        let a = pts_2d[i];
+        let b = pts_2d[(i + 1) % n];
+        let v0 = [a[0] - cx, a[1] - cy];
+        let v1 = [b[0] - cx, b[1] - cy];
+        let cross = v0[0] * v1[1] - v0[1] * v1[0];
+        let dot = v0[0] * v1[0] + v0[1] * v1[1];
+        sweep += cross.atan2(dot);
+    }
+    if (sweep.abs() - TAU).abs() > 0.25 {
+        return None;
+    }
+    if sweep < 0.0 {
+        normal = scale3(normal, -1.0);
+    }
+
+    let center = add3(
+        plane.origin,
+        add3(scale3(plane.u_axis, cx), scale3(plane.v_axis, cy)),
+    );
+    let d0 = sub3(pts[0], center);
+    let d0_in_plane = sub3(d0, scale3(normal, dot3(d0, normal)));
+    let ref_dir = normalize3(d0_in_plane)?;
+    let p_eval = add3(center, scale3(ref_dir, radius));
+    if norm3(sub3(p_eval, pts[0])) > tol {
+        return None;
+    }
+    Some(FittedCircleArc {
+        center,
+        axis: normal,
+        ref_dir,
+        radius,
+        sweep: TAU,
+    })
+}
+
+fn try_fit_circle_arc_3d(pts: &[[f64; 3]], tol: f64, bbox_diag: f64) -> Option<FittedCircleArc> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let plane = fit_chain_plane(pts, tol)?;
+    let mut normal = plane.normal;
+    let pts_2d: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|&p| {
+            let d = sub3(p, plane.origin);
+            [dot3(d, plane.u_axis), dot3(d, plane.v_axis)]
+        })
+        .collect();
+    let (cx, cy, radius) = fit_circle_2d(&pts_2d)?;
+    if !radius.is_finite() || radius <= GEOM_EPS || radius > 1e3 * bbox_diag {
+        return None;
+    }
+    for &[x, y] in &pts_2d {
+        if ((x - cx).hypot(y - cy) - radius).abs() > tol {
+            return None;
+        }
+    }
+
+    let mut sweep = 0.0_f64;
+    let mut pos_steps = 0usize;
+    let mut neg_steps = 0usize;
+    for i in 0..(pts_2d.len() - 1) {
+        let v0 = [pts_2d[i][0] - cx, pts_2d[i][1] - cy];
+        let v1 = [pts_2d[i + 1][0] - cx, pts_2d[i + 1][1] - cy];
+        let cross = v0[0] * v1[1] - v0[1] * v1[0];
+        let dot = v0[0] * v1[0] + v0[1] * v1[1];
+        let dtheta = cross.atan2(dot);
+        if dtheta > 1e-4 {
+            pos_steps += 1;
+        } else if dtheta < -1e-4 {
+            neg_steps += 1;
+        }
+        sweep += dtheta;
+    }
+    if (pos_steps > 0 && neg_steps > 0) || sweep.abs() <= 1e-3 || sweep.abs() >= TAU - 1e-3 {
+        return None;
+    }
+    if sweep < 0.0 {
+        normal = scale3(normal, -1.0);
+        sweep = -sweep;
+    }
+
+    let center = add3(
+        plane.origin,
+        add3(scale3(plane.u_axis, cx), scale3(plane.v_axis, cy)),
+    );
+    let d0 = sub3(pts[0], center);
+    let d0_in_plane = sub3(d0, scale3(normal, dot3(d0, normal)));
+    let ref_dir = normalize3(d0_in_plane)?;
+    let circle = Curve::circle(center, normal, Some(ref_dir), radius).ok()?;
+    if norm3(sub3(circle.eval(0.0), pts[0])) > tol
+        || norm3(sub3(circle.eval(sweep), pts[pts.len() - 1])) > tol
+    {
+        return None;
+    }
+    Some(FittedCircleArc {
+        center,
+        axis: normal,
+        ref_dir,
+        radius,
+        sweep,
+    })
+}
+
+fn fit_chain_curve_3d(
+    pts: &[[f64; 3]],
+    tol: f64,
+    bbox_diag: f64,
+) -> Result<(Curve, (f64, f64)), MeshError> {
+    if pts.len() < 2 {
+        return Err(MeshError::DegenerateGeometry(
+            "boundary chain has fewer than 2 points".to_string(),
+        ));
+    }
+    let p0 = pts[0];
+    let p_end = pts[pts.len() - 1];
+    if pts.len() == 2 || is_collinear_chain(pts, tol) {
+        let seg = sub3(p_end, p0);
+        let len = norm3(seg);
+        if len <= GEOM_EPS {
+            return Err(MeshError::DegenerateGeometry(
+                "zero-length boundary chain".to_string(),
+            ));
+        }
+        let dir = scale3(seg, 1.0 / len);
+        return Ok((Curve::Line { origin: p0, dir }, (0.0, len)));
+    }
+
+    if let Some(arc) = try_fit_circle_arc_3d(pts, tol, bbox_diag) {
+        let circle = Curve::circle(arc.center, arc.axis, Some(arc.ref_dir), arc.radius)?;
+        return Ok((circle, (0.0, arc.sweep)));
+    }
+
+    let deg = 3.min(pts.len() - 1);
+    let nc = NurbsCurve::interpolate(pts, deg).map_err(|e| {
+        MeshError::BrepConversionFailed(format!("boundary NURBS curve interpolation failed: {e}"))
+    })?;
+    let domain = nc.domain();
+    Ok((Curve::nurbs(nc), domain))
+}
+
+fn build_synchronized_pcurve_for_chain<F>(
+    curve: &Curve,
+    t_range: (f64, f64),
+    uv_proj: &F,
+    periodic_u: bool,
+    periodic_v: bool,
+    uv_hint_start: [f64; 2],
+) -> Result<(Curve2d, [f64; 2]), MeshError>
+where
+    F: Fn([f64; 3]) -> Result<[f64; 2], MeshError> + ?Sized,
+{
+    const SAMPLES: usize = 17;
+    let (t0, t1) = t_range;
+    let dt = t1 - t0;
+    if !dt.is_finite() || dt <= GEOM_EPS {
+        return Err(MeshError::DegenerateGeometry(
+            "degenerate curve parameter interval for pcurve".to_string(),
+        ));
+    }
+
+    let mut ts = Vec::with_capacity(SAMPLES);
+    let mut uvs = Vec::with_capacity(SAMPLES);
+    let mut cur_uv = uv_hint_start;
+
+    for j in 0..SAMPLES {
+        let frac = (j as f64) / ((SAMPLES - 1) as f64);
+        let t = t0 + dt * frac;
+        let p = curve.try_eval(t)?;
+        let raw_uv = uv_proj(p)?;
+        let u = if periodic_u {
+            cur_uv[0] + wrap_angle_pi(raw_uv[0] - cur_uv[0])
+        } else {
+            raw_uv[0]
+        };
+        let v = if periodic_v {
+            cur_uv[1] + wrap_angle_pi(raw_uv[1] - cur_uv[1])
+        } else {
+            raw_uv[1]
+        };
+        cur_uv = [u, v];
+        ts.push(t);
+        uvs.push(cur_uv);
+    }
+
+    let uv_start = uvs[0];
+    let uv_end = uvs[SAMPLES - 1];
+    let du_dt = (uv_end[0] - uv_start[0]) / dt;
+    let dv_dt = (uv_end[1] - uv_start[1]) / dt;
+
+    let mut max_lin_dev = 0.0_f64;
+    for j in 1..(SAMPLES - 1) {
+        let s = ts[j] - t0;
+        let u_lin = uv_start[0] + s * du_dt;
+        let v_lin = uv_start[1] + s * dv_dt;
+        let dev = (uvs[j][0] - u_lin).hypot(uvs[j][1] - v_lin);
+        max_lin_dev = max_lin_dev.max(dev);
+    }
+    if max_lin_dev <= 1e-6 {
+        return Ok((
+            Curve2d::Line {
+                origin: [uv_start[0] - t0 * du_dt, uv_start[1] - t0 * dv_dt],
+                dir: [du_dt, dv_dt],
+            },
+            uv_end,
+        ));
+    }
+
+    // Build a clamped cubic NurbsCurve2d parameterized identically on [t0, t1].
+    let deg = 3usize;
+    let m = SAMPLES;
+    let mut knots = Vec::with_capacity(m + deg + 1);
+    knots.extend(std::iter::repeat_n(t0, deg + 1));
+    for j in 1..(m - deg) {
+        let sum: f64 = ts[j..(j + deg)].iter().sum();
+        knots.push(sum / (deg as f64));
+    }
+    knots.extend(std::iter::repeat_n(t1, deg + 1));
+
+    let mut mat = vec![0.0_f64; m * m];
+    let mut rhs_u = Vec::with_capacity(m);
+    let mut rhs_v = Vec::with_capacity(m);
+    for (row, &t) in ts.iter().enumerate() {
+        let span = find_span(m, deg, t, &knots)
+            .map_err(|e| MeshError::BrepConversionFailed(format!("pcurve span error: {e}")))?;
+        let basis = basis_funs(span, t, deg, &knots)
+            .map_err(|e| MeshError::BrepConversionFailed(format!("pcurve basis error: {e}")))?;
+        let base = span - deg;
+        for (a, &b_val) in basis.iter().enumerate() {
+            mat[row * m + (base + a)] = b_val;
+        }
+        rhs_u.push(uvs[row][0]);
+        rhs_v.push(uvs[row][1]);
+    }
+
+    let sols = solve_linear_multi(&mat, m, &[rhs_u, rhs_v]).ok_or_else(|| {
+        MeshError::BrepConversionFailed("singular pcurve collocation system".to_string())
+    })?;
+    let mut ctrl_pts = Vec::with_capacity(m);
+    for k in 0..m {
+        ctrl_pts.push([sols[0][k], sols[1][k], 1.0]);
+    }
+    let nc2d = NurbsCurve2d::new(deg, knots, ctrl_pts).map_err(|e| {
+        MeshError::BrepConversionFailed(format!("pcurve NURBS construction failed: {e}"))
+    })?;
+    Ok((Curve2d::nurbs(nc2d), uv_end))
 }
 
 fn wrap_angle_pi(mut d: f64) -> f64 {
@@ -1139,23 +1755,6 @@ fn push_ring_coedges_with_uvs(
         out.push((eid, true, pcurve));
     }
     Ok(())
-}
-
-fn build_loop_coedges_with_surface_uv(
-    model: &mut BrepModel,
-    ring: &[usize],
-    vertices: &[crate::half_edge::HalfEdgeVertex],
-    surface: &Surface,
-) -> Result<Vec<(cadr_brep::EdgeId, bool, Option<Curve2d>)>, MeshError> {
-    let (u0, _) = surface.uv_project(vertices[ring[0]].position)?;
-    let (uvs, _) = unwrap_ring_uvs(ring, vertices, surface, u0)?;
-    let mut brep_verts = Vec::with_capacity(ring.len());
-    for &vi in ring {
-        brep_verts.push(model.add_vertex(vertices[vi].position)?);
-    }
-    let mut coedges = Vec::with_capacity(ring.len());
-    push_ring_coedges_with_uvs(model, ring, &brep_verts, &uvs, vertices, &mut coedges)?;
-    Ok(coedges)
 }
 
 fn simplify_collinear_loop_preserving_curved(
@@ -1493,6 +2092,84 @@ mod tests {
         HalfEdgeMesh::from_indexed_triangles(&verts, &tris)
     }
 
+    fn make_tessellated_torus(
+        center: [f64; 3],
+        axis_raw: [f64; 3],
+        major_radius: f64,
+        minor_radius: f64,
+        n_u: usize,
+        n_v: usize,
+    ) -> Result<HalfEdgeMesh, MeshError> {
+        let axis = normalize3(axis_raw)
+            .ok_or_else(|| MeshError::InvalidInput("zero torus axis in test helper".to_string()))?;
+        let (u_dir, mut v_dir) = orthonormal_basis(axis).ok_or_else(|| {
+            MeshError::InvalidInput("failed torus basis in test helper".to_string())
+        })?;
+        if dot3(cross3(u_dir, v_dir), axis) < 0.0 {
+            v_dir = scale3(v_dir, -1.0);
+        }
+
+        let mut verts = Vec::with_capacity(n_u * n_v);
+        for iu in 0..n_u {
+            let u = TAU * (iu as f64) / (n_u as f64);
+            let radial = add3(scale3(u_dir, u.cos()), scale3(v_dir, u.sin()));
+            for iv in 0..n_v {
+                let v = TAU * (iv as f64) / (n_v as f64);
+                let r_ring = major_radius + minor_radius * v.cos();
+                let p = add3(
+                    center,
+                    add3(scale3(radial, r_ring), scale3(axis, minor_radius * v.sin())),
+                );
+                verts.push(p);
+            }
+        }
+
+        let mut tris = Vec::with_capacity(2 * n_u * n_v);
+        for iu in 0..n_u {
+            let iu_next = (iu + 1) % n_u;
+            for iv in 0..n_v {
+                let iv_next = (iv + 1) % n_v;
+                let a = iu * n_v + iv;
+                let b = iu_next * n_v + iv;
+                let c = iu_next * n_v + iv_next;
+                let d = iu * n_v + iv_next;
+                tris.push([a, b, c]);
+                tris.push([a, c, d]);
+            }
+        }
+        HalfEdgeMesh::from_indexed_triangles(&verts, &tris)
+    }
+
+    fn make_tessellated_partial_cylinder(
+        radius: f64,
+        height: f64,
+        sweep: f64,
+        nu: usize,
+        nv: usize,
+    ) -> Result<HalfEdgeMesh, MeshError> {
+        let mut verts = Vec::with_capacity((nu + 1) * (nv + 1));
+        for iv in 0..=nv {
+            let z = height * (iv as f64) / (nv as f64);
+            for iu in 0..=nu {
+                let ang = sweep * (iu as f64) / (nu as f64);
+                verts.push([radius * ang.cos(), radius * ang.sin(), z]);
+            }
+        }
+        let stride = nu + 1;
+        let mut tris = Vec::with_capacity(2 * nu * nv);
+        for iv in 0..nv {
+            for iu in 0..nu {
+                let v00 = iv * stride + iu;
+                let v10 = v00 + 1;
+                let v01 = v00 + stride;
+                let v11 = v01 + 1;
+                tris.push([v00, v10, v11]);
+                tris.push([v00, v11, v01]);
+            }
+        }
+        HalfEdgeMesh::from_indexed_triangles(&verts, &tris)
+    }
+
     fn make_tessellated_saddle(nx: usize, ny: usize) -> Result<HalfEdgeMesh, MeshError> {
         let mut verts = Vec::with_capacity((nx + 1) * (ny + 1));
         for iy in 0..=ny {
@@ -1637,6 +2314,7 @@ mod tests {
         assert_eq!(report.cylinder_count, 0);
         assert_eq!(report.sphere_count, 0);
         assert_eq!(report.cone_count, 0);
+        assert_eq!(report.torus_count, 0);
         assert!(
             report.max_fit_error_mm < cfg.tolerance_mm,
             "NURBS fit error {} exceeded tolerance {}",
@@ -1648,6 +2326,111 @@ mod tests {
             .iter()
             .any(|(_, f)| matches!(f.surface, Surface::Nurbs(_)));
         assert!(has_nurbs, "expected Surface::Nurbs face in B-Rep");
+
+        let nurbs_edge_count = model
+            .edges
+            .iter()
+            .filter(|(_, e)| matches!(e.curve, Curve::Nurbs(_)))
+            .count();
+        let line_edge_count = model
+            .edges
+            .iter()
+            .filter(|(_, e)| matches!(e.curve, Curve::Line { .. }))
+            .count();
+        assert_eq!(
+            nurbs_edge_count, 4,
+            "expected 4 curved NURBS trim edges on saddle patch, got {nurbs_edge_count}"
+        );
+        assert_eq!(
+            line_edge_count, 0,
+            "saddle curved trim borders must not fall back to chordwise Curve::Line"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_to_brep_analytic_recovers_torus() -> Result<(), MeshError> {
+        let true_center = [1.5, -2.5, 3.0];
+        let true_axis = normalize3([1.0, 2.0, 3.0])
+            .ok_or_else(|| MeshError::InvalidInput("zero axis".to_string()))?;
+        let true_major = 20.0;
+        let true_minor = 5.0;
+        let mesh = make_tessellated_torus(true_center, true_axis, true_major, true_minor, 48, 24)?;
+        let cfg = FitConfig {
+            tolerance_mm: 0.05,
+            ..FitConfig::default()
+        };
+        let (model, solid_id, report) = mesh_to_brep_analytic(&mesh, &cfg)?;
+        assert!(report.watertight, "torus B-Rep must be watertight");
+        assert!(solid_id.is_some());
+        assert_eq!(report.torus_count, 1);
+        assert_eq!(report.plane_count, 0);
+        assert_eq!(report.cylinder_count, 0);
+        assert_eq!(report.sphere_count, 0);
+        assert_eq!(report.cone_count, 0);
+        assert_eq!(report.nurbs_count, 0);
+
+        let mut found_torus = false;
+        for (_, face) in model.faces.iter() {
+            if let Surface::Torus {
+                center,
+                axis,
+                major_radius,
+                minor_radius,
+                ..
+            } = face.surface
+            {
+                found_torus = true;
+                assert!(
+                    (major_radius - true_major).abs() < 1e-2,
+                    "torus major radius error too large: got {major_radius}, expected {true_major}"
+                );
+                assert!(
+                    (minor_radius - true_minor).abs() < 1e-2,
+                    "torus minor radius error too large: got {minor_radius}, expected {true_minor}"
+                );
+                assert!(
+                    norm3(sub3(center, true_center)) < 1e-2,
+                    "torus center error too large: got {center:?}"
+                );
+                let axis_dot = dot3(axis, true_axis).abs();
+                assert!(axis_dot > 0.999, "torus axis dot too low: got {axis_dot}");
+            }
+        }
+        assert!(found_torus, "expected a Surface::Torus face in B-Rep");
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_to_brep_analytic_partial_cylinder_emits_circular_arc_trims() -> Result<(), MeshError> {
+        let mesh = make_tessellated_partial_cylinder(10.0, 20.0, FRAC_PI_2, 16, 16)?;
+        let cfg = FitConfig {
+            tolerance_mm: 0.05,
+            ..FitConfig::default()
+        };
+        let (model, _solid_id, report) = mesh_to_brep_analytic(&mesh, &cfg)?;
+        assert_eq!(report.cylinder_count, 1);
+        assert_eq!(report.plane_count, 0);
+        assert_eq!(report.nurbs_count, 0);
+
+        let circle_edges = model
+            .edges
+            .iter()
+            .filter(|(_, e)| matches!(e.curve, Curve::Circle { .. }))
+            .count();
+        let line_edges = model
+            .edges
+            .iter()
+            .filter(|(_, e)| matches!(e.curve, Curve::Line { .. }))
+            .count();
+        assert_eq!(
+            circle_edges, 2,
+            "expected 2 Curve::Circle arc trims on partial cylinder, got {circle_edges}"
+        );
+        assert_eq!(
+            line_edges, 2,
+            "expected 2 straight Curve::Line generator trims on partial cylinder, got {line_edges}"
+        );
         Ok(())
     }
 }

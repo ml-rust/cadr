@@ -103,6 +103,8 @@ pub struct MeshToBRepReport {
     pub sphere_count: usize,
     /// Number of reconstructed conical faces.
     pub cone_count: usize,
+    /// Number of reconstructed toroidal faces.
+    pub torus_count: usize,
     /// Number of reconstructed freeform NURBS faces.
     pub nurbs_count: usize,
     /// Maximum point-to-surface fitting deviation across all reconstructed faces (mm).
@@ -266,7 +268,7 @@ pub(crate) fn segment_mesh(
             continue;
         }
         let cid = clusters.len();
-        let seed_flat = face_smooth_deg[seed] >= 2 && face_curv_mag[seed] <= flat_eps;
+        let seed_flat = face_smooth_deg[seed] == 3 && face_curv_mag[seed] <= flat_eps;
 
         let mut members = Vec::new();
         let mut queue = VecDeque::new();
@@ -292,9 +294,10 @@ pub(crate) fn segment_mesh(
                 if dot3(geom.normals[f], geom.normals[nf]) < cos_feat {
                     continue;
                 }
-                // Only apply curvature gates when both faces have >= 2 smooth neighbors
-                // so boundary-corner triangles along asymptotic directions are not split off.
-                if face_smooth_deg[f] >= 2 && face_smooth_deg[nf] >= 2 {
+                // Only apply curvature gates when both faces are fully interior (3 smooth
+                // neighbors) so open/feature boundary triangles on ruled surfaces whose
+                // remaining 2 smooth neighbors lie along flat rulings are not split off.
+                if face_smooth_deg[f] == 3 && face_smooth_deg[nf] == 3 {
                     // Gate 2: flat vs curved separation (detects tangent plane-to-cylinder blends).
                     let nf_flat = face_curv_mag[nf] <= flat_eps;
                     if seed_flat != nf_flat {
@@ -366,12 +369,13 @@ pub(crate) fn fit_patch_surface(
         return Ok(plane_fit);
     }
 
-    // 2. Try analytic quadrics when patch has enough triangles.
+    // 2. Try analytic quadrics and torus when patch has enough triangles:
+    //    Plane (above) -> Sphere / Cylinder / Cone -> Torus -> Nurbs.
     if members.len() >= config.min_quadric_triangles {
         let mut best_quadric: Option<FittedSurface> = None;
         let candidates = [
-            fit_cylinder(&points, geom, members)?,
             fit_sphere(&points, geom, members)?,
+            fit_cylinder(&points, geom, members)?,
             fit_cone(&points, geom, members)?,
         ];
         for cand in candidates.into_iter().flatten() {
@@ -387,6 +391,12 @@ pub(crate) fn fit_patch_surface(
         }
         if let Some(q) = best_quadric {
             return Ok(q);
+        }
+
+        if let Some(torus_fit) = fit_torus_patch(&points, geom, members)?
+            && torus_fit.max_error <= config.tolerance_mm
+        {
+            return Ok(torus_fit);
         }
     }
 
@@ -735,7 +745,7 @@ fn fit_cylinder(
 }
 
 /// 2D Kasa linear least-squares circle fit followed by Gauss-Newton geometric refinement.
-fn fit_circle_2d(pts: &[[f64; 2]]) -> Option<(f64, f64, f64)> {
+pub(crate) fn fit_circle_2d(pts: &[[f64; 2]]) -> Option<(f64, f64, f64)> {
     if pts.len() < 3 {
         return None;
     }
@@ -946,6 +956,247 @@ fn fit_cone(
     let rms_err = (sum_sq / n_pts).sqrt();
 
     let surface = Surface::cone(apex, axis, None, half_angle)?;
+    Ok(Some(FittedSurface {
+        surface,
+        sense,
+        max_error: max_err,
+        rms_error: rms_err,
+        nurbs_frame: None,
+    }))
+}
+
+/// Fits a torus via Plucker axis estimation, meridional `(rho, z)` circle fit for `(R, r)`,
+/// and damped 3D Gauss-Newton refinement on `(center, axis, major_radius, minor_radius)`.
+fn fit_torus_patch(
+    points: &[[f64; 3]],
+    geom: &MeshFaceGeom,
+    members: &[usize],
+) -> Result<Option<FittedSurface>, MeshError> {
+    if points.len() < 8 {
+        return Ok(None);
+    }
+
+    let n_pts = points.len() as f64;
+    let mut p_mean = [0.0; 3];
+    for &p in points {
+        p_mean = add3(p_mean, p);
+    }
+    p_mean = scale3(p_mean, 1.0 / n_pts);
+
+    let mut sum_sq_scale = 0.0_f64;
+    for &p in points {
+        sum_sq_scale += norm_sq3(sub3(p, p_mean));
+    }
+    let scale = (sum_sq_scale / n_pts).sqrt();
+    if !scale.is_finite() || scale <= GEOM_EPS {
+        return Ok(None);
+    }
+
+    // Step 1: Surface-of-revolution Plucker moment matrix:
+    // Every normal line intersects the torus axis, so ((q_i x n_i) . a) + (m . n_i) = 0.
+    let mut plucker = [[0.0_f64; 6]; 6];
+    for &fi in members {
+        let q = scale3(sub3(geom.centroids[fi], p_mean), 1.0 / scale);
+        let n = geom.normals[fi];
+        let qn = cross3(q, n);
+        let row = [qn[0], qn[1], qn[2], n[0], n[1], n[2]];
+        let w = geom.areas[fi];
+        for r in 0..6 {
+            for c in 0..6 {
+                plucker[r][c] += w * row[r] * row[c];
+            }
+        }
+    }
+
+    let (evals, evecs) = jacobi_eigen_6x6(plucker);
+    if !evals[5].is_finite() || evals[5] <= GEOM_EPS || evals[0] > 0.1 * evals[5] {
+        return Ok(None);
+    }
+    let eig = evecs[0];
+    let a_raw = [eig[0], eig[1], eig[2]];
+    let a_len = norm3(a_raw);
+    if !a_len.is_finite() || a_len < 1e-4 {
+        return Ok(None);
+    }
+    let mut axis = scale3(a_raw, 1.0 / a_len);
+    let m_local = scale3([eig[3], eig[4], eig[5]], scale / a_len);
+    let c_axis = add3(p_mean, cross3(axis, m_local));
+
+    // Step 2: Project vertices into meridional half-plane (rho, z) and fit tube circle (R, z_c, r).
+    let mut meridional = Vec::with_capacity(points.len());
+    for &p in points {
+        let d = sub3(p, c_axis);
+        let z = dot3(d, axis);
+        let rho = norm3(sub3(d, scale3(axis, z)));
+        meridional.push([rho, z]);
+    }
+    let Some((mut major_radius, z_c, mut minor_radius)) = fit_circle_2d(&meridional) else {
+        return Ok(None);
+    };
+    if !major_radius.is_finite()
+        || !minor_radius.is_finite()
+        || major_radius <= GEOM_EPS
+        || minor_radius <= GEOM_EPS
+        || major_radius > 1e3 * geom.bbox_diag
+        || minor_radius > 1e3 * geom.bbox_diag
+    {
+        return Ok(None);
+    }
+    let mut center = add3(c_axis, scale3(axis, z_c));
+
+    // Step 3: Damped 3D Gauss-Newton refinement minimizing sum (sqrt((rho - R)^2 + z^2) - r)^2.
+    let eval_sse = |c: [f64; 3], ax: [f64; 3], r_maj: f64, r_min: f64| -> f64 {
+        let mut sse = 0.0_f64;
+        for &p in points {
+            let d = sub3(p, c);
+            let z = dot3(d, ax);
+            let rho = norm3(sub3(d, scale3(ax, z)));
+            let res = (rho - r_maj).hypot(z) - r_min;
+            sse += res * res;
+        }
+        sse
+    };
+
+    let mut cur_sse = eval_sse(center, axis, major_radius, minor_radius);
+    let mut damping = 1e-9_f64;
+
+    for _ in 0..15 {
+        let Some((bu, bv)) = orthonormal_basis(axis) else {
+            break;
+        };
+        let mut jtj = vec![0.0_f64; 49];
+        let mut jtr = vec![0.0_f64; 7];
+        for &p in points {
+            let d = sub3(p, center);
+            let z = dot3(d, axis);
+            let q = sub3(d, scale3(axis, z));
+            let rho = norm3(q);
+            if rho <= GEOM_EPS {
+                continue;
+            }
+            let e_r = scale3(q, 1.0 / rho);
+            let dr = rho - major_radius;
+            let dist = dr.hypot(z);
+            if dist <= GEOM_EPS {
+                continue;
+            }
+            let res = dist - minor_radius;
+            let n_r = dr / dist;
+            let n_z = z / dist;
+            let u_r = dot3(e_r, bu);
+            let v_r = dot3(e_r, bv);
+            let jac = [
+                -n_r * u_r,
+                -n_r * v_r,
+                -n_z,
+                major_radius * n_z * u_r,
+                major_radius * n_z * v_r,
+                -n_r,
+                -1.0,
+            ];
+            for row in 0..7 {
+                jtr[row] -= jac[row] * res;
+                for col in 0..7 {
+                    jtj[row * 7 + col] += jac[row] * jac[col];
+                }
+            }
+        }
+        for k in 0..7 {
+            jtj[k * 7 + k] += damping;
+        }
+        let Some(delta) = solve_linear_system(&jtj, 7, &jtr) else {
+            damping *= 10.0;
+            if damping > 1e6 {
+                break;
+            }
+            continue;
+        };
+
+        let next_r_maj = major_radius + delta[5];
+        let next_r_min = minor_radius + delta[6];
+        let next_center = add3(
+            center,
+            add3(
+                add3(scale3(bu, delta[0]), scale3(bv, delta[1])),
+                scale3(axis, delta[2]),
+            ),
+        );
+        let next_axis_opt =
+            normalize3(add3(axis, add3(scale3(bu, delta[3]), scale3(bv, delta[4]))));
+        let valid = next_r_maj.is_finite()
+            && next_r_min.is_finite()
+            && next_r_maj > GEOM_EPS
+            && next_r_min > GEOM_EPS
+            && next_r_maj <= 1e3 * geom.bbox_diag
+            && next_r_min <= 1e3 * geom.bbox_diag;
+
+        if valid && let Some(next_axis) = next_axis_opt {
+            let next_sse = eval_sse(next_center, next_axis, next_r_maj, next_r_min);
+            if next_sse <= cur_sse {
+                center = next_center;
+                axis = next_axis;
+                major_radius = next_r_maj;
+                minor_radius = next_r_min;
+                cur_sse = next_sse;
+                damping = (damping * 0.3).max(1e-12);
+                let step_sq: f64 = delta.iter().map(|v| v * v).sum();
+                if step_sq.sqrt() < 1e-11 {
+                    break;
+                }
+                continue;
+            }
+        }
+        damping *= 10.0;
+        if damping > 1e6 {
+            break;
+        }
+    }
+
+    // Reject degenerate tori that collapse to a sphere (R ~ 0).
+    if major_radius <= 1e-2 * minor_radius {
+        return Ok(None);
+    }
+
+    // Step 4: Check normal agreement with tube radial normals from tube centerline.
+    let mut area_sum = 0.0_f64;
+    let mut dot_sum = 0.0_f64;
+    let mut abs_dot_sum = 0.0_f64;
+    for &fi in members {
+        let d = sub3(geom.centroids[fi], center);
+        let z = dot3(d, axis);
+        let q = sub3(d, scale3(axis, z));
+        let Some(e_r) = normalize3(q) else {
+            return Ok(None);
+        };
+        let tube_center = add3(center, scale3(e_r, major_radius));
+        let Some(n_expected) = normalize3(sub3(geom.centroids[fi], tube_center)) else {
+            return Ok(None);
+        };
+        let proj = dot3(geom.normals[fi], n_expected);
+        let a = geom.areas[fi];
+        area_sum += a;
+        dot_sum += a * proj;
+        abs_dot_sum += a * proj.abs();
+    }
+    if area_sum <= GEOM_EPS || (dot_sum.abs() / area_sum) < 0.85 || (abs_dot_sum / area_sum) < 0.85
+    {
+        return Ok(None);
+    }
+    let sense = dot_sum >= 0.0;
+
+    let mut max_err = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for &p in points {
+        let d = sub3(p, center);
+        let z = dot3(d, axis);
+        let rho = norm3(sub3(d, scale3(axis, z)));
+        let e = ((rho - major_radius).hypot(z) - minor_radius).abs();
+        max_err = max_err.max(e);
+        sum_sq += e * e;
+    }
+    let rms_err = (sum_sq / n_pts).sqrt();
+
+    let surface = Surface::torus(center, axis, None, major_radius, minor_radius)?;
     Ok(Some(FittedSurface {
         surface,
         sense,
@@ -1268,6 +1519,88 @@ pub(crate) fn jacobi_eigen_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]
     (evals, evecs)
 }
 
+/// Cyclic Jacobi eigensolver for a 6x6 real symmetric matrix.
+///
+/// Returns `(eigenvalues, eigenvectors)` sorted in ascending eigenvalue order.
+fn jacobi_eigen_6x6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+    let mut v = [[0.0_f64; 6]; 6];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+
+    for _ in 0..100 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = 0.0_f64;
+        for (i, row) in a.iter().enumerate() {
+            for (j, &val) in row.iter().enumerate().skip(i + 1) {
+                let av = val.abs();
+                if av > max_off {
+                    max_off = av;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if max_off <= 1e-15 {
+            break;
+        }
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        for r in 0..6 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+        }
+        for row in &mut v {
+            let vrp = row[p];
+            let vrq = row[q];
+            row[p] = c * vrp - s * vrq;
+            row[q] = s * vrp + c * vrq;
+        }
+    }
+
+    let mut pairs: [(f64, [f64; 6]); 6] = std::array::from_fn(|col| {
+        let vec = std::array::from_fn(|row| v[row][col]);
+        (a[col][col], vec)
+    });
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let evals = std::array::from_fn(|i| pairs[i].0);
+    let evecs = std::array::from_fn(|i| {
+        let mut vec = pairs[i].1;
+        let len = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if len > GEOM_EPS {
+            for x in &mut vec {
+                *x /= len;
+            }
+        }
+        vec
+    });
+    (evals, evecs)
+}
+
 /// Solves a single dense `n x n` linear system `A x = b` via partial-pivoted Gaussian elimination.
 fn solve_linear_system(a: &[f64], n: usize, b: &[f64]) -> Option<Vec<f64>> {
     let mut sols = solve_linear_multi(a, n, &[b.to_vec()])?;
@@ -1275,7 +1608,11 @@ fn solve_linear_system(a: &[f64], n: usize, b: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// Solves `A X = B` for multiple right-hand sides via partial-pivoted Gaussian elimination.
-fn solve_linear_multi(a: &[f64], n: usize, rhs_cols: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+pub(crate) fn solve_linear_multi(
+    a: &[f64],
+    n: usize,
+    rhs_cols: &[Vec<f64>],
+) -> Option<Vec<Vec<f64>>> {
     if n == 0 || a.len() != n * n {
         return None;
     }

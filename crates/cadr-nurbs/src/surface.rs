@@ -791,6 +791,22 @@ impl NurbsSurface {
         u_curves: &[NurbsCurve],
         v_curves: &[NurbsCurve],
     ) -> Result<Self, NurbsError> {
+        Self::gordon_surface_tolerant(u_curves, v_curves, CORNER_MATCH_TOL)
+    }
+
+    /// Constructs a Gordon surface `S_u + S_v - T` interpolating a network of `u_curves` (`>= 2`)
+    /// and `v_curves` (`>= 2`), absorbing rail intersection gaps up to `rail_tol_mm` via smooth
+    /// intersection blending.
+    pub fn gordon_surface_tolerant(
+        u_curves: &[NurbsCurve],
+        v_curves: &[NurbsCurve],
+        rail_tol_mm: f64,
+    ) -> Result<Self, NurbsError> {
+        if !rail_tol_mm.is_finite() || rail_tol_mm < 0.0 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "Gordon surface rail_tol_mm must be finite and non-negative, got {rail_tol_mm}"
+            )));
+        }
         let m = u_curves.len();
         let n = v_curves.len();
         if m < 2 || n < 2 {
@@ -799,8 +815,8 @@ impl NurbsSurface {
             )));
         }
 
-        let u_compat = NurbsCurve::make_compatible(u_curves)?;
-        let v_compat = NurbsCurve::make_compatible(v_curves)?;
+        let mut u_compat = NurbsCurve::make_compatible(u_curves)?;
+        let mut v_compat = NurbsCurve::make_compatible(v_curves)?;
 
         // Determine network intersection parameters u_bar[0..n] and v_bar[0..m].
         let mut u_bar = vec![0.0; n];
@@ -808,9 +824,9 @@ impl NurbsSurface {
         for l in 1..(n - 1) {
             let pt = v_compat[l].eval(0.0)?;
             let (u_proj, _, dist) = u_compat[0].project_point(pt, 1e-13)?;
-            if dist > CORNER_MATCH_TOL {
+            if dist > rail_tol_mm {
                 return Err(NurbsError::InvalidDefinition(format!(
-                    "Gordon v-curve {l} start does not intersect u-curve 0 (distance {dist})"
+                    "Gordon v-curve {l} start does not intersect u-curve 0 (distance {dist} > {rail_tol_mm})"
                 )));
             }
             u_bar[l] = u_proj;
@@ -829,9 +845,9 @@ impl NurbsSurface {
         for k in 1..(m - 1) {
             let pt = u_compat[k].eval(0.0)?;
             let (v_proj, _, dist) = v_compat[0].project_point(pt, 1e-13)?;
-            if dist > CORNER_MATCH_TOL {
+            if dist > rail_tol_mm {
                 return Err(NurbsError::InvalidDefinition(format!(
-                    "Gordon u-curve {k} start does not intersect v-curve 0 (distance {dist})"
+                    "Gordon u-curve {k} start does not intersect v-curve 0 (distance {dist} > {rail_tol_mm})"
                 )));
             }
             v_bar[k] = v_proj;
@@ -845,17 +861,21 @@ impl NurbsSurface {
             }
         }
 
-        // Validate every (l, k) intersection and build intersection grid Q[l][k].
+        // Check every (l, k) intersection against rail_tol_mm and build reconciled grid Q[l][k].
         let mut q_grid = vec![vec![[0.0; 3]; m]; n];
+        let mut max_gap = 0.0_f64;
         for (l, &u_val) in u_bar.iter().enumerate() {
             for (k, &v_val) in v_bar.iter().enumerate() {
                 let pu = u_compat[k].eval(u_val)?;
                 let pv = v_compat[l].eval(v_val)?;
                 let err = norm3(sub3(pu, pv));
-                if err > CORNER_MATCH_TOL {
+                if err > rail_tol_mm {
                     return Err(NurbsError::InvalidDefinition(format!(
-                        "Gordon curve network mismatch at intersection (u_idx={l}, v_idx={k}): distance {err}"
+                        "Gordon curve network mismatch at intersection (u_idx={l}, v_idx={k}): distance {err} > {rail_tol_mm}"
                     )));
+                }
+                if err > max_gap {
+                    max_gap = err;
                 }
                 q_grid[l][k] = scale3(add3(pu, pv), 0.5);
             }
@@ -865,6 +885,31 @@ impl NurbsSurface {
         let deg_u_skin = 3.min(n - 1);
         let knots_v_skin = averaged_knots(&v_bar, deg_v_skin);
         let knots_u_skin = averaged_knots(&u_bar, deg_u_skin);
+
+        // Smoothly absorb rail intersection gaps > CORNER_MATCH_TOL by adding an interpolating
+        // correction B-spline to each u-curve and v-curve so both networks meet at q_grid[l][k].
+        if max_gap > CORNER_MATCH_TOL {
+            for k in 0..m {
+                let mut deltas = Vec::with_capacity(n);
+                for l in 0..n {
+                    let pu = u_compat[k].eval(u_bar[l])?;
+                    deltas.push(sub3(q_grid[l][k], pu));
+                }
+                u_compat[k] =
+                    blend_curve_deltas(&u_compat[k], &u_bar, deg_u_skin, &knots_u_skin, &deltas)?;
+            }
+            for l in 0..n {
+                let mut deltas = Vec::with_capacity(m);
+                for k in 0..m {
+                    let pv = v_compat[l].eval(v_bar[k])?;
+                    deltas.push(sub3(q_grid[l][k], pv));
+                }
+                v_compat[l] =
+                    blend_curve_deltas(&v_compat[l], &v_bar, deg_v_skin, &knots_v_skin, &deltas)?;
+            }
+            u_compat = NurbsCurve::make_compatible(&u_compat)?;
+            v_compat = NurbsCurve::make_compatible(&v_compat)?;
+        }
 
         // S_u: skin u_compat along v using v_bar and knots_v_skin.
         let su = skin_u_curves(&u_compat, &v_bar, deg_v_skin, &knots_v_skin)?;
@@ -897,6 +942,37 @@ fn add_scaled4(acc: &mut [f64; 4], s: f64, pt: [f64; 4]) {
     acc[1] += s * pt[1];
     acc[2] += s * pt[2];
     acc[3] += s * pt[3];
+}
+
+/// Smoothly shifts `curve` by a B-spline correction interpolating `deltas` at `params`.
+fn blend_curve_deltas(
+    curve: &NurbsCurve,
+    params: &[f64],
+    deg: usize,
+    knots: &[f64],
+    deltas: &[[f64; 3]],
+) -> Result<NurbsCurve, NurbsError> {
+    let n = params.len();
+    let mut mat = build_collocation_matrix(params, knots, deg)?;
+    let mut rhs = [deltas.to_vec()];
+    solve_linear_multi(&mut mat, n, &mut rhs)?;
+    let delta_ctrl: Vec<[f64; 4]> = rhs[0].iter().map(|&d| [d[0], d[1], d[2], 1.0]).collect();
+    let delta_curve = NurbsCurve::new(deg, knots.to_vec(), delta_ctrl)?;
+
+    let compat = NurbsCurve::make_compatible(&[curve.clone(), delta_curve])?;
+    let base = &compat[0];
+    let corr = &compat[1];
+    let mut ctrl = Vec::with_capacity(base.num_control_points());
+    for (&pb, &pc) in base
+        .control_points()
+        .iter()
+        .zip(corr.control_points().iter())
+    {
+        let w = pb[3];
+        let d = project_homogeneous(pc)?;
+        ctrl.push([pb[0] + w * d[0], pb[1] + w * d[1], pb[2] + w * d[2], w]);
+    }
+    NurbsCurve::new(base.degree(), base.knots().to_vec(), ctrl)
 }
 
 fn ruled_surface_u(u0: &NurbsCurve, u1: &NurbsCurve) -> Result<NurbsSurface, NurbsError> {
@@ -1622,6 +1698,27 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gordon_surface_tolerant_absorbs_radical_rail_gaps() -> Result<(), NurbsError> {
+        let line_curve = |a: [f64; 3], b: [f64; 3]| -> Result<NurbsCurve, NurbsError> {
+            NurbsCurve::from_cartesian_weights(1, vec![0.0, 0.0, 1.0, 1.0], &[a, b], &[1.0, 1.0])
+        };
+        let u0 = line_curve([0.0, 0.0, 0.0], [2.0, 0.0, 0.0])?;
+        let u1 = line_curve([0.0, 2.0, 0.0], [2.0, 2.0, 0.5])?;
+        // Introduce a 5e-3 mm intersection gap on v0/v1 (fails strict 1e-7, passes 1e-2).
+        let v0 = line_curve([0.0, 0.0, 0.005], [0.0, 2.0, -0.003])?;
+        let v1 = line_curve([2.0, 0.0, -0.004], [2.0, 2.0, 0.504])?;
+
+        assert!(
+            NurbsSurface::gordon_surface(&[u0.clone(), u1.clone()], &[v0.clone(), v1.clone()])
+                .is_err()
+        );
+        let surf = NurbsSurface::gordon_surface_tolerant(&[u0, u1], &[v0, v1], 1e-2)?;
+        assert!(norm3(sub3(surf.eval(0.0, 0.0)?, [0.0, 0.0, 0.0025])) < 1e-10);
+        assert!(norm3(sub3(surf.eval(1.0, 1.0)?, [2.0, 2.0, 0.502])) < 1e-10);
         Ok(())
     }
 }

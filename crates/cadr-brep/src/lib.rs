@@ -13,6 +13,7 @@ mod sewing;
 mod shell;
 mod ssi;
 mod surface;
+mod surface_ops;
 mod sweep;
 mod tessellate;
 mod tolerant;
@@ -37,8 +38,9 @@ pub use history::{
     resolve_vertex, resolve_vertex_in_model,
 };
 pub use knit::{
-    BoundaryFillSpec, KnitReport, boundary_surface, boundary_surface_with_spec,
-    boundary_surfaces_with_spec, knit_faces,
+    BoundaryContinuity, BoundaryContinuityConstraint, BoundaryFillSpec, KnitReport,
+    boundary_surface, boundary_surface_with_spec, boundary_surfaces_with_spec, fill_surface_g2,
+    knit_faces,
 };
 pub use mass_props::{MassProperties, combine_mass_properties};
 pub use sewing::{SewConfig, SewReport, sew_faces};
@@ -54,10 +56,13 @@ pub use surface::{
     SurfaceDerivatives, SurfaceKind, intersect_line_cylinder, intersect_line_plane,
     intersect_line_sphere, intersect_plane_cylinder, intersect_plane_plane, intersect_plane_sphere,
 };
+pub use surface_ops::{
+    SurfaceExtendSide, extend_surface, thicken_open_shell, trim_mutual_surfaces,
+};
 pub use sweep::{
     EndCondition, LoftSpec, NurbsLoftSpec, NurbsSweepSpec, SweepFrame, SweepSpec,
     compute_rmf_frames, loft_nurbs_solid, loft_solid, loft_solid_into, sweep_nurbs_solid,
-    sweep_solid, sweep_solid_into,
+    sweep_nurbs_surface, sweep_nurbs_two_rail_surface, sweep_solid, sweep_solid_into,
 };
 pub use tessellate::{
     RenderMeshF32, TessellatedEdge, TessellatedMesh, TessellationConfig, TessellationLod,

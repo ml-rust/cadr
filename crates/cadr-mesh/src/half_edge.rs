@@ -334,6 +334,11 @@ impl HalfEdgeMesh {
         &self.vertices
     }
 
+    /// Returns a mutable vertex slice for in-place geometric transforms and fairing.
+    pub(crate) fn vertices_mut(&mut self) -> &mut [HalfEdgeVertex] {
+        &mut self.vertices
+    }
+
     /// Returns the half-edge slice.
     pub fn half_edges(&self) -> &[HalfEdge] {
         &self.half_edges

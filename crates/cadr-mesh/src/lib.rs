@@ -6,6 +6,7 @@ mod brep_convert;
 mod error;
 mod half_edge;
 mod qem;
+mod scan_ops;
 mod surface_fit;
 
 pub use boolean::{MeshBooleanOp, mesh_boolean};
@@ -15,4 +16,5 @@ pub use half_edge::{
     HalfEdge, HalfEdgeFace, HalfEdgeMesh, HalfEdgeVertex, MeshStats, RepairReport,
 };
 pub use qem::qem_decimate;
+pub use scan_ops::ScanPrepReport;
 pub use surface_fit::{FitConfig, MeshToBRepReport};

@@ -37,6 +37,9 @@ pub enum BrepError {
     /// Tolerant B-Rep hierarchy or geometric deviation violation.
     #[error("tolerance violation: {0}")]
     ToleranceViolation(String),
+    /// Offset surface self-intersects (such as torus spindle collapse or NURBS curvature foldback).
+    #[error("self-intersecting offset surface: {0}")]
+    SelfIntersectingOffset(String),
 }
 
 impl From<NurbsError> for BrepError {

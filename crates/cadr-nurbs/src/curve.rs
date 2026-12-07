@@ -7,6 +7,7 @@ use crate::basis::{
     find_span, find_span_named,
 };
 use crate::error::NurbsError;
+use crate::fit::{averaged_knots, build_collocation_matrix, solve_linear_multi};
 
 const AXIS_TOL: f64 = 1e-14;
 
@@ -234,6 +235,174 @@ impl NurbsCurve {
         }
 
         Self::new(2, knots, ctrl_pts)
+    }
+
+    /// Reparameterizes the curve to an approximate uniform arc-length B-spline over `[0, 1]`
+    /// using `samples` (`>= 2`) arc-length-spaced interpolation points.
+    pub fn reparameterize_arc_length(&self, samples: usize) -> Result<Self, NurbsError> {
+        if samples < 2 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "reparameterize_arc_length requires at least 2 samples, got {samples}"
+            )));
+        }
+        let (u0, u1) = self.domain();
+        let span = u1 - u0;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "cannot arc-length reparameterize degenerate domain [{u0}, {u1}]"
+            )));
+        }
+
+        // Build a dense cumulative arc-length table via 3-point Simpson quadrature per sub-interval.
+        let n_dense = (samples * 8).max(128);
+        let mut u_tbl = Vec::with_capacity(n_dense + 1);
+        let mut s_tbl = Vec::with_capacity(n_dense + 1);
+        let mut accum = 0.0_f64;
+        u_tbl.push(u0);
+        s_tbl.push(0.0);
+        let mut prev_u = u0;
+        let mut prev_speed = norm3(self.eval_derivatives(u0, 1)?[1]);
+        for i in 1..=n_dense {
+            let curr_u = if i == n_dense {
+                u1
+            } else {
+                u0 + span * ((i as f64) / (n_dense as f64))
+            };
+            let mid_u = 0.5 * (prev_u + curr_u);
+            let mid_speed = norm3(self.eval_derivatives(mid_u, 1)?[1]);
+            let curr_speed = norm3(self.eval_derivatives(curr_u, 1)?[1]);
+            let ds = ((curr_u - prev_u) / 6.0) * (prev_speed + 4.0 * mid_speed + curr_speed);
+            if ds.is_finite() && ds > 0.0 {
+                accum += ds;
+            }
+            u_tbl.push(curr_u);
+            s_tbl.push(accum);
+            prev_u = curr_u;
+            prev_speed = curr_speed;
+        }
+        if !accum.is_finite() || accum <= 1e-14 {
+            return Err(NurbsError::InvalidDefinition(
+                "cannot arc-length reparameterize zero-length curve".to_string(),
+            ));
+        }
+
+        let mut pts = Vec::with_capacity(samples);
+        let mut s_params = Vec::with_capacity(samples);
+        let denom = (samples - 1) as f64;
+        for k in 0..samples {
+            let frac = if k == samples - 1 {
+                1.0
+            } else {
+                (k as f64) / denom
+            };
+            s_params.push(frac);
+            let target_s = frac * accum;
+            let u_val = if k == 0 {
+                u0
+            } else if k == samples - 1 {
+                u1
+            } else {
+                let idx = s_tbl
+                    .partition_point(|&sv| sv < target_s)
+                    .clamp(1, s_tbl.len() - 1);
+                let s_lo = s_tbl[idx - 1];
+                let s_hi = s_tbl[idx];
+                let alpha = if s_hi > s_lo + 1e-15 {
+                    ((target_s - s_lo) / (s_hi - s_lo)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                u_tbl[idx - 1] + alpha * (u_tbl[idx] - u_tbl[idx - 1])
+            };
+            pts.push(self.eval(u_val)?);
+        }
+
+        let deg = self.degree.clamp(1, 3).min(samples - 1);
+        let knots = averaged_knots(&s_params, deg);
+        let mut mat = build_collocation_matrix(&s_params, &knots, deg)?;
+        let mut rhs = [pts];
+        solve_linear_multi(&mut mat, samples, &mut rhs)?;
+        let ctrl_pts = rhs[0].iter().map(|&p| [p[0], p[1], p[2], 1.0]).collect();
+        Self::new(deg, knots, ctrl_pts)
+    }
+
+    /// Shifts the start/end seam of a closed NURBS curve to the point closest to `reference_start`
+    /// without altering curve geometry, minimizing twist across closed section loops.
+    pub fn align_closed_seam(&self, reference_start: [f64; 3]) -> Result<Self, NurbsError> {
+        check_finite3(reference_start, "reference_start")?;
+        let (u0, u1) = self.domain();
+        let span = u1 - u0;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "cannot align seam on degenerate domain [{u0}, {u1}]"
+            )));
+        }
+        let p_start = self.eval(u0)?;
+        let p_end = self.eval(u1)?;
+        let close_gap = norm3(sub3(p_end, p_start));
+        if !close_gap.is_finite() || close_gap > 1e-3 {
+            return Err(NurbsError::InvalidDefinition(format!(
+                "align_closed_seam requires a closed curve, endpoint gap is {close_gap}"
+            )));
+        }
+
+        let (u_star, _, _) = self.project_point(reference_start, 1e-12)?;
+        if (u_star - u0).abs() <= 1e-10 * span || (u1 - u_star).abs() <= 1e-10 * span {
+            let unit_knots =
+                reparameterize_knots_unit(&self.knots, self.degree, self.ctrl_pts.len())?;
+            return Self::new(self.degree, unit_knots, self.ctrl_pts.clone());
+        }
+
+        let (left, right) = self.split(u_star)?;
+        let p = self.degree;
+        let split_frac = ((u1 - u_star) / span).clamp(1e-9, 1.0 - 1e-9);
+
+        // Scale `left` homogeneous weights so the junction weight matches `right`'s end weight.
+        let r_last = *right.ctrl_pts.last().ok_or_else(|| {
+            NurbsError::InvalidDefinition("empty right split in align_closed_seam".to_string())
+        })?;
+        let l_first = *left.ctrl_pts.first().ok_or_else(|| {
+            NurbsError::InvalidDefinition("empty left split in align_closed_seam".to_string())
+        })?;
+        let w_scale = r_last[3] / l_first[3];
+
+        let mut new_ctrl = Vec::with_capacity(right.ctrl_pts.len() + left.ctrl_pts.len() - 1);
+        new_ctrl.extend_from_slice(&right.ctrl_pts);
+        if let Some(junc) = new_ctrl.last_mut() {
+            // Average the junction point across any tiny original closure gap.
+            let l_scaled = [
+                l_first[0] * w_scale,
+                l_first[1] * w_scale,
+                l_first[2] * w_scale,
+                l_first[3] * w_scale,
+            ];
+            for d in 0..4 {
+                junc[d] = 0.5 * (junc[d] + l_scaled[d]);
+            }
+        }
+        for &pt in &left.ctrl_pts[1..] {
+            new_ctrl.push([
+                pt[0] * w_scale,
+                pt[1] * w_scale,
+                pt[2] * w_scale,
+                pt[3] * w_scale,
+            ]);
+        }
+
+        let r_unit = reparameterize_knots_unit(&right.knots, p, right.ctrl_pts.len())?;
+        let l_unit = reparameterize_knots_unit(&left.knots, p, left.ctrl_pts.len())?;
+        let mut new_knots = Vec::with_capacity(new_ctrl.len() + p + 1);
+        new_knots.resize(p + 1, 0.0);
+        for &k in &r_unit[(p + 1)..right.ctrl_pts.len()] {
+            new_knots.push((k * split_frac).clamp(0.0, split_frac));
+        }
+        new_knots.resize(new_knots.len() + p, split_frac);
+        for &k in &l_unit[(p + 1)..left.ctrl_pts.len()] {
+            new_knots.push((split_frac + k * (1.0 - split_frac)).clamp(split_frac, 1.0));
+        }
+        new_knots.resize(new_knots.len() + p + 1, 1.0);
+
+        Self::new(p, new_knots, new_ctrl)
     }
 }
 
@@ -1496,6 +1665,50 @@ mod tests {
         }
 
         assert!(NurbsCurve::make_compatible(&[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reparameterize_arc_length_and_align_closed_seam() -> Result<(), NurbsError> {
+        // Non-uniformly parameterized cubic curve along x = t^2 + 0.1*t, y = sin(t).
+        let skewed = NurbsCurve::from_cartesian_weights(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &[
+                [0.0, 0.0, 0.0],
+                [0.05, 0.02, 0.0],
+                [0.2, 0.5, 0.0],
+                [5.0, 2.0, 0.0],
+            ],
+            &[1.0, 1.0, 1.0, 1.0],
+        )?;
+        let arc_c = skewed.reparameterize_arc_length(25)?;
+        assert_eq!(arc_c.domain(), (0.0, 1.0));
+        // Speed ||C'(s)|| should be nearly constant across [0.1, 0.9].
+        let s0 = norm3(arc_c.eval_derivatives(0.2, 1)?[1]);
+        let s1 = norm3(arc_c.eval_derivatives(0.5, 1)?[1]);
+        let s2 = norm3(arc_c.eval_derivatives(0.8, 1)?[1]);
+        assert!((s1 - s0).abs() / s1 < 0.02);
+        assert!((s2 - s1).abs() / s1 < 0.02);
+
+        // Closed circle seam alignment to reference point near (0, R, 0).
+        let r = 3.0;
+        let circle = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            0.0,
+            TAU,
+        )?;
+        let aligned = circle.align_closed_seam([0.0, r + 0.5, 0.0])?;
+        assert!(norm3(sub3(aligned.eval(0.0)?, [0.0, r, 0.0])) < 1e-11);
+        assert!(norm3(sub3(aligned.eval(1.0)?, [0.0, r, 0.0])) < 1e-11);
+        for i in 0..=24 {
+            let u = (i as f64) / 24.0;
+            let p = aligned.eval(u)?;
+            assert!((p[0].hypot(p[1]) - r).abs() < 1e-12);
+        }
         Ok(())
     }
 }

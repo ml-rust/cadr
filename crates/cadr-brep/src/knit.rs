@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cadr_nurbs::{NurbsCurve, NurbsSurface};
+use cadr_nurbs::{NurbsCurve, NurbsSurface, basis_funs, find_span};
 
 use crate::arena::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 use crate::error::BrepError;
@@ -13,6 +13,28 @@ use crate::topology::BrepModel;
 
 const PARAM_TOL: f64 = 1e-12;
 
+/// Geometric continuity order enforced across a boundary-fill edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BoundaryContinuity {
+    /// Positional continuity (G0).
+    G0,
+    /// Tangent-plane / unit-normal continuity (G1).
+    G1,
+    /// Curvature continuity (G2).
+    G2,
+}
+
+/// Cross-boundary continuity constraint pairing a boundary curve index with a neighbor face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryContinuityConstraint {
+    /// Zero-based index into `BoundaryFillSpec::curves` (or `loop_edges`).
+    pub boundary_index: usize,
+    /// Requested continuity order across this boundary edge.
+    pub continuity: BoundaryContinuity,
+    /// Neighbor face whose normal and curvature fields govern the cross-boundary ribbon.
+    pub neighbor_face: FaceId,
+}
+
 /// Specification for constructing boundary-fill face(s) over a closed loop of `N >= 2` curves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundaryFillSpec {
@@ -20,6 +42,8 @@ pub struct BoundaryFillSpec {
     pub curves: Vec<NurbsCurve>,
     /// Maximum endpoint gap and coplanarity tolerance for boundary chaining and planar fitting.
     pub tolerance: f64,
+    /// Optional per-boundary G0/G1/G2 continuity constraints against adjacent model faces.
+    pub adjacent_tangents: Vec<BoundaryContinuityConstraint>,
 }
 
 impl BoundaryFillSpec {
@@ -28,6 +52,7 @@ impl BoundaryFillSpec {
         Self {
             curves,
             tolerance: DEFAULT_SEWING_MAX_TOL,
+            adjacent_tangents: Vec::new(),
         }
     }
 }
@@ -146,6 +171,7 @@ pub fn knit_faces(
             let spec = BoundaryFillSpec {
                 curves,
                 tolerance: config.max_tolerance.max(DEFAULT_SEWING_MAX_TOL),
+                adjacent_tangents: Vec::new(),
             };
             let fill_fids = boundary_surfaces_with_spec(model, &spec)?;
             filled_faces.extend(fill_fids);
@@ -171,6 +197,578 @@ pub fn knit_faces(
         non_manifold_edges: report.non_manifold_edges.clone(),
         sew_report: report,
     })
+}
+
+/// Constructs smooth G1/G2 cross-boundary blended fill patch(es) spanning `loop_edges` (or
+/// `spec.curves` when `loop_edges` is empty), respecting `spec.adjacent_tangents`.
+///
+/// For `N >= 3` loops with G1/G2 constraints, solves a shared center star-vertex tangent plane
+/// and rational-basis Greville collocation cross-boundary tangent/curvature fields so boundary
+/// normal angle error stays well within `0.1°` while adjacent radial patches share identical
+/// spoke curves.
+pub fn fill_surface_g2(
+    model: &mut BrepModel,
+    loop_edges: &[EdgeId],
+    spec: &BoundaryFillSpec,
+) -> Result<Vec<FaceId>, BrepError> {
+    if !spec.tolerance.is_finite() || spec.tolerance <= 0.0 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "fill_surface_g2 tolerance must be positive and finite, got {}",
+            spec.tolerance
+        )));
+    }
+
+    let raw_curves: Vec<NurbsCurve> = if loop_edges.is_empty() {
+        spec.curves.clone()
+    } else {
+        let mut out = Vec::with_capacity(loop_edges.len());
+        for &eid in loop_edges {
+            out.push(edge_to_nurbs_curve(model, eid)?);
+        }
+        out
+    };
+
+    let n = raw_curves.len();
+    if n < 2 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "fill_surface_g2 requires at least 2 boundary curves, got {n}"
+        )));
+    }
+
+    let has_smooth_constraint = spec
+        .adjacent_tangents
+        .iter()
+        .any(|c| c.continuity != BoundaryContinuity::G0);
+    if !has_smooth_constraint || n < 3 {
+        let fallback_spec = BoundaryFillSpec {
+            curves: raw_curves,
+            tolerance: spec.tolerance,
+            adjacent_tangents: Vec::new(),
+        };
+        return boundary_surfaces_with_spec(model, &fallback_spec);
+    }
+
+    let chained = chain_closed_curves_indexed(&raw_curves, spec.tolerance)?;
+    let mut orig_to_chain = BTreeMap::new();
+    for (chain_idx, &(orig_idx, _)) in chained.iter().enumerate() {
+        orig_to_chain.insert(orig_idx, chain_idx);
+    }
+
+    // Collect neighbor face geometry for constrained boundary edges.
+    let mut constraints: BTreeMap<usize, (BoundaryContinuity, Surface, bool)> = BTreeMap::new();
+    for c in &spec.adjacent_tangents {
+        if c.continuity == BoundaryContinuity::G0 {
+            continue;
+        }
+        let Some(&chain_idx) = orig_to_chain.get(&c.boundary_index) else {
+            return Err(BrepError::DegenerateTopology(format!(
+                "boundary_index {} out of range for {n}-sided loop",
+                c.boundary_index
+            )));
+        };
+        let face = model.faces.get(c.neighbor_face).ok_or_else(|| {
+            BrepError::InvalidEntityId(format!(
+                "missing neighbor face {:?} in fill_surface_g2",
+                c.neighbor_face
+            ))
+        })?;
+        constraints.insert(chain_idx, (c.continuity, face.surface.clone(), face.sense));
+    }
+
+    // Refine each boundary curve to [0, 1], degree >= 3, and >= 9 control points (exact geometry).
+    let mut refined = Vec::with_capacity(n);
+    for (_, curve) in &chained {
+        refined.push(refine_boundary_curve_for_g2(curve, 9)?);
+    }
+
+    // Compute loop Newell normal for consistent normal orientation across all constrained edges.
+    let mut ring_pts = Vec::with_capacity(n * 2);
+    let mut c0 = [0.0_f64; 3];
+    for c in &refined {
+        let p0 = c.eval(0.0)?;
+        let pm = c.eval(0.5)?;
+        ring_pts.push(p0);
+        ring_pts.push(pm);
+        c0 = add3(c0, add3(p0, pm));
+    }
+    c0 = scale3(c0, 1.0 / (ring_pts.len() as f64));
+    let mut n_newell = [0.0_f64; 3];
+    for i in 0..ring_pts.len() {
+        let a = sub3(ring_pts[i], c0);
+        let b = sub3(ring_pts[(i + 1) % ring_pts.len()], c0);
+        n_newell = add3(n_newell, cross3(a, b));
+    }
+    let n_newell_len = norm3(n_newell);
+    let ref_normal = if n_newell_len > 1e-12 {
+        scale3(n_newell, 1.0 / n_newell_len)
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
+    // Determine consistent normal sign for each constrained neighbor face.
+    let mut norm_signs: BTreeMap<usize, f64> = BTreeMap::new();
+    for (&idx, (_, surf, sense)) in &constraints {
+        let pm = refined[idx].eval(0.5)?;
+        let n_mid = sample_face_unit_normal(surf, *sense, pm)?;
+        let sign = if dot3(n_mid, ref_normal) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        norm_signs.insert(idx, sign);
+    }
+
+    // Compute corner positions P_i and consistent unit corner normals N_corner[i].
+    let mut corners = Vec::with_capacity(n);
+    let mut corner_normals = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = refined[i].eval(0.0)?;
+        corners.push(p);
+        let prev = (i + n - 1) % n;
+        let mut n_acc = [0.0_f64; 3];
+        let mut count = 0usize;
+        if let Some((_, surf, sense)) = constraints.get(&i) {
+            let s = norm_signs[&i];
+            n_acc = add3(n_acc, scale3(sample_face_unit_normal(surf, *sense, p)?, s));
+            count += 1;
+        }
+        if let Some((_, surf, sense)) = constraints.get(&prev) {
+            let s = norm_signs[&prev];
+            n_acc = add3(n_acc, scale3(sample_face_unit_normal(surf, *sense, p)?, s));
+            count += 1;
+        }
+        let n_c = if count > 0 && norm3(n_acc) > 1e-12 {
+            scale3(n_acc, 1.0 / norm3(n_acc))
+        } else {
+            ref_normal
+        };
+        corner_normals.push(n_c);
+    }
+
+    // Solve center star-vertex tangent plane normal and quadratic dome height.
+    let mut n_center_raw = [0.0_f64; 3];
+    for &nc in &corner_normals {
+        n_center_raw = add3(n_center_raw, nc);
+    }
+    let n_center = if norm3(n_center_raw) > 1e-12 {
+        scale3(n_center_raw, 1.0 / norm3(n_center_raw))
+    } else {
+        ref_normal
+    };
+
+    let mut lift_sum = 0.0_f64;
+    for i in 0..n {
+        let cos_a = dot3(n_center, corner_normals[i]).max(0.25);
+        let h_i = -0.5 * dot3(sub3(c0, corners[i]), corner_normals[i]) / cos_a;
+        lift_sum += h_i;
+    }
+    let center = add3(c0, scale3(n_center, lift_sum / (n as f64)));
+
+    // Shared corner spoke tangents V[i] (at v=0) and center star tangents W[i] (at v=1).
+    let mut v_spokes = Vec::with_capacity(n);
+    let mut w_spokes = Vec::with_capacity(n);
+    for i in 0..n {
+        let chord = sub3(center, corners[i]);
+        let len = norm3(chord).max(1e-6);
+        let v_proj = sub3(
+            chord,
+            scale3(corner_normals[i], dot3(chord, corner_normals[i])),
+        );
+        let v_dir = if norm3(v_proj) > 1e-12 {
+            scale3(v_proj, 1.0 / norm3(v_proj))
+        } else {
+            scale3(chord, 1.0 / len)
+        };
+        v_spokes.push(scale3(v_dir, len));
+
+        let w_proj = sub3(chord, scale3(n_center, dot3(chord, n_center)));
+        let w_dir = if norm3(w_proj) > 1e-12 {
+            scale3(w_proj, 1.0 / norm3(w_proj))
+        } else {
+            scale3(chord, 1.0 / len)
+        };
+        w_spokes.push(scale3(w_dir, len));
+    }
+
+    let use_g2 = constraints
+        .values()
+        .any(|(c, _, _)| *c == BoundaryContinuity::G2);
+
+    // Build all N Hermite-blended radial NURBS patches.
+    let mut surfaces = Vec::with_capacity(n);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let b_curve = &refined[i];
+        let num_u = b_curve.num_control_points();
+        let grev = greville_abscissae(b_curve.knots(), b_curve.degree(), num_u);
+
+        let mut d1_targets = Vec::with_capacity(num_u);
+        let mut end_d1_targets = Vec::with_capacity(num_u);
+        let mut d2_targets = Vec::with_capacity(num_u);
+
+        for (k, &u_k) in grev.iter().enumerate() {
+            let w_k = add3(scale3(w_spokes[i], 1.0 - u_k), scale3(w_spokes[next], u_k));
+            end_d1_targets.push(w_k);
+
+            let d1_k = if k == 0 {
+                v_spokes[i]
+            } else if k + 1 == num_u {
+                v_spokes[next]
+            } else {
+                let raw = add3(scale3(v_spokes[i], 1.0 - u_k), scale3(v_spokes[next], u_k));
+                if let Some((_, surf, sense)) = constraints.get(&i) {
+                    let s = norm_signs[&i];
+                    let p_k = b_curve.eval(u_k)?;
+                    let n_k = scale3(sample_face_unit_normal(surf, *sense, p_k)?, s);
+                    sub3(raw, scale3(n_k, dot3(raw, n_k)))
+                } else {
+                    raw
+                }
+            };
+            d1_targets.push(d1_k);
+
+            if use_g2 {
+                let d2_k = if let Some((BoundaryContinuity::G2, surf, sense)) = constraints.get(&i)
+                {
+                    let s = norm_signs[&i];
+                    let p_k = b_curve.eval(u_k)?;
+                    sample_cross_boundary_d2(surf, *sense, s, p_k, d1_k)?
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                d2_targets.push(d2_k);
+            }
+        }
+
+        let start_d1 = solve_rational_collocation_vec3(b_curve, &grev, &d1_targets)?;
+        let end_d1 = solve_rational_collocation_vec3(b_curve, &grev, &end_d1_targets)?;
+        let start_d2 = if use_g2 {
+            Some(solve_rational_collocation_vec3(
+                b_curve,
+                &grev,
+                &d2_targets,
+            )?)
+        } else {
+            None
+        };
+
+        // Construct apex curve with matching degree, knots, and weights so make_compatible is exact.
+        let apex_ctrl: Vec<[f64; 4]> = b_curve
+            .control_points()
+            .iter()
+            .map(|&[_, _, _, w]| [center[0] * w, center[1] * w, center[2] * w, w])
+            .collect();
+        let apex_curve = NurbsCurve::new(b_curve.degree(), b_curve.knots().to_vec(), apex_ctrl)?;
+
+        let surf = NurbsSurface::interpolate_g2(
+            &[b_curve.clone(), apex_curve],
+            Some(&start_d1),
+            Some(&end_d1),
+            start_d2.as_deref(),
+            None,
+        )?;
+        surfaces.push(surf);
+    }
+
+    // Assemble topological faces sharing corner vertices, center vertex, and spoke edges.
+    let (_, shell_id) = model.create_solid_shell();
+    let v_center = model.add_vertex(center)?;
+    let mut verts = Vec::with_capacity(n);
+    for &corner in &corners {
+        verts.push(model.add_vertex(corner)?);
+    }
+    let mut e_spokes = Vec::with_capacity(n);
+    for i in 0..n {
+        let (su0, _) = surfaces[i].domain_u();
+        let (sv0, sv1) = surfaces[i].domain_v();
+        let spoke_iso = surfaces[i].isocurve_u(su0)?;
+        let eid = model.add_edge(verts[i], v_center, Curve::Nurbs(spoke_iso), (sv0, sv1));
+        e_spokes.push(eid);
+    }
+
+    let mut faces = Vec::with_capacity(n);
+    for (i, surf) in surfaces.into_iter().enumerate() {
+        let next = (i + 1) % n;
+        let (su0, su1) = surf.domain_u();
+        let (sv0, sv1) = surf.domain_v();
+        let du = su1 - su0;
+        let dv = sv1 - sv0;
+
+        let sense = match surf.normal(0.5 * (su0 + su1), sv0 + 0.02 * dv) {
+            Ok(n_patch) => dot3(n_patch, ref_normal) >= 0.0,
+            Err(_) => true,
+        };
+
+        let e_outer = model.add_edge(
+            verts[i],
+            verts[next],
+            Curve::Nurbs(surf.isocurve_v(sv0)?),
+            (su0, su1),
+        );
+        let fid = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(surf),
+            sense,
+            &[
+                (
+                    e_outer,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [su0, sv0],
+                        dir: [du, 0.0],
+                    }),
+                ),
+                (
+                    e_spokes[next],
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [su1, sv0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+                (
+                    e_spokes[i],
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [su0, sv0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+        faces.push(fid);
+    }
+
+    Ok(faces)
+}
+
+fn chain_closed_curves_indexed(
+    curves: &[NurbsCurve],
+    tol: f64,
+) -> Result<Vec<(usize, NurbsCurve)>, BrepError> {
+    let n = curves.len();
+    let mut used = vec![false; n];
+    let mut ordered = Vec::with_capacity(n);
+
+    used[0] = true;
+    ordered.push((0, curves[0].clone()));
+
+    for _ in 1..n {
+        let (_, ref prev) = ordered[ordered.len() - 1];
+        let target = prev.eval(prev.domain().1)?;
+        let mut best: Option<(usize, bool, f64)> = None;
+        for (idx, cand) in curves.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let (u0, u1) = cand.domain();
+            let d_start = norm3(sub3(cand.eval(u0)?, target));
+            let d_end = norm3(sub3(cand.eval(u1)?, target));
+            let (rev, dist) = if d_start <= d_end {
+                (false, d_start)
+            } else {
+                (true, d_end)
+            };
+            if best.is_none_or(|(_, _, b_dist)| dist < b_dist) {
+                best = Some((idx, rev, dist));
+            }
+        }
+        let Some((next_idx, rev, dist)) = best else {
+            return Err(BrepError::DegenerateTopology(
+                "failed to chain boundary curves".to_string(),
+            ));
+        };
+        if dist > tol {
+            return Err(BrepError::DegenerateTopology(format!(
+                "boundary curve chain gap {dist} exceeds tolerance {tol}"
+            )));
+        }
+        used[next_idx] = true;
+        let next_curve = if rev {
+            curves[next_idx].reverse()
+        } else {
+            curves[next_idx].clone()
+        };
+        ordered.push((next_idx, next_curve));
+    }
+
+    let first_start = ordered[0].1.eval(ordered[0].1.domain().0)?;
+    let last_end = ordered[n - 1].1.eval(ordered[n - 1].1.domain().1)?;
+    let close_gap = norm3(sub3(last_end, first_start));
+    if close_gap > tol {
+        return Err(BrepError::DegenerateTopology(format!(
+            "boundary curves do not form a closed loop (closing gap {close_gap} > {tol})"
+        )));
+    }
+    Ok(ordered)
+}
+
+fn refine_boundary_curve_for_g2(
+    curve: &NurbsCurve,
+    min_ctrl: usize,
+) -> Result<NurbsCurve, BrepError> {
+    let mut c = NurbsCurve::make_compatible(std::slice::from_ref(curve))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| BrepError::Nurbs("empty compatible curve".to_string()))?;
+    if c.degree() < 3 {
+        c = c.elevate_degree(3 - c.degree())?;
+    }
+    while c.num_control_points() < min_ctrl {
+        let knots = c.knots();
+        let mut best_span = (0.0, 0.0, 0.0);
+        for w in knots.windows(2) {
+            let width = w[1] - w[0];
+            if width > best_span.2 {
+                best_span = (w[0], w[1], width);
+            }
+        }
+        if best_span.2 <= 1e-12 {
+            break;
+        }
+        let mid = 0.5 * (best_span.0 + best_span.1);
+        c = c.insert_knot(mid, 1)?;
+    }
+    Ok(c)
+}
+
+fn sample_face_unit_normal(
+    surf: &Surface,
+    sense: bool,
+    point: [f64; 3],
+) -> Result<[f64; 3], BrepError> {
+    let (u, v) = surf.uv_project(point)?;
+    let n = surf.try_normal(u, v)?;
+    Ok(if sense { n } else { scale3(n, -1.0) })
+}
+
+fn sample_cross_boundary_d2(
+    surf: &Surface,
+    sense: bool,
+    sign: f64,
+    point: [f64; 3],
+    d1: [f64; 3],
+) -> Result<[f64; 3], BrepError> {
+    let (u, v) = surf.uv_project(point)?;
+    let ders = surf.derivatives(u, v)?;
+    let n = scale3(sample_face_unit_normal(surf, sense, point)?, sign);
+    let e = dot3(ders.du, ders.du);
+    let f = dot3(ders.du, ders.dv);
+    let g = dot3(ders.dv, ders.dv);
+    let det = e * g - f * f;
+    if det.abs() <= 1e-20 {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let rhs_u = dot3(d1, ders.du);
+    let rhs_v = dot3(d1, ders.dv);
+    let a = (rhs_u * g - rhs_v * f) / det;
+    let b = (e * rhs_v - f * rhs_u) / det;
+    let d2_surf = add3(
+        scale3(ders.duu, a * a),
+        add3(scale3(ders.duv, 2.0 * a * b), scale3(ders.dvv, b * b)),
+    );
+    Ok(scale3(n, dot3(d2_surf, n)))
+}
+
+fn greville_abscissae(knots: &[f64], degree: usize, num_ctrl: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(num_ctrl);
+    let deg_f = degree as f64;
+    for j in 0..num_ctrl {
+        if j == 0 {
+            out.push(knots[degree]);
+        } else if j + 1 == num_ctrl {
+            out.push(knots[num_ctrl]);
+        } else {
+            let sum: f64 = knots[(j + 1)..=(j + degree)].iter().sum();
+            out.push(sum / deg_f);
+        }
+    }
+    out
+}
+
+fn solve_rational_collocation_vec3(
+    curve: &NurbsCurve,
+    params: &[f64],
+    targets: &[[f64; 3]],
+) -> Result<Vec<[f64; 3]>, BrepError> {
+    let m = curve.num_control_points();
+    let p = curve.degree();
+    let knots = curve.knots();
+    let ctrl = curve.control_points();
+
+    let mut mat = vec![0.0_f64; m * m];
+    for (row, &u) in params.iter().enumerate() {
+        let span = find_span(m, p, u, knots)?;
+        let basis = basis_funs(span, u, p, knots)?;
+        let base = span - p;
+        let mut w_sum = 0.0_f64;
+        for (j, &n_val) in basis.iter().enumerate() {
+            w_sum += n_val * ctrl[base + j][3];
+        }
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(BrepError::Nurbs(
+                "non-positive rational weight sum in G2 collocation".to_string(),
+            ));
+        }
+        for (j, &n_val) in basis.iter().enumerate() {
+            mat[row * m + base + j] = (n_val * ctrl[base + j][3]) / w_sum;
+        }
+    }
+
+    let mut rhs = targets.to_vec();
+    solve_linear_vec3(&mut mat, m, &mut rhs)?;
+    Ok(rhs)
+}
+
+fn solve_linear_vec3(a: &mut [f64], m: usize, rhs: &mut [[f64; 3]]) -> Result<(), BrepError> {
+    for col in 0..m {
+        let mut pivot_row = col;
+        let mut max_abs = a[col * m + col].abs();
+        for row in (col + 1)..m {
+            let val = a[row * m + col].abs();
+            if val > max_abs {
+                max_abs = val;
+                pivot_row = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs <= 1e-14 {
+            return Err(BrepError::DegenerateTopology(
+                "singular collocation system in fill_surface_g2".to_string(),
+            ));
+        }
+        if pivot_row != col {
+            for k in col..m {
+                a.swap(col * m + k, pivot_row * m + k);
+            }
+            rhs.swap(col, pivot_row);
+        }
+        let pivot = a[col * m + col];
+        for row in (col + 1)..m {
+            let factor = a[row * m + col] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            a[row * m + col] = 0.0;
+            for k in (col + 1)..m {
+                a[row * m + k] -= factor * a[col * m + k];
+            }
+            for d in 0..3 {
+                rhs[row][d] -= factor * rhs[col][d];
+            }
+        }
+    }
+    for col in (0..m).rev() {
+        let diag = a[col * m + col];
+        for d in 0..3 {
+            let mut sum = rhs[col][d];
+            for k in (col + 1)..m {
+                sum -= a[col * m + k] * rhs[k][d];
+            }
+            rhs[col][d] = sum / diag;
+        }
+    }
+    Ok(())
 }
 
 fn chain_closed_curves(curves: &[NurbsCurve], tol: f64) -> Result<Vec<NurbsCurve>, BrepError> {
@@ -1152,6 +1750,106 @@ mod tests {
         let topo = model.check_manifold_and_euler(report.solids[0])?;
         assert_eq!(topo.euler_characteristic, 2);
         assert_eq!(topo.genus, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fill_surface_g2_five_sided_meets_g1_continuity_bound() -> Result<(), BrepError> {
+        use std::f64::consts::TAU;
+
+        use super::{BoundaryContinuity, BoundaryContinuityConstraint, fill_surface_g2};
+        use crate::surface::{Curve, Surface, add3, dot3, norm3, scale3};
+
+        // Cut a 5-sided curved pentagonal opening on a sphere of radius R = 10.0 around +Z.
+        let radius = 10.0_f64;
+        let sphere_surf = Surface::sphere([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, radius)?;
+        let mut model = BrepModel::new();
+        let (_, shell_id) = model.create_solid_shell();
+
+        let theta = 0.45_f64; // polar angle from +Z
+        let r_ring = radius * theta.sin();
+        let z_ring = radius * theta.cos();
+        let mut corners = Vec::with_capacity(5);
+        for i in 0..5 {
+            let phi = (i as f64 / 5.0) * TAU;
+            corners.push([r_ring * phi.cos(), r_ring * phi.sin(), z_ring]);
+        }
+
+        // Build 5 curved boundary edges lying exactly on the sphere and 5 neighbor sphere faces.
+        let mut loop_edges = Vec::with_capacity(5);
+        let mut constraints = Vec::with_capacity(5);
+        let mut curves = Vec::with_capacity(5);
+        for i in 0..5 {
+            let next = (i + 1) % 5;
+            let mut pts = Vec::with_capacity(7);
+            for k in 0..=6 {
+                let t = (k as f64) / 6.0;
+                let p_chord = add3(scale3(corners[i], 1.0 - t), scale3(corners[next], t));
+                let p_sph = scale3(p_chord, radius / norm3(p_chord));
+                pts.push(p_sph);
+            }
+            let c = NurbsCurve::interpolate(&pts, 3)?;
+            let v0 = model.add_vertex(pts[0])?;
+            let v1 = model.add_vertex(pts[6])?;
+            let dom = c.domain();
+            let eid = model.add_edge(v0, v1, Curve::Nurbs(c.clone()), dom);
+            loop_edges.push(eid);
+            curves.push(c);
+
+            // Create a neighbor face carrying the exact sphere surface.
+            let neighbor_fid = model.add_face_with_loops(
+                shell_id,
+                sphere_surf.clone(),
+                true,
+                &[(eid, true, None)],
+                &[],
+            )?;
+            constraints.push(BoundaryContinuityConstraint {
+                boundary_index: i,
+                continuity: BoundaryContinuity::G2,
+                neighbor_face: neighbor_fid,
+            });
+        }
+
+        let spec = BoundaryFillSpec {
+            curves,
+            tolerance: 1e-4,
+            adjacent_tangents: constraints,
+        };
+        let fill_faces = fill_surface_g2(&mut model, &loop_edges, &spec)?;
+        assert_eq!(fill_faces.len(), 5);
+
+        // Verify G1 normal angle error across every boundary edge is <= 0.1 degrees.
+        let mut max_angle_deg = 0.0_f64;
+        for &fid in &fill_faces {
+            let face = model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId("missing fill face".to_string()))?;
+            let Surface::Nurbs(ref ns) = face.surface else {
+                return Err(BrepError::UnsupportedSurface(
+                    "expected NURBS fill face".to_string(),
+                ));
+            };
+            let (u0, u1) = ns.domain_u();
+            let (v0, _) = ns.domain_v();
+            for k in 0..=16 {
+                let u = u0 + (u1 - u0) * ((k as f64) / 16.0);
+                let p = ns.eval(u, v0)?;
+                let n_patch = face.face_normal_at(u, v0);
+                let (su, sv) = sphere_surf.uv_project(p)?;
+                let n_sphere = sphere_surf.try_normal(su, sv)?;
+                let cos_ang = dot3(n_patch, n_sphere).abs().clamp(0.0, 1.0);
+                let angle_deg = cos_ang.acos().to_degrees();
+                if angle_deg > max_angle_deg {
+                    max_angle_deg = angle_deg;
+                }
+            }
+        }
+        assert!(
+            max_angle_deg <= 0.1,
+            "5-sided G2 boundary fill max normal angle error {max_angle_deg:.4}° > 0.1°"
+        );
         Ok(())
     }
 }

@@ -549,6 +549,258 @@ pub fn loft_nurbs_solid(
     Ok((solid_id, history))
 }
 
+/// Sweeps one or more cross-section NURBS profiles along a 3D NURBS spine into an open
+/// [`NurbsSurface`], using cusp-safe double-reflection RMF frames.
+///
+/// Each entry in `profiles` is `(v_param, profile)` in local `(r, s, t)` frame coordinates with
+/// `v_param` in `[0, 1]`. A single profile is held constant along the spine; multiple profiles
+/// are smoothly blended across `v_param` via compatible control-point interpolation.
+pub fn sweep_nurbs_surface(
+    profiles: &[(f64, NurbsCurve)],
+    spine: &NurbsCurve,
+    spine_samples: usize,
+) -> Result<NurbsSurface, BrepError> {
+    if profiles.is_empty() {
+        return Err(BrepError::DegenerateTopology(
+            "sweep_nurbs_surface requires at least one profile".to_string(),
+        ));
+    }
+    let mut keyed: Vec<(f64, NurbsCurve)> = Vec::with_capacity(profiles.len());
+    for &(v_param, ref curve) in profiles {
+        if !v_param.is_finite() || !(0.0..=1.0).contains(&v_param) {
+            return Err(BrepError::DegenerateTopology(format!(
+                "sweep profile v_param must lie in [0, 1], got {v_param}"
+            )));
+        }
+        keyed.push((v_param, curve.clone()));
+    }
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let raw_curves: Vec<NurbsCurve> = keyed.iter().map(|(_, c)| c.clone()).collect();
+    let compat = NurbsCurve::make_compatible(&raw_curves)?;
+    let v_keys: Vec<f64> = keyed.iter().map(|(v, _)| *v).collect();
+    for pair in v_keys.windows(2) {
+        if pair[1] <= pair[0] + 1e-12 {
+            return Err(BrepError::DegenerateTopology(
+                "sweep_nurbs_surface profile v_params must be strictly increasing".to_string(),
+            ));
+        }
+    }
+
+    let (t0, t1) = spine.domain();
+    let closed_spine = norm3(sub3(spine.eval(t1)?, spine.eval(t0)?)) <= CLOSED_CURVE_TOL;
+    let sample_count = if spine_samples == 0 {
+        if closed_spine { 48 } else { 32 }
+    } else {
+        spine_samples.max(if closed_spine { 8 } else { 2 })
+    };
+    let frames = compute_nurbs_spine_rmf(spine, sample_count, closed_spine)?;
+
+    let m = frames.len();
+    let denom = (m - 1) as f64;
+    let mut sections = Vec::with_capacity(m);
+    for (k, frame) in frames.iter().enumerate() {
+        let frac = if k == m - 1 { 1.0 } else { (k as f64) / denom };
+        let local_profile = interpolate_profile_at(&compat, &v_keys, frac)?;
+        sections.push(transform_curve_to_frame(&local_profile, frame)?);
+    }
+
+    Ok(NurbsSurface::interpolate_g2(
+        &sections, None, None, None, None,
+    )?)
+}
+
+/// Sweeps an open or closed 3D NURBS `profile` along two guide rails (`rail1`, `rail2`) within
+/// endpoint tolerance `tol`, producing an open [`NurbsSurface`] that interpolates both rails.
+pub fn sweep_nurbs_two_rail_surface(
+    profile: &NurbsCurve,
+    rail1: &NurbsCurve,
+    rail2: &NurbsCurve,
+    tol: f64,
+) -> Result<NurbsSurface, BrepError> {
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "two-rail sweep tolerance must be positive and finite, got {tol}"
+        )));
+    }
+
+    let (pu0, pu1) = profile.domain();
+    let p_start = profile.eval(pu0)?;
+    let p_end = profile.eval(pu1)?;
+    let r1_start = rail1.eval(rail1.domain().0)?;
+    let r2_start = rail2.eval(rail2.domain().0)?;
+
+    let d_fwd = norm3(sub3(p_start, r1_start)).max(norm3(sub3(p_end, r2_start)));
+    let d_rev = norm3(sub3(p_start, r2_start)).max(norm3(sub3(p_end, r1_start)));
+    let aligned_profile = if d_fwd <= tol {
+        profile.clone()
+    } else if d_rev <= tol {
+        profile.reverse()
+    } else {
+        return Err(BrepError::DegenerateTopology(format!(
+            "two-rail sweep profile endpoints do not meet rail starts within tol={tol} \
+             (forward gap {d_fwd}, reversed gap {d_rev})"
+        )));
+    };
+
+    const RAIL_ARC_SAMPLES: usize = 33;
+    const SWEEP_STATIONS: usize = 25;
+    let r1_arc = rail1.reparameterize_arc_length(RAIL_ARC_SAMPLES)?;
+    let r2_arc = rail2.reparameterize_arc_length(RAIL_ARC_SAMPLES)?;
+
+    struct TwoRailStation {
+        a: [f64; 3],
+        b: [f64; 3],
+        ex: [f64; 3],
+        ey: [f64; 3],
+        ez: [f64; 3],
+        len: f64,
+    }
+    let mut stations: Vec<TwoRailStation> = Vec::with_capacity(SWEEP_STATIONS);
+    let mut prev_ez: Option<[f64; 3]> = None;
+    let mut prev_tan: Option<[f64; 3]> = None;
+
+    for k in 0..SWEEP_STATIONS {
+        let v = (k as f64) / ((SWEEP_STATIONS - 1) as f64);
+        let d1 = r1_arc.eval_derivatives(v, 1)?;
+        let d2 = r2_arc.eval_derivatives(v, 1)?;
+        let a_k = d1[0];
+        let b_k = d2[0];
+        let chord = sub3(b_k, a_k);
+        let len_k = norm3(chord);
+        if !len_k.is_finite() || len_k <= LEN_TOL {
+            return Err(BrepError::DegenerateTopology(format!(
+                "two-rail sweep rails coincide at station v={v}"
+            )));
+        }
+        let ex = scale3(chord, 1.0 / len_k);
+
+        let raw_tan = add3(d1[1], d2[1]);
+        let t_avg = normalize3_cusp(raw_tan)
+            .or_else(|| normalize3_cusp(d1[1]))
+            .or_else(|| normalize3_cusp(d2[1]))
+            .or(prev_tan)
+            .ok_or_else(|| {
+                BrepError::DegenerateTopology(format!(
+                    "two-rail sweep rails have degenerate tangent at v={v}"
+                ))
+            })?;
+        prev_tan = Some(t_avg);
+
+        let ez_raw = cross3(ex, t_avg);
+        let mut ez = match normalize3_cusp(ez_raw) {
+            Some(z) => z,
+            None => match prev_ez {
+                Some(pz) => {
+                    let orth = sub3(pz, scale3(ex, dot3(pz, ex)));
+                    normalize3_cusp(orth).unwrap_or(initial_normal(ex)?)
+                }
+                None => initial_normal(ex)?,
+            },
+        };
+        if let Some(pz) = prev_ez
+            && dot3(ez, pz) < 0.0
+        {
+            ez = scale3(ez, -1.0);
+        }
+        let ey = cross3(ez, ex);
+        prev_ez = Some(ez);
+        stations.push(TwoRailStation {
+            a: a_k,
+            b: b_k,
+            ex,
+            ey,
+            ez,
+            len: len_k,
+        });
+    }
+
+    let s0 = &stations[0];
+    let n_ctrl = aligned_profile.num_control_points();
+    let mut local_coords = Vec::with_capacity(n_ctrl);
+    for &[wx, wy, wz, w] in aligned_profile.control_points() {
+        let p = [wx / w, wy / w, wz / w];
+        let rel = sub3(p, s0.a);
+        local_coords.push((
+            dot3(rel, s0.ex) / s0.len,
+            dot3(rel, s0.ey) / s0.len,
+            dot3(rel, s0.ez) / s0.len,
+            w,
+        ));
+    }
+
+    let mut sections = Vec::with_capacity(SWEEP_STATIONS);
+    for st in &stations {
+        let mut ctrl = Vec::with_capacity(n_ctrl);
+        for (idx, &(alpha, beta, gamma, w)) in local_coords.iter().enumerate() {
+            let world = if idx == 0 {
+                st.a
+            } else if idx + 1 == n_ctrl {
+                st.b
+            } else {
+                add3(
+                    st.a,
+                    add3(
+                        scale3(st.ex, alpha * st.len),
+                        add3(scale3(st.ey, beta * st.len), scale3(st.ez, gamma * st.len)),
+                    ),
+                )
+            };
+            ctrl.push([world[0] * w, world[1] * w, world[2] * w, w]);
+        }
+        sections.push(NurbsCurve::new(
+            aligned_profile.degree(),
+            aligned_profile.knots().to_vec(),
+            ctrl,
+        )?);
+    }
+
+    Ok(NurbsSurface::interpolate_g2(
+        &sections, None, None, None, None,
+    )?)
+}
+
+fn interpolate_profile_at(
+    compat: &[NurbsCurve],
+    v_keys: &[f64],
+    frac: f64,
+) -> Result<NurbsCurve, BrepError> {
+    if compat.len() == 1 || frac <= v_keys[0] {
+        return Ok(compat[0].clone());
+    }
+    let last = compat.len() - 1;
+    if frac >= v_keys[last] {
+        return Ok(compat[last].clone());
+    }
+    let hi = v_keys.partition_point(|&vk| vk < frac).clamp(1, last);
+    let lo = hi - 1;
+    let t = ((frac - v_keys[lo]) / (v_keys[hi] - v_keys[lo])).clamp(0.0, 1.0);
+    let s = 1.0 - t;
+    let c0 = &compat[lo];
+    let c1 = &compat[hi];
+    let mut ctrl = Vec::with_capacity(c0.num_control_points());
+    for (&p0, &p1) in c0.control_points().iter().zip(c1.control_points().iter()) {
+        ctrl.push([
+            s * p0[0] + t * p1[0],
+            s * p0[1] + t * p1[1],
+            s * p0[2] + t * p1[2],
+            s * p0[3] + t * p1[3],
+        ]);
+    }
+    Ok(NurbsCurve::new(c0.degree(), c0.knots().to_vec(), ctrl)?)
+}
+
+const CUSP_TANGENT_TOL: f64 = 1e-10;
+
+fn normalize3_cusp(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = norm3(v);
+    if len.is_finite() && len >= CUSP_TANGENT_TOL {
+        Some(scale3(v, 1.0 / len))
+    } else {
+        None
+    }
+}
+
 type EndDerivPair = (Option<[f64; 3]>, Option<[f64; 3]>);
 
 fn end_condition_vectors(cond: EndCondition) -> Result<EndDerivPair, BrepError> {
@@ -598,21 +850,48 @@ fn compute_nurbs_spine_rmf(
     let denom = (total_pts - 1) as f64;
 
     let mut origins = Vec::with_capacity(total_pts);
-    let mut tangents = Vec::with_capacity(total_pts);
+    let mut raw_tangents: Vec<Option<[f64; 3]>> = Vec::with_capacity(total_pts);
+    let eps = (1e-6 * span).max(1e-12);
     for k in 0..total_pts {
         let t = if k == total_pts - 1 {
             t1
         } else {
             t0 + span * ((k as f64) / denom)
         };
-        let ders = spine.eval_derivatives(t, 1)?;
-        let tan = normalize3(ders[1]).ok_or_else(|| {
-            BrepError::DegenerateTopology(format!(
-                "sweep spine has zero tangent at parameter t={t}"
-            ))
-        })?;
+        let ders = spine.eval_derivatives(t, 2)?;
         origins.push(ders[0]);
-        tangents.push(tan);
+        let tan = normalize3_cusp(ders[1]).or_else(|| {
+            // Cusp-safe tangent fallback when |T| < 1e-10: probe local chord then second derivative.
+            let t_lo = (t - eps).max(t0);
+            let t_hi = (t + eps).min(t1);
+            if t_hi > t_lo
+                && let (Ok(p_lo), Ok(p_hi)) = (spine.eval(t_lo), spine.eval(t_hi))
+                && let Some(u) = normalize3_cusp(sub3(p_hi, p_lo))
+            {
+                return Some(u);
+            }
+            ders.get(2).copied().and_then(normalize3_cusp)
+        });
+        raw_tangents.push(tan);
+    }
+
+    // Clamp any remaining cusp tangents to the nearest valid neighbor tangent.
+    let mut tangents = Vec::with_capacity(total_pts);
+    let mut last_valid: Option<[f64; 3]> = None;
+    for k in 0..total_pts {
+        if let Some(t) = raw_tangents[k] {
+            last_valid = Some(t);
+            tangents.push(t);
+        } else if let Some(prev) = last_valid {
+            tangents.push(prev);
+        } else if let Some(next) = raw_tangents[(k + 1)..].iter().flatten().next().copied() {
+            last_valid = Some(next);
+            tangents.push(next);
+        } else {
+            return Err(BrepError::DegenerateTopology(
+                "sweep spine has degenerate zero tangent everywhere".to_string(),
+            ));
+        }
     }
 
     if closed_spine {
@@ -631,13 +910,22 @@ fn compute_nurbs_spine_rmf(
     });
 
     for i in 0..(total_pts - 1) {
-        let r_next = double_reflection_step(
-            origins[i],
-            tangents[i],
-            frames[i].r,
-            origins[i + 1],
-            tangents[i + 1],
-        )?;
+        let r_next = if norm_sq3(sub3(origins[i + 1], origins[i])) <= LEN_TOL * LEN_TOL {
+            // Cusp-safe frame clamp when consecutive spine samples coincide.
+            let r_orth = sub3(
+                frames[i].r,
+                scale3(tangents[i + 1], dot3(frames[i].r, tangents[i + 1])),
+            );
+            normalize3(r_orth).unwrap_or(frames[i].r)
+        } else {
+            double_reflection_step(
+                origins[i],
+                tangents[i],
+                frames[i].r,
+                origins[i + 1],
+                tangents[i + 1],
+            )?
+        };
         let s_next = cross3(tangents[i + 1], r_next);
         frames.push(SweepFrame {
             origin: origins[i + 1],
@@ -1764,6 +2052,83 @@ mod tests {
         let exp_farea = PI * (r0 * r0 + r1 * r1 + (r0 + r1) * slant);
         assert!((fprops.volume - exp_fvol).abs() / exp_fvol < 1e-10);
         assert!((fprops.surface_area - exp_farea).abs() / exp_farea < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn two_rail_sweep_with_radical_guides_produces_valid_surface() -> Result<(), BrepError> {
+        // Two radical 3D S-curved guide rails with varying separation and elevation.
+        let rail1 = NurbsCurve::interpolate(
+            &[
+                [0.0, 0.0, 0.0],
+                [3.0, -0.8, 0.6],
+                [6.5, 0.9, 1.4],
+                [10.0, -0.4, 2.0],
+            ],
+            3,
+        )?;
+        let rail2 = NurbsCurve::interpolate(
+            &[
+                [0.0, 4.0, 0.0],
+                [3.2, 5.4, 1.1],
+                [6.8, 3.6, 0.7],
+                [10.0, 4.8, 2.5],
+            ],
+            3,
+        )?;
+        // Arched profile connecting rail1(0) to rail2(0) with a small 2e-3 mm start tolerance gap.
+        let profile = NurbsCurve::interpolate(
+            &[
+                [0.0, 0.001, 0.0],
+                [0.0, 1.3, 1.2],
+                [0.0, 2.7, 1.2],
+                [0.0, 3.999, 0.0],
+            ],
+            3,
+        )?;
+
+        let surf = super::sweep_nurbs_two_rail_surface(&profile, &rail1, &rail2, 1e-2)?;
+        let (u0, u1) = surf.domain_u();
+        let (v0, v1) = surf.domain_v();
+
+        // Check that both rails are tracked along u0 and u1 and all surface normals are finite.
+        for iv in 0..=12 {
+            let v = v0 + (v1 - v0) * ((iv as f64) / 12.0);
+            let p_r1 = surf.eval(u0, v)?;
+            let (_, _, d1) = rail1.project_point(p_r1, 1e-11)?;
+            assert!(d1 < 5e-3, "u=u0 deviates from rail1 by {d1}");
+
+            let p_r2 = surf.eval(u1, v)?;
+            let (_, _, d2) = rail2.project_point(p_r2, 1e-11)?;
+            assert!(d2 < 5e-3, "u=u1 deviates from rail2 by {d2}");
+
+            for iu in 0..=8 {
+                let u = u0 + (u1 - u0) * ((iu as f64) / 8.0);
+                let n = surf.normal(u, v)?;
+                assert!((norm3(n) - 1.0).abs() < 1e-10);
+            }
+        }
+
+        // Also check cusp-safe open-shell sweep_nurbs_surface with a cusp spine (zero tangent at t=0.5).
+        let cusp_spine = NurbsCurve::from_cartesian_weights(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &[
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [4.0, 1.0, 0.0],
+            ],
+            &[1.0, 1.0, 1.0, 1.0],
+        )?;
+        let prof_a =
+            NurbsCurve::interpolate(&[[-0.5, 0.0, 0.0], [0.0, 0.4, 0.0], [0.5, 0.0, 0.0]], 2)?;
+        let prof_b =
+            NurbsCurve::interpolate(&[[-1.0, 0.0, 0.0], [0.0, 0.8, 0.0], [1.0, 0.0, 0.0]], 2)?;
+        let open_surf =
+            super::sweep_nurbs_surface(&[(0.0, prof_a), (1.0, prof_b)], &cusp_spine, 17)?;
+        let p_mid = open_surf.eval(0.5, 0.5)?;
+        assert!(p_mid.iter().all(|c| c.is_finite()));
         Ok(())
     }
 }

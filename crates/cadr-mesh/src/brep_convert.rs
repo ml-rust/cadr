@@ -12,9 +12,9 @@ use crate::half_edge::{
     polygon_signed_area_2d, scale3, sub3, tri_area, tri_normal,
 };
 use crate::surface_fit::{
-    FitConfig, FittedSurface, MeshFaceGeom, MeshToBRepReport, PcaUvFrame,
-    collect_cluster_boundary_edges, fit_circle_2d, fit_patch_surface, jacobi_eigen_3x3,
-    segment_mesh, solve_linear_multi, vertex_cluster_incidence,
+    FitConfig, FittedSurface, MeshFaceGeom, MeshToBRepReport, NurbsUvMap,
+    collect_cluster_boundary_edges, decompose_patch_into_disks, fit_analytic_patch, fit_circle_2d,
+    fit_nurbs_patch, jacobi_eigen_3x3, segment_mesh, solve_linear_multi, vertex_cluster_incidence,
 };
 
 /// Clusters coplanar triangles of a closed manifold `mesh` within `angle_tol_deg` degrees,
@@ -270,6 +270,18 @@ pub fn mesh_to_brep_analytic(
     config: &FitConfig,
 ) -> Result<(BrepModel, Option<SolidId>, MeshToBRepReport), MeshError> {
     config.check()?;
+    if mesh.face_count() == 0 {
+        return Err(MeshError::NonManifold(
+            "mesh_to_brep_analytic requires a non-empty manifold triangle mesh".to_string(),
+        ));
+    }
+
+    // Prepare a working copy so noisy scans with cracks, degenerate triangles, or non-manifold
+    // fin triangles are cleaned deterministically before segmentation.
+    let mut work_mesh = mesh.duplicate();
+    let _prep = work_mesh.prepare_scan_mesh(config.weld_tolerance_mm);
+    let mesh = &work_mesh;
+
     let stats = mesh.stats();
     if !stats.is_manifold || mesh.face_count() == 0 {
         return Err(MeshError::NonManifold(
@@ -278,15 +290,34 @@ pub fn mesh_to_brep_analytic(
     }
 
     let geom = MeshFaceGeom::compute(mesh)?;
-    let (clusters, face_cluster_id) = segment_mesh(mesh, &geom, config);
-    let vert_clusters = vertex_cluster_incidence(mesh, &face_cluster_id);
+    let (raw_clusters, _) = segment_mesh(mesh, &geom, config);
     let vertices = mesh.vertices();
 
-    // Fit a surface to every segmented patch first so we know which clusters are planar vs curved.
-    let mut fitted_patches: Vec<FittedSurface> = Vec::with_capacity(clusters.len());
-    for members in &clusters {
-        fitted_patches.push(fit_patch_surface(mesh, &geom, members, config)?);
+    // Fit analytic primitives first; decompose non-analytic patches with > 90 deg normal spread
+    // or multiple boundary loops into genus-0 single-boundary disks before harmonic-UV NURBS fit.
+    let mut clusters: Vec<Vec<usize>> = Vec::with_capacity(raw_clusters.len());
+    let mut fitted_patches: Vec<FittedSurface> = Vec::with_capacity(raw_clusters.len());
+    for members in raw_clusters {
+        if let Some(analytic) = fit_analytic_patch(mesh, &geom, &members, config)? {
+            clusters.push(members);
+            fitted_patches.push(analytic);
+        } else {
+            let disks = decompose_patch_into_disks(mesh, &geom, &members);
+            for disk in disks {
+                let fit = fit_nurbs_patch(mesh, &geom, &disk, config)?;
+                clusters.push(disk);
+                fitted_patches.push(fit);
+            }
+        }
     }
+
+    let mut face_cluster_id = vec![0usize; mesh.face_count()];
+    for (cid, members) in clusters.iter().enumerate() {
+        for &fi in members {
+            face_cluster_id[fi] = cid;
+        }
+    }
+    let vert_clusters = vertex_cluster_incidence(mesh, &face_cluster_id);
 
     let mut report = MeshToBRepReport {
         plane_count: 0,
@@ -540,9 +571,9 @@ pub fn mesh_to_brep_analytic(
                         "NURBS cluster {cid} produced no closed boundary loops"
                     )));
                 }
-                let frame = fit.nurbs_frame.ok_or_else(|| {
+                let uv_map = fit.nurbs_uv.as_ref().ok_or_else(|| {
                     MeshError::BrepConversionFailed(format!(
-                        "NURBS cluster {cid} missing PCA UV frame"
+                        "NURBS cluster {cid} missing harmonic UV map"
                     ))
                 })?;
                 build_nurbs_face(
@@ -552,7 +583,7 @@ pub fn mesh_to_brep_analytic(
                     fit.sense,
                     raw_loops,
                     vertices,
-                    frame,
+                    uv_map,
                     &curve_ctx,
                 )?
             }
@@ -612,13 +643,21 @@ pub fn mesh_to_brep_analytic(
         max_tolerance: config.sew_tolerance_mm.max(config.tolerance_mm * 2.0),
         ..SewConfig::default()
     };
-    let sew_report = sew_faces(&mut model, &face_ids, &sew_cfg)?;
-    let solid_id = if sew_report.solids.len() == 1 && sew_report.free_edges.is_empty() {
-        report.watertight = true;
-        Some(sew_report.solids[0])
-    } else {
-        report.watertight = false;
-        sew_report.solids.first().copied()
+    let solid_id = match sew_faces(&mut model, &face_ids, &sew_cfg) {
+        Ok(sew_report) => {
+            if sew_report.solids.len() == 1 && sew_report.free_edges.is_empty() {
+                report.watertight = true;
+                Some(sew_report.solids[0])
+            } else {
+                report.watertight = false;
+                sew_report.solids.first().copied()
+            }
+        }
+        Err(_) if report.nurbs_count > 0 => {
+            report.watertight = false;
+            None
+        }
+        Err(e) => return Err(e.into()),
     };
 
     Ok((model, solid_id, report))
@@ -1167,14 +1206,14 @@ fn build_nurbs_face(
     sense: bool,
     raw_loops: &[Vec<usize>],
     vertices: &[crate::half_edge::HalfEdgeVertex],
-    frame: PcaUvFrame,
+    uv_map: &NurbsUvMap,
     curve_ctx: &CurvedTrimContext<'_>,
 ) -> Result<FaceId, MeshError> {
     let mut loop_areas: Vec<(usize, f64)> = Vec::with_capacity(raw_loops.len());
     for (li, ring) in raw_loops.iter().enumerate() {
         let pts2d: Vec<[f64; 2]> = ring
             .iter()
-            .map(|&vi| frame.project(vertices[vi].position))
+            .map(|&vi| uv_map.vertex_uv(vi, vertices[vi].position))
             .collect();
         loop_areas.push((li, polygon_signed_area_2d(&pts2d)));
     }
@@ -1186,7 +1225,12 @@ fn build_nurbs_face(
             MeshError::BrepConversionFailed("NURBS patch has no outer boundary loop".to_string())
         })?;
 
-    let uv_proj = |p: [f64; 3]| -> Result<[f64; 2], MeshError> { Ok(frame.project(p)) };
+    let Surface::Nurbs(ref ns) = surface else {
+        return Err(MeshError::BrepConversionFailed(
+            "build_nurbs_face requires a Surface::Nurbs".to_string(),
+        ));
+    };
+    let uv_proj = |p: [f64; 3]| -> Result<[f64; 2], MeshError> { uv_map.project_on_nurbs(p, ns) };
 
     let outer_coedges = build_curved_loop_coedges(
         model,
@@ -2430,6 +2474,163 @@ mod tests {
         assert_eq!(
             line_edges, 2,
             "expected 2 straight Curve::Line generator trims on partial cylinder, got {line_edges}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn noisy_scan_with_fins_and_cracks_converts_without_error() -> Result<(), MeshError> {
+        let clean = make_tessellated_cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, 25.0, 36)?;
+        let (orig_v, orig_t) = clean.to_indexed_triangles();
+
+        // Build an unwelded soup with 5e-5 mm vertex cracks on half the triangles.
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for (fi, &[a, b, c]) in orig_t.iter().enumerate() {
+            let base = verts.len();
+            let crack = if fi % 2 == 0 {
+                [5e-5, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            verts.push(add3(orig_v[a], crack));
+            verts.push(orig_v[b]);
+            verts.push(orig_v[c]);
+            tris.push([base, base + 1, base + 2]);
+        }
+
+        // Inject a degenerate zero-area triangle.
+        let deg_base = verts.len();
+        verts.push([10.0, 0.0, 0.0]);
+        verts.push([10.0, 0.0, 5.0]);
+        verts.push([10.0, 0.0, 10.0]);
+        tris.push([deg_base, deg_base + 1, deg_base + 2]);
+
+        // Inject a non-manifold fin triangle attached to an existing cylinder edge.
+        let [e0, e1, _] = orig_t[0];
+        let fin_base = verts.len();
+        verts.push(orig_v[e0]);
+        verts.push(orig_v[e1]);
+        verts.push([15.0, 0.0, 12.5]);
+        tris.push([fin_base, fin_base + 1, fin_base + 2]);
+
+        let noisy = HalfEdgeMesh::from_indexed_triangles(&verts, &tris)?;
+        assert!(!noisy.is_watertight());
+
+        let cfg = FitConfig {
+            tolerance_mm: 0.05,
+            weld_tolerance_mm: 1e-4,
+            ..FitConfig::default()
+        };
+        let (_model, solid_id, report) = mesh_to_brep_analytic(&noisy, &cfg)?;
+        assert!(
+            report.watertight,
+            "cleaned noisy cylinder must sew watertight, got report: {report:?}"
+        );
+        assert!(solid_id.is_some());
+        assert_eq!(report.cylinder_count, 1);
+        assert_eq!(report.plane_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn curved_120_deg_patch_fits_nurbs_without_uv_foldover() -> Result<(), MeshError> {
+        use crate::surface_fit::compute_harmonic_uv;
+
+        // Build a 120-degree polar double-curved dome/saddle patch (phi in [0, 120 deg] from +Z,
+        // so normals turn 120 deg past the 90 deg equator overhang, with saddle modulation so
+        // it cannot be classified as an analytic sphere/quadric/torus).
+        let n_rings = 16usize;
+        let n_seg = 32usize;
+        let max_phi = 120.0_f64.to_radians();
+        let radius = 20.0_f64;
+
+        let mut verts = Vec::with_capacity(1 + n_rings * n_seg);
+        verts.push([0.0, 0.0, radius]); // Apex at phi = 0.
+        for ir in 1..=n_rings {
+            let phi = max_phi * (ir as f64) / (n_rings as f64);
+            let sin_p = phi.sin();
+            let cos_p = phi.cos();
+            for is in 0..n_seg {
+                let theta = TAU * (is as f64) / (n_seg as f64);
+                let r_mod = radius * (1.0 + 0.12 * sin_p * sin_p * (2.0 * theta).cos());
+                verts.push([
+                    r_mod * sin_p * theta.cos(),
+                    r_mod * sin_p * theta.sin(),
+                    r_mod * cos_p,
+                ]);
+            }
+        }
+
+        let mut tris = Vec::with_capacity(n_seg + 2 * (n_rings - 1) * n_seg);
+        for is in 0..n_seg {
+            let next_s = (is + 1) % n_seg;
+            tris.push([0, 1 + is, 1 + next_s]);
+        }
+        for ir in 1..n_rings {
+            let row0 = 1 + (ir - 1) * n_seg;
+            let row1 = 1 + ir * n_seg;
+            for is in 0..n_seg {
+                let next_s = (is + 1) % n_seg;
+                let a = row0 + is;
+                let b = row1 + is;
+                let c = row1 + next_s;
+                let d = row0 + next_s;
+                tris.push([a, b, c]);
+                tris.push([a, c, d]);
+            }
+        }
+
+        let mesh = HalfEdgeMesh::from_indexed_triangles(&verts, &tris)?;
+        let geom = MeshFaceGeom::compute(&mesh)?;
+        let all_faces: Vec<usize> = (0..mesh.face_count()).collect();
+
+        // Disk decomposition splits the > 90 deg overhanging dome into clean disk sub-patches,
+        // and sparse harmonic UV parameterization has zero flipped triangles on every disk.
+        let disks = decompose_patch_into_disks(&mesh, &geom, &all_faces);
+        assert!(
+            disks.len() >= 2,
+            "120-deg overhanging dome must decompose into >= 2 disk sub-patches, got {}",
+            disks.len()
+        );
+        let cfg = FitConfig {
+            tolerance_mm: 0.05,
+            nurbs_grid_size: 8,
+            nurbs_degree: 3,
+            ..FitConfig::default()
+        };
+        for (di, disk) in disks.iter().enumerate() {
+            let uv_res = compute_harmonic_uv(&mesh, disk)?;
+            assert_eq!(
+                uv_res.flipped_triangles, 0,
+                "harmonic UV must have zero flipped triangles on disk sub-patch {di}"
+            );
+            let fit = fit_nurbs_patch(&mesh, &geom, disk, &cfg)?;
+            assert!(
+                fit.max_error < cfg.tolerance_mm,
+                "disk {di} (faces={}) NURBS max_error={} exceeded tol={}",
+                disk.len(),
+                fit.max_error,
+                cfg.tolerance_mm
+            );
+        }
+        let (model, _solid_id, report) = mesh_to_brep_analytic(&mesh, &cfg)?;
+        assert!(
+            report.nurbs_count >= 2,
+            "expected >= 2 NURBS faces from 120-deg dome decomposition, got {}",
+            report.nurbs_count
+        );
+        assert!(
+            report.max_fit_error_mm < cfg.tolerance_mm,
+            "NURBS max fit error {} exceeded tolerance {} (report: {report:?})",
+            report.max_fit_error_mm,
+            cfg.tolerance_mm
+        );
+        assert!(
+            model
+                .faces
+                .iter()
+                .all(|(_, f)| matches!(f.surface, Surface::Nurbs(_)))
         );
         Ok(())
     }

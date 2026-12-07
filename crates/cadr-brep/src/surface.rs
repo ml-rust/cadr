@@ -1218,9 +1218,9 @@ impl Surface {
                 minor_radius,
             } => {
                 let new_r = *minor_radius + distance;
-                if !new_r.is_finite() || new_r <= 0.0 {
-                    return Err(BrepError::DegenerateTopology(format!(
-                        "offset torus minor_radius must stay positive, got {new_r}"
+                if !new_r.is_finite() || new_r <= 0.0 || new_r >= *major_radius {
+                    return Err(BrepError::SelfIntersectingOffset(format!(
+                        "offset torus minor_radius ({new_r}) must lie strictly in (0, major_radius={major_radius})"
                     )));
                 }
                 Ok(Self::Torus {
@@ -1351,6 +1351,7 @@ fn offset_nurbs_surface(ns: &NurbsSurface, distance: f64) -> Result<Surface, Bre
 
     let (u_min, u_max) = ns.domain_u();
     let (v_min, v_max) = ns.domain_v();
+    check_nurbs_offset_foldback(ns, distance, u_min, u_max, v_min, v_max)?;
     let mut us = initial_offset_axis_params(ns.knots_u(), u_min, u_max, ns.degree_u(), ns.num_u());
     let mut vs = initial_offset_axis_params(ns.knots_v(), v_min, v_max, ns.degree_v(), ns.num_v());
 
@@ -1421,6 +1422,39 @@ fn offset_nurbs_surface(ns: &NurbsSurface, distance: f64) -> Result<Surface, Bre
             "failed to construct adaptive NURBS offset surface".to_string(),
         )),
     }
+}
+
+fn check_nurbs_offset_foldback(
+    ns: &NurbsSurface,
+    distance: f64,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+) -> Result<(), BrepError> {
+    const CHECK_SAMPLES: usize = 16;
+    let abs_d = distance.abs();
+    for iu in 0..=CHECK_SAMPLES {
+        let u = u_min + (u_max - u_min) * ((iu as f64) / (CHECK_SAMPLES as f64));
+        for iv in 0..=CHECK_SAMPLES {
+            let v = v_min + (v_max - v_min) * ((iv as f64) / (CHECK_SAMPLES as f64));
+            let Ok((k1, k2)) = ns.principal_curvatures(u, v) else {
+                continue;
+            };
+            for k in [k1, k2] {
+                if k.is_finite() && k * distance > 0.0 {
+                    let min_radius = 1.0 / k.abs();
+                    if min_radius <= abs_d + 1e-12 {
+                        return Err(BrepError::SelfIntersectingOffset(format!(
+                            "NURBS offset distance {distance} folds surface at ({u:.4}, {v:.4}): \
+                             min radius of curvature {min_radius:.6} <= |distance| ({abs_d:.6})"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn initial_offset_axis_params(
@@ -2410,6 +2444,56 @@ mod tests {
             max_err < 1e-7,
             "adaptive NURBS offset max residual {max_err:.3e} >= 1e-7"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn torus_and_nurbs_offset_reject_spindle_and_foldback() -> Result<(), BrepError> {
+        let torus = Surface::torus([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 5.0, 2.0)?;
+        // Valid outward and inward offsets stay strictly inside (0, major_radius).
+        assert!(torus.offset(1.5).is_ok());
+        assert!(torus.offset(-1.5).is_ok());
+        // Outward spindle self-intersection: minor_radius + d >= major_radius.
+        assert!(matches!(
+            torus.offset(3.0),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
+        assert!(matches!(
+            torus.offset(3.5),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
+        // Inward collapse: minor_radius + d <= 0.
+        assert!(matches!(
+            torus.offset(-2.0),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
+        assert!(matches!(
+            torus.offset(-2.5),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
+
+        // Cylindrical NURBS patch of radius R = 2.0 (extruded along +Z -> outward normal, k2 = -1/R).
+        let arc = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+        )?;
+        let cyl_nurbs = Surface::Nurbs(NurbsSurface::extrude_curve(&arc, [0.0, 0.0, 1.0], 3.0)?);
+        // Outward offset expands the cylinder (valid); inward offset < R is valid.
+        assert!(cyl_nurbs.offset(1.0).is_ok());
+        assert!(cyl_nurbs.offset(-1.0).is_ok());
+        // Inward offset >= R = 2.0 folds past the center of curvature.
+        assert!(matches!(
+            cyl_nurbs.offset(-2.0),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
+        assert!(matches!(
+            cyl_nurbs.offset(-2.5),
+            Err(BrepError::SelfIntersectingOffset(_))
+        ));
         Ok(())
     }
 }

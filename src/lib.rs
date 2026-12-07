@@ -10,5 +10,7 @@ pub use cadr_brep::{
 };
 pub use cadr_constraints as constraints;
 pub use cadr_hlr as hlr;
+pub use cadr_mesh as mesh;
 pub use cadr_nurbs as nurbs;
 pub use cadr_predicates as predicates;
+pub use cadr_subd as subd;

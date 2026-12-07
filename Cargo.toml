@@ -20,6 +20,8 @@ cadr-brep = { path = "crates/cadr-brep", version = "=0.5.0" }
 cadr-nurbs = { path = "crates/cadr-nurbs", version = "=0.5.0" }
 cadr-constraints = { path = "crates/cadr-constraints", version = "=0.5.0" }
 cadr-hlr = { path = "crates/cadr-hlr", version = "=0.5.0" }
+cadr-mesh = { path = "crates/cadr-mesh", version = "=0.5.0" }
+cadr-subd = { path = "crates/cadr-subd", version = "=0.5.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -53,6 +55,8 @@ cadr-brep = { workspace = true }
 cadr-nurbs = { workspace = true, default-features = false }
 cadr-constraints = { workspace = true, default-features = false }
 cadr-hlr = { workspace = true }
+cadr-mesh = { workspace = true }
+cadr-subd = { workspace = true }
 
 [dev-dependencies]
 fluxbench = "0.2"

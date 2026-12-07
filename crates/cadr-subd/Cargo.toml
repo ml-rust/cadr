@@ -6,7 +6,9 @@ rust-version.workspace = true
 description = "Catmull-Clark subdivision surfaces with semi-sharp creases, exact limit evaluation, and bicubic NURBS solid conversion"
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords = ["cad", "subd", "catmull-clark", "nurbs", "geometry"]
+categories = ["science", "mathematics", "graphics"]
+publish.workspace = true
 
 [dependencies]
 cadr-brep = { workspace = true }

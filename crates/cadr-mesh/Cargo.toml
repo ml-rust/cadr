@@ -6,7 +6,9 @@ rust-version.workspace = true
 description = "Half-edge triangle mesh repair, quadric error metric decimation, exact mesh Booleans, and planar mesh-to-B-Rep conversion"
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords = ["cad", "mesh", "decimation", "boolean", "brep"]
+categories = ["science", "mathematics", "graphics"]
+publish.workspace = true
 
 [dependencies]
 cadr-brep = { workspace = true }

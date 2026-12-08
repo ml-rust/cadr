@@ -4,8 +4,10 @@ use cadr_nurbs::NurbsError;
 use cadr_predicates::PredicateError;
 use thiserror::Error;
 
+use crate::arena::EdgeId;
+
 /// Errors returned by B-Rep topology, analytic geometry, and Boolean operations.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum BrepError {
     /// Exact geometric predicate or rational arithmetic error.
     #[error("exact geometric predicate error: {0}")]
@@ -40,7 +42,52 @@ pub enum BrepError {
     /// Offset surface self-intersects (such as torus spindle collapse or NURBS curvature foldback).
     #[error("self-intersecting offset surface: {0}")]
     SelfIntersectingOffset(String),
+    /// Fillet or chamfer rolling-ball radius exceeds local adjacent-face geometric clearance.
+    #[error(
+        "fillet/chamfer radius {requested_radius:.4} mm exceeds geometric limit {max_radius_mm:.4} mm on edge {edge_id:?}"
+    )]
+    BallDoesNotFit {
+        /// Target edge on which the rolling ball failed to fit.
+        edge_id: EdgeId,
+        /// Requested fillet radius or chamfer setback distance in millimeters.
+        requested_radius: f64,
+        /// Exact maximum geometrically feasible radius or setback in millimeters.
+        max_radius_mm: f64,
+    },
 }
+
+impl PartialEq for BrepError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Predicate(a), Self::Predicate(b)) => a == b,
+            (Self::Nurbs(a), Self::Nurbs(b))
+            | (Self::InvalidEntityId(a), Self::InvalidEntityId(b))
+            | (Self::NonManifoldEdge(a), Self::NonManifoldEdge(b))
+            | (Self::OpenShell(a), Self::OpenShell(b))
+            | (Self::EulerMismatch(a), Self::EulerMismatch(b))
+            | (Self::DegenerateTopology(a), Self::DegenerateTopology(b))
+            | (Self::UnsupportedSurface(a), Self::UnsupportedSurface(b))
+            | (Self::BooleanError(a), Self::BooleanError(b))
+            | (Self::ToleranceViolation(a), Self::ToleranceViolation(b))
+            | (Self::SelfIntersectingOffset(a), Self::SelfIntersectingOffset(b)) => a == b,
+            (
+                Self::BallDoesNotFit {
+                    edge_id: ea,
+                    requested_radius: ra,
+                    max_radius_mm: ma,
+                },
+                Self::BallDoesNotFit {
+                    edge_id: eb,
+                    requested_radius: rb,
+                    max_radius_mm: mb,
+                },
+            ) => ea == eb && ra.to_bits() == rb.to_bits() && ma.to_bits() == mb.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BrepError {}
 
 impl From<NurbsError> for BrepError {
     fn from(err: NurbsError) -> Self {

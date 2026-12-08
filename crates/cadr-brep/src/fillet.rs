@@ -18,7 +18,7 @@ use crate::history::{
 };
 use crate::ssi::{ParameterDomain2d, SsiBranch, intersect_surfaces, intersect_surfaces_bounded};
 use crate::surface::{
-    Curve, Curve2d, LinePlaneIntersection, Surface, SurfaceKind, add3, cross3, dot3,
+    Curve, Curve2d, LinePlaneIntersection, Surface, SurfaceKind, add3, check_finite3, cross3, dot3,
     intersect_line_plane, neg3, norm3, normalize3, scale3, sub3,
 };
 use crate::topology::BrepModel;
@@ -286,6 +286,7 @@ pub fn chamfer_edges(
     let info = collect_solid_topology_info(model, solid)?;
     let target_ids = validate_target_edges(model, &info, edges)?;
     let target_geoms = analyze_target_edges(model, &info, &target_ids)?;
+    validate_chamfer_distances(model, &target_geoms, d1, d2)?;
 
     let mut trims_per_face: BTreeMap<FaceId, Vec<TrimCurveInput>> = BTreeMap::new();
     let mut drop_pts_per_face: BTreeMap<FaceId, Vec<[f64; 3]>> = BTreeMap::new();
@@ -419,6 +420,7 @@ pub fn fillet_edges_variable(
     let info = collect_solid_topology_info(model, solid)?;
     let target_ids = validate_target_edges(model, &info, &raw_edges)?;
     let target_geoms = analyze_target_edges(model, &info, &target_ids)?;
+    validate_fillet_radii(model, &target_geoms, &law_map)?;
 
     let mut trims_per_face: BTreeMap<FaceId, Vec<TrimCurveInput>> = BTreeMap::new();
     let mut drop_pts_per_face: BTreeMap<FaceId, Vec<[f64; 3]>> = BTreeMap::new();
@@ -743,15 +745,30 @@ fn analyze_target_edges(
             .get(eid)
             .ok_or_else(|| BrepError::InvalidEntityId("missing edge".to_string()))?;
 
-        let t_mid = 0.5 * (e.t_range.0 + e.t_range.1);
+        let (t0, t1) = e.t_range;
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 + 1e-12 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "edge {eid:?} has degenerate parameter range ({t0}, {t1})"
+            )));
+        }
+        let t_mid = 0.5 * (t0 + t1);
         let p_mid = e.curve.try_eval(t_mid)?;
+        let p_start = model.vertex_point(e.start)?;
+        let p_end = model.vertex_point(e.end)?;
+        if dist3(p_start, p_mid) + dist3(p_mid, p_end) <= 1e-12 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "edge {eid:?} has zero arc length"
+            )));
+        }
         let t_e = e.curve.tangent(t_mid)?;
         let dir1 = if sense1 { t_e } else { neg3(t_e) };
 
         let (u1, v1) = f1.surface.uv_project(p_mid)?;
         let (u2, v2) = f2.surface.uv_project(p_mid)?;
-        let n1 = f1.face_normal_at(u1, v1);
-        let n2 = f2.face_normal_at(u2, v2);
+        let raw_n1 = f1.surface.try_normal(u1, v1)?;
+        let raw_n2 = f2.surface.try_normal(u2, v2)?;
+        let n1 = if f1.sense { raw_n1 } else { neg3(raw_n1) };
+        let n2 = if f2.sense { raw_n2 } else { neg3(raw_n2) };
 
         if norm3(cross3(n1, n2)) <= 1e-7 {
             return Err(BrepError::DegenerateTopology(format!(
@@ -782,6 +799,300 @@ fn analyze_target_edges(
         });
     }
     Ok(out)
+}
+
+fn max_law_radius(law: &RadiusLaw) -> Result<f64, BrepError> {
+    if let Some(r) = law.constant_value() {
+        let eval_r = law.evaluate(0.0)?;
+        if !r.is_finite() || r <= 0.0 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "fillet radius must be finite and positive, got {r}"
+            )));
+        }
+        return Ok(eval_r.max(r));
+    }
+    let samples = 17usize;
+    let mut r_max = 0.0_f64;
+    for k in 0..samples {
+        let t = (k as f64) / ((samples - 1) as f64);
+        let r = law.evaluate(t)?;
+        r_max = r_max.max(r);
+    }
+    if !r_max.is_finite() || r_max <= 0.0 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "fillet radius law produced non-positive or non-finite maximum {r_max}"
+        )));
+    }
+    Ok(r_max)
+}
+
+fn edge_tan_half_dihedral(tg: &TargetEdgeGeom) -> Result<f64, BrepError> {
+    check_finite3(tg.n1_mid, "edge normal n1")?;
+    check_finite3(tg.n2_mid, "edge normal n2")?;
+    let l1 = norm3(tg.n1_mid);
+    let l2 = norm3(tg.n2_mid);
+    if l1 <= 1e-12 || l2 <= 1e-12 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "degenerate face normal at edge {:?}",
+            tg.edge_id
+        )));
+    }
+    let cos_phi = (dot3(tg.n1_mid, tg.n2_mid) / (l1 * l2)).clamp(-0.999_999, 1.0);
+    let tan_sq = ((1.0 - cos_phi) / (1.0 + cos_phi)).max(0.0);
+    Ok(tan_sq.sqrt())
+}
+
+fn update_plane_clearance_segment(
+    p_a: [f64; 3],
+    p_b: [f64; 3],
+    edge_id: EdgeId,
+    p_mid: [f64; 3],
+    e_dir: [f64; 3],
+    m_dir: [f64; 3],
+    best: &mut Option<(f64, EdgeId)>,
+) -> Result<(), BrepError> {
+    check_finite3(p_a, "face boundary segment start")?;
+    check_finite3(p_b, "face boundary segment end")?;
+    let da = sub3(p_a, p_mid);
+    let db = sub3(p_b, p_mid);
+    let xa = dot3(da, e_dir);
+    let ya = dot3(da, m_dir);
+    let xb = dot3(db, e_dir);
+    let yb = dot3(db, m_dir);
+    let dx = xb - xa;
+    let y_hit = if dx.abs() > 1e-12 {
+        if (xa <= 1e-9 && xb >= -1e-9) || (xb <= 1e-9 && xa >= -1e-9) {
+            let t = (-xa / dx).clamp(0.0, 1.0);
+            Some(ya + t * (yb - ya))
+        } else {
+            None
+        }
+    } else if xa.abs() <= 1e-9 {
+        let y_min = ya.min(yb);
+        let y_max = ya.max(yb);
+        if y_min > 1e-7 {
+            Some(y_min)
+        } else if y_max > 1e-7 {
+            Some(y_max)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(yh) = y_hit
+        && yh.is_finite()
+        && yh > 1e-7
+        && best.is_none_or(|(b_dist, _)| yh < b_dist)
+    {
+        *best = Some((yh, edge_id));
+    }
+    Ok(())
+}
+
+fn compute_face_inward_clearance(
+    model: &BrepModel,
+    face_id: FaceId,
+    self_edge: EdgeId,
+    p_mid: [f64; 3],
+    e_dir: [f64; 3],
+    m_dir: [f64; 3],
+) -> Result<Option<(f64, EdgeId)>, BrepError> {
+    check_finite3(p_mid, "clearance midpoint")?;
+    check_finite3(e_dir, "clearance edge direction")?;
+    check_finite3(m_dir, "clearance inward direction")?;
+    if norm3(e_dir) <= 1e-12 || norm3(m_dir) <= 1e-12 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "degenerate clearance frame on face {face_id:?}"
+        )));
+    }
+    let face = model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+    match &face.surface {
+        Surface::Plane { .. } => {
+            let mut best: Option<(f64, EdgeId)> = None;
+            for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+                for ce_id in model.loop_coedges(lid)? {
+                    let ce = model.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    if ce.edge == self_edge {
+                        continue;
+                    }
+                    let edge = model.edges.get(ce.edge).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                    })?;
+                    if matches!(edge.curve, Curve::Line { .. }) {
+                        let p_a = model.vertex_point(edge.start)?;
+                        let p_b = model.vertex_point(edge.end)?;
+                        update_plane_clearance_segment(
+                            p_a, p_b, ce.edge, p_mid, e_dir, m_dir, &mut best,
+                        )?;
+                    } else {
+                        let segs = 16usize;
+                        let (t0, t1) = edge.t_range;
+                        if !t0.is_finite() || !t1.is_finite() {
+                            return Err(BrepError::DegenerateTopology(format!(
+                                "non-finite curve parameter range ({t0}, {t1}) on edge {:?}",
+                                ce.edge
+                            )));
+                        }
+                        let mut p_prev = edge.curve.try_eval(t0)?;
+                        for k in 1..=segs {
+                            let t = t0 + (t1 - t0) * ((k as f64) / (segs as f64));
+                            let p_cur = edge.curve.try_eval(t)?;
+                            update_plane_clearance_segment(
+                                p_prev, p_cur, ce.edge, p_mid, e_dir, m_dir, &mut best,
+                            )?;
+                            p_prev = p_cur;
+                        }
+                    }
+                }
+            }
+            Ok(best)
+        }
+        Surface::Cylinder { axis, .. } if dot3(m_dir, *axis).abs() > 1.0 - 1e-6 => {
+            let mut best: Option<(f64, EdgeId)> = None;
+            for ce_id in model.loop_coedges(face.outer_loop)? {
+                let ce = model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                if ce.edge == self_edge {
+                    continue;
+                }
+                let edge = model.edges.get(ce.edge).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                })?;
+                for vid in [edge.start, edge.end] {
+                    let pt = model.vertex_point(vid)?;
+                    check_finite3(pt, "cylinder boundary vertex")?;
+                    let y = dot3(sub3(pt, p_mid), m_dir);
+                    if y.is_finite() && y > 1e-7 && best.is_none_or(|(b_dist, _)| y < b_dist) {
+                        best = Some((y, ce.edge));
+                    }
+                }
+            }
+            Ok(best)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn validate_fillet_radii(
+    model: &BrepModel,
+    target_geoms: &[TargetEdgeGeom],
+    law_map: &BTreeMap<EdgeId, RadiusLaw>,
+) -> Result<(), BrepError> {
+    let mut target_tan: BTreeMap<EdgeId, f64> = BTreeMap::new();
+    let mut target_req: BTreeMap<EdgeId, f64> = BTreeMap::new();
+    for tg in target_geoms {
+        let law = law_map.get(&tg.edge_id).ok_or_else(|| {
+            BrepError::InvalidEntityId(format!("missing radius law for {:?}", tg.edge_id))
+        })?;
+        target_tan.insert(tg.edge_id, edge_tan_half_dihedral(tg)?);
+        target_req.insert(tg.edge_id, max_law_radius(law)?);
+    }
+
+    for tg in target_geoms {
+        let req_r = *target_req.get(&tg.edge_id).ok_or_else(|| {
+            BrepError::InvalidEntityId(format!("missing requested radius for {:?}", tg.edge_id))
+        })?;
+        let tan_half = *target_tan.get(&tg.edge_id).ok_or_else(|| {
+            BrepError::InvalidEntityId(format!("missing dihedral tangent for {:?}", tg.edge_id))
+        })?;
+        if !tan_half.is_finite() || tan_half <= 1e-12 {
+            continue;
+        }
+
+        let mut max_radius_mm = f64::INFINITY;
+        for (fid, m_dir, s_sign) in [
+            (tg.f1, tg.m1_mid, tg.s1_sign),
+            (tg.f2, tg.m2_mid, tg.s2_sign),
+        ] {
+            let face = model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+            if let Surface::Cylinder { radius: cyl_r, .. } = face.surface
+                && s_sign < 0.0
+            {
+                if !cyl_r.is_finite() || cyl_r <= 0.0 {
+                    return Err(BrepError::DegenerateTopology(format!(
+                        "degenerate cylinder radius {cyl_r} on face {fid:?}"
+                    )));
+                }
+                max_radius_mm = max_radius_mm.min(cyl_r);
+            }
+
+            if let Some((span, hit_eid)) =
+                compute_face_inward_clearance(model, fid, tg.edge_id, tg.p_mid, tg.dir1_mid, m_dir)?
+            {
+                let face_max_r = if let (Some(&opp_tan), Some(&opp_r)) =
+                    (target_tan.get(&hit_eid), target_req.get(&hit_eid))
+                {
+                    if (req_r - opp_r).abs() < 1e-12 {
+                        span / (tan_half + opp_tan)
+                    } else {
+                        ((span - opp_r * opp_tan) / tan_half).max(0.0)
+                    }
+                } else {
+                    span / tan_half
+                };
+                max_radius_mm = max_radius_mm.min(face_max_r);
+            }
+        }
+
+        if max_radius_mm.is_finite() && req_r >= max_radius_mm - 1e-9 {
+            return Err(BrepError::BallDoesNotFit {
+                edge_id: tg.edge_id,
+                requested_radius: req_r,
+                max_radius_mm,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_chamfer_distances(
+    model: &BrepModel,
+    target_geoms: &[TargetEdgeGeom],
+    d1: f64,
+    d2: f64,
+) -> Result<(), BrepError> {
+    if !d1.is_finite() || d1 <= 0.0 || !d2.is_finite() || d2 <= 0.0 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "chamfer distances must be finite and positive, got ({d1}, {d2})"
+        )));
+    }
+    let target_set: BTreeSet<EdgeId> = target_geoms.iter().map(|tg| tg.edge_id).collect();
+    let d_max = d1.max(d2);
+    for tg in target_geoms {
+        for (fid, m_dir, req_d) in [(tg.f1, tg.m1_mid, d1), (tg.f2, tg.m2_mid, d2)] {
+            if let Some((span, hit_eid)) =
+                compute_face_inward_clearance(model, fid, tg.edge_id, tg.p_mid, tg.dir1_mid, m_dir)?
+            {
+                let max_d = if target_set.contains(&hit_eid) {
+                    if (d1 - d2).abs() < 1e-12 {
+                        0.5 * span
+                    } else {
+                        (span - d_max).max(0.0)
+                    }
+                } else {
+                    span
+                };
+                if req_d >= max_d - 1e-9 {
+                    return Err(BrepError::BallDoesNotFit {
+                        edge_id: tg.edge_id,
+                        requested_radius: req_d,
+                        max_radius_mm: max_d,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_edge_drop_samples(
@@ -5777,6 +6088,74 @@ mod tests {
                 .is_err()
         );
         assert!(RadiusLaw::Samples(vec![(0.0, 0.5)]).evaluate(0.5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_fillet_reports_exact_ball_does_not_fit_max_radius() -> Result<(), BrepError> {
+        let mut model = BrepModel::new();
+        let box_solid = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let all_edges: Vec<_> = model.edges.iter().map(|(eid, _)| eid).collect();
+        assert_eq!(all_edges.len(), 12);
+
+        // All-edge fillet on 10x10x10 mm box: opposing rails meet at L / 2 = 5.0 mm.
+        let err_all = fillet_edges(&mut model, box_solid, &all_edges, 8.0);
+        let Err(BrepError::BallDoesNotFit {
+            edge_id,
+            requested_radius,
+            max_radius_mm,
+        }) = err_all
+        else {
+            return Err(BrepError::BooleanError(format!(
+                "expected BallDoesNotFit for all-edge fillet, got {err_all:?}"
+            )));
+        };
+        assert!(all_edges.contains(&edge_id));
+        assert!((requested_radius - 8.0).abs() < 1e-12);
+        assert!(
+            (max_radius_mm - 5.0).abs() < 1e-3,
+            "expected max_radius_mm = 5.0, got {max_radius_mm}"
+        );
+
+        // Single-edge fillet on 10x10x10 mm box: full adjacent face span is L = 10.0 mm.
+        let single_eid = all_edges[0];
+        let err_single = fillet_edges(&mut model, box_solid, &[single_eid], 12.0);
+        let Err(BrepError::BallDoesNotFit {
+            edge_id,
+            requested_radius,
+            max_radius_mm,
+        }) = err_single
+        else {
+            return Err(BrepError::BooleanError(format!(
+                "expected BallDoesNotFit for single-edge fillet, got {err_single:?}"
+            )));
+        };
+        assert_eq!(edge_id, single_eid);
+        assert!((requested_radius - 12.0).abs() < 1e-12);
+        assert!(
+            (max_radius_mm - 10.0).abs() < 1e-3,
+            "expected max_radius_mm = 10.0, got {max_radius_mm}"
+        );
+
+        // Oversized chamfer on single edge reports the same 10.0 mm geometric limit.
+        let err_chamfer = chamfer_edges(&mut model, box_solid, &[single_eid], 12.0, 12.0);
+        let Err(BrepError::BallDoesNotFit {
+            edge_id,
+            requested_radius,
+            max_radius_mm,
+        }) = err_chamfer
+        else {
+            return Err(BrepError::BooleanError(format!(
+                "expected BallDoesNotFit for single-edge chamfer, got {err_chamfer:?}"
+            )));
+        };
+        assert_eq!(edge_id, single_eid);
+        assert!((requested_radius - 12.0).abs() < 1e-12);
+        assert!(
+            (max_radius_mm - 10.0).abs() < 1e-3,
+            "expected max_radius_mm = 10.0, got {max_radius_mm}"
+        );
+
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ mod arena;
 mod boolean;
 mod bvh;
 pub mod continuity;
+mod direct_edit;
 mod error;
 mod fillet;
 mod generators;
@@ -28,6 +29,7 @@ pub use continuity::{
     ContinuityConfig, ContinuityGrade, ContinuityReport, EdgeContinuitySample,
     measure_surface_continuity,
 };
+pub use direct_edit::{imprint_segment_on_face, move_faces, replace_face, tweak_faces};
 pub use error::BrepError;
 pub use fillet::{RadiusLaw, chamfer_edges, fillet_edges, fillet_edges_variable};
 pub use generators::{

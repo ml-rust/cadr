@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Added
+
+- `cadr-brep`: add direct-edit `tweak_faces`, `replace_face`, tangential/oblique `move_faces`, and `imprint_segment_on_face` (`direct_edit`). Call these ops for history-free B-Rep face editing.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

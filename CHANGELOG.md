@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-08
+
+### Added
+
+- `cadr-brep`: add typed `BrepError::BallDoesNotFit { edge_id, requested_radius, max_radius_mm }` with exact local adjacent-face clearance reporting on oversized fillets and chamfers. Match `BallDoesNotFit` to surface actionable maximum radius diagnostics.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added

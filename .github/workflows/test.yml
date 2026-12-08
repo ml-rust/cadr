@@ -39,6 +39,9 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
+      - name: Shellcheck release scripts
+        run: shellcheck scripts/ci/*.sh
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

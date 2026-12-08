@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 cadr-brep = { workspace = true }
-cadr-nurbs = { workspace = true }
+cadr-nurbs = { workspace = true, default-features = false }
 cadr-predicates = { workspace = true }
 thiserror = { workspace = true }
 

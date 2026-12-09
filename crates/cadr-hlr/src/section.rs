@@ -1267,6 +1267,108 @@ fn subdivide_ssi_span(
     Ok(())
 }
 
+fn subdivide_pcurve_span(
+    pc: &Curve2d,
+    ta: f64,
+    tb: f64,
+    uv_tol: f64,
+    depth: usize,
+    out: &mut Vec<f64>,
+) -> Result<(), HlrError> {
+    if depth >= 8 || tb - ta <= 1e-11 * (ta.abs() + tb.abs() + 1.0) {
+        return Ok(());
+    }
+    let pa = pc.eval(ta)?;
+    let pb = pc.eval(tb)?;
+    let tm = 0.5 * (ta + tb);
+    let pm = pc.eval(tm)?;
+    let ab = [pb[0] - pa[0], pb[1] - pa[1]];
+    let len_sq = ab[0] * ab[0] + ab[1] * ab[1];
+    let am = [pm[0] - pa[0], pm[1] - pa[1]];
+    let dev = if len_sq <= 1e-24 {
+        am[0].hypot(am[1])
+    } else {
+        let frac = ((am[0] * ab[0] + am[1] * ab[1]) / len_sq).clamp(0.0, 1.0);
+        let dx = pm[0] - (pa[0] + frac * ab[0]);
+        let dy = pm[1] - (pa[1] + frac * ab[1]);
+        dx.hypot(dy)
+    };
+    if dev > uv_tol {
+        subdivide_pcurve_span(pc, ta, tm, uv_tol, depth + 1, out)?;
+        out.push(tm);
+        subdivide_pcurve_span(pc, tm, tb, uv_tol, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+fn append_sampled_pcurve_uv(
+    pc: &Curve2d,
+    t_range: (f64, f64),
+    sense: bool,
+    sample_tol: f64,
+    out: &mut Vec<[f64; 2]>,
+) -> Result<(), HlrError> {
+    let (t0, t1) = t_range;
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return Err(HlrError::InvalidGeometry(format!(
+            "invalid coedge parameter range ({t0}, {t1})"
+        )));
+    }
+
+    let mut seeds = Vec::new();
+    let eps = 1e-12 * (t1 - t0).max(1.0);
+    seeds.push(t0);
+    if let Curve2d::Nurbs(nc) = pc {
+        for &k in nc.knots() {
+            if k > t0 + eps
+                && k < t1 - eps
+                && seeds.last().is_none_or(|&prev| (k - prev).abs() > eps)
+            {
+                seeds.push(k);
+            }
+        }
+    }
+    seeds.push(t1);
+
+    let min_segs = 16usize;
+    if seeds.len().saturating_sub(1) < min_segs {
+        for k in 1..min_segs {
+            let t = t0 + (t1 - t0) * (k as f64 / min_segs as f64);
+            if seeds.iter().all(|&s| (s - t).abs() > eps) {
+                seeds.push(t);
+            }
+        }
+        seeds.sort_by(f64::total_cmp);
+    }
+
+    let uv_tol = if sample_tol.is_finite() && sample_tol > 0.0 {
+        (sample_tol * 0.1).clamp(1e-6, 1e-3)
+    } else {
+        1e-4
+    };
+    let mut params = Vec::with_capacity(seeds.len() * 2);
+    for pair in seeds.windows(2) {
+        params.push(pair[0]);
+        subdivide_pcurve_span(pc, pair[0], pair[1], uv_tol, 0, &mut params)?;
+    }
+    if let Some(&last) = seeds.last() {
+        params.push(last);
+    }
+
+    if sense {
+        if let Some((_, init)) = params.split_last() {
+            for &t in init {
+                out.push(pc.eval(t)?);
+            }
+        }
+    } else if let Some((_, rest)) = params.split_first() {
+        for &t in rest.iter().rev() {
+            out.push(pc.eval(t)?);
+        }
+    }
+    Ok(())
+}
+
 type UvTrimLoops = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
 
 fn extract_ssi_face_uv_trim(
@@ -1290,17 +1392,43 @@ fn extract_ssi_face_uv_trim(
         }
     }
 
-    let extract_loop = |loop_id: LoopId| -> Result<Vec<[f64; 2]>, HlrError> {
-        let mut pts3 = Vec::new();
-        for_each_loop_sample_3d(model, loop_id, sample_tol, |pt, _| pts3.push(pt))?;
-        let mut uvs = Vec::with_capacity(pts3.len());
-        for pt in pts3 {
-            let (u, v) = face.surface.uv_project(pt)?;
-            uvs.push([u, v]);
-        }
-        unwrap_periodic_uv_sequence(&face.surface, &mut uvs);
-        Ok(uvs)
-    };
+    let extract_loop =
+        |loop_id: LoopId| -> Result<Vec<[f64; 2]>, HlrError> {
+            let ces = model.loop_coedges(loop_id)?;
+            let mut pcurve_edges = Vec::with_capacity(ces.len());
+            let mut all_have_pcurves = !ces.is_empty();
+            for &ce_id in &ces {
+                let ce = model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let Some(ref pc) = ce.pcurve else {
+                    all_have_pcurves = false;
+                    break;
+                };
+                let edge = model.edges.get(ce.edge).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
+                })?;
+                pcurve_edges.push((pc, edge.t_range, ce.sense));
+            }
+
+            if all_have_pcurves {
+                let mut uvs = Vec::new();
+                for (pc, t_range, sense) in pcurve_edges {
+                    append_sampled_pcurve_uv(pc, t_range, sense, sample_tol, &mut uvs)?;
+                }
+                return Ok(uvs);
+            }
+
+            let mut pts3 = Vec::new();
+            for_each_loop_sample_3d(model, loop_id, sample_tol, |pt, _| pts3.push(pt))?;
+            let mut uvs = Vec::with_capacity(pts3.len());
+            for pt in pts3 {
+                let (u, v) = face.surface.uv_project(pt)?;
+                uvs.push([u, v]);
+            }
+            unwrap_periodic_uv_sequence(&face.surface, &mut uvs);
+            Ok(uvs)
+        };
 
     let outer = extract_loop(face.outer_loop)?;
     if outer.len() < 3 || signed_twice_area_2d(&outer).abs() <= 1e-10 {
@@ -2256,6 +2384,165 @@ mod tests {
             (max_x - x_max_expected).abs() < 1e-5,
             "exit x={max_x} not clipped to {x_max_expected}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_ssi_face_uv_trim_uses_seam_pcurves_on_closed_u_nurbs() -> Result<(), HlrError> {
+        use cadr_brep::Curve2d;
+        use cadr_nurbs::{NurbsCurve, NurbsSurface};
+
+        let radius = 2.0_f64;
+        let height = 10.0_f64;
+        let circle = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            radius,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let ns = NurbsSurface::extrude_curve(&circle, [0.0, 0.0, 1.0], height)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let v_bot = 0.25_f64;
+        let v_top = 0.75_f64;
+        let p_bot = ns
+            .eval(0.0, v_bot)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let p_top = ns
+            .eval(0.0, v_top)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let mut model = BrepModel::new();
+        let (_, shell_id) = model.create_solid_shell();
+        let v_bot_id = model.add_vertex(p_bot)?;
+        let v_top_id = model.add_vertex(p_top)?;
+
+        let bot_curve = NurbsCurve::circle_arc(
+            [0.0, 0.0, height * v_bot],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            radius,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let top_curve = NurbsCurve::circle_arc(
+            [0.0, 0.0, height * v_top],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            radius,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let e_bot = model.add_edge(v_bot_id, v_bot_id, Curve::nurbs(bot_curve), (0.0, 1.0));
+        let e_top = model.add_edge(v_top_id, v_top_id, Curve::nurbs(top_curve), (0.0, 1.0));
+        let seam_dir = sub3(p_top, p_bot);
+        let e_seam = model.add_edge(
+            v_bot_id,
+            v_top_id,
+            Curve::line(p_bot, seam_dir)?,
+            (0.0, 1.0),
+        );
+
+        let outer_edges = [
+            (
+                e_bot,
+                true,
+                Some(Curve2d::Line {
+                    origin: [0.0, v_bot],
+                    dir: [1.0, 0.0],
+                }),
+            ),
+            (
+                e_seam,
+                true,
+                Some(Curve2d::Line {
+                    origin: [1.0, v_bot],
+                    dir: [0.0, v_top - v_bot],
+                }),
+            ),
+            (
+                e_top,
+                false,
+                Some(Curve2d::Line {
+                    origin: [0.0, v_top],
+                    dir: [1.0, 0.0],
+                }),
+            ),
+            (
+                e_seam,
+                false,
+                Some(Curve2d::Line {
+                    origin: [0.0, v_bot],
+                    dir: [0.0, v_top - v_bot],
+                }),
+            ),
+        ];
+
+        let face_id =
+            model.add_face_with_loops(shell_id, Surface::Nurbs(ns), true, &outer_edges, &[])?;
+        let face = model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| HlrError::InvalidGeometry("missing closed-U NURBS face".to_string()))?;
+
+        let trim = super::extract_ssi_face_uv_trim(&model, face, 1e-3)?;
+        let (outer_uv, inners) = trim.ok_or_else(|| {
+            HlrError::InvalidGeometry("expected Some(outer_uv) for closed-U NURBS face".to_string())
+        })?;
+        assert!(inners.is_empty());
+
+        let twice_area = signed_twice_area_2d(&outer_uv);
+        assert!(
+            (twice_area - 2.0 * (v_top - v_bot)).abs() < 1e-10,
+            "unexpected twice_area={twice_area}"
+        );
+
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for &[u, v] in &outer_uv {
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+        assert!(u_min.abs() < 1e-12 && (u_max - 1.0).abs() < 1e-12);
+        assert!((v_min - v_bot).abs() < 1e-12 && (v_max - v_top).abs() < 1e-12);
+
+        assert!(super::uv_inside_ssi_face(
+            [0.5, 0.5],
+            &face.surface,
+            &outer_uv,
+            &inners
+        )?);
+        assert!(!super::uv_inside_ssi_face(
+            [0.5, v_bot - 0.1],
+            &face.surface,
+            &outer_uv,
+            &inners
+        )?);
+
+        let below_plane = SectionPlane::horizontal(height * (v_bot - 0.1))?;
+        let below_surf = below_plane.to_surface()?;
+        let mut below_raw = Vec::new();
+        super::slice_ssi_face(
+            &model,
+            face_id,
+            face,
+            &below_plane,
+            &below_surf,
+            5e-3,
+            &mut below_raw,
+        )?;
+        assert!(below_raw.is_empty());
+
         Ok(())
     }
 }

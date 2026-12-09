@@ -129,6 +129,18 @@ fn project_orthogonal_unit(
     normalize3(proj, label)
 }
 
+#[inline]
+fn clamp_nurbs_param_within_tol(t: f64, u0: f64, u1: f64) -> f64 {
+    let tol = 1e-12 * (u1 - u0).max(1.0);
+    if t < u0 && u0 - t <= tol {
+        u0
+    } else if t > u1 && t - u1 <= tol {
+        u1
+    } else {
+        t
+    }
+}
+
 /// Classification tag for [`Curve`] variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CurveKind {
@@ -302,7 +314,11 @@ impl Curve {
                     ),
                 )
             }
-            Self::Nurbs(nc) => nc.eval(t).unwrap_or([f64::NAN; 3]),
+            Self::Nurbs(nc) => {
+                let (u0, u1) = nc.domain();
+                nc.eval(clamp_nurbs_param_within_tol(t, u0, u1))
+                    .unwrap_or([f64::NAN; 3])
+            }
         }
     }
 
@@ -314,7 +330,10 @@ impl Curve {
             )));
         }
         match self {
-            Self::Nurbs(nc) => Ok(nc.eval(t)?),
+            Self::Nurbs(nc) => {
+                let (u0, u1) = nc.domain();
+                Ok(nc.eval(clamp_nurbs_param_within_tol(t, u0, u1))?)
+            }
             _ => {
                 let p = self.eval(t);
                 check_finite3(p, "evaluated curve point")?;
@@ -351,10 +370,13 @@ impl Curve {
                     scale3(minor_dir, *minor_radius * c),
                 )
             }
-            Self::Nurbs(nc) => match nc.eval_derivatives(t, 1) {
-                Ok(d) => d.get(1).copied().unwrap_or([f64::NAN; 3]),
-                Err(_) => [f64::NAN; 3],
-            },
+            Self::Nurbs(nc) => {
+                let (u0, u1) = nc.domain();
+                match nc.eval_derivatives(clamp_nurbs_param_within_tol(t, u0, u1), 1) {
+                    Ok(d) => d.get(1).copied().unwrap_or([f64::NAN; 3]),
+                    Err(_) => [f64::NAN; 3],
+                }
+            }
         }
     }
 
@@ -367,7 +389,8 @@ impl Curve {
         }
         match self {
             Self::Nurbs(nc) => {
-                let ders = nc.eval_derivatives(t, 1)?;
+                let (u0, u1) = nc.domain();
+                let ders = nc.eval_derivatives(clamp_nurbs_param_within_tol(t, u0, u1), 1)?;
                 ders.get(1).copied().ok_or_else(|| {
                     BrepError::Nurbs("missing first derivative from NurbsCurve".to_string())
                 })
@@ -509,7 +532,10 @@ impl Curve2d {
                 let (s, c) = t.sin_cos();
                 Ok([center[0] + radius * c, center[1] + radius * s])
             }
-            Self::Nurbs(nc) => Ok(nc.eval(t)?),
+            Self::Nurbs(nc) => {
+                let (u0, u1) = nc.domain();
+                Ok(nc.eval(clamp_nurbs_param_within_tol(t, u0, u1))?)
+            }
         }
     }
 
@@ -535,7 +561,8 @@ impl Curve2d {
                 Ok([-radius * s, radius * c])
             }
             Self::Nurbs(nc) => {
-                let ders = nc.eval_derivatives(t, 1)?;
+                let (u0, u1) = nc.domain();
+                let ders = nc.eval_derivatives(clamp_nurbs_param_within_tol(t, u0, u1), 1)?;
                 ders.get(1).copied().ok_or_else(|| {
                     BrepError::Nurbs("missing first derivative from NurbsCurve2d".to_string())
                 })
@@ -921,7 +948,13 @@ impl Surface {
                     add3(scale3(radial, r_ring), scale3(*axis, *minor_radius * sv)),
                 )
             }
-            Self::Nurbs(ns) => ns.eval(u, v).unwrap_or([f64::NAN; 3]),
+            Self::Nurbs(ns) => {
+                let (u_min, u_max) = ns.domain_u();
+                let (v_min, v_max) = ns.domain_v();
+                let uc = clamp_nurbs_param_within_tol(u, u_min, u_max);
+                let vc = clamp_nurbs_param_within_tol(v, v_min, v_max);
+                ns.eval(uc, vc).unwrap_or([f64::NAN; 3])
+            }
         }
     }
 
@@ -936,16 +969,8 @@ impl Surface {
             Self::Nurbs(ns) => {
                 let (u_min, u_max) = ns.domain_u();
                 let (v_min, v_max) = ns.domain_v();
-                let u_clamped = if u >= u_min - 1e-12 && u <= u_max + 1e-12 {
-                    u.clamp(u_min, u_max)
-                } else {
-                    u
-                };
-                let v_clamped = if v >= v_min - 1e-12 && v <= v_max + 1e-12 {
-                    v.clamp(v_min, v_max)
-                } else {
-                    v
-                };
+                let u_clamped = clamp_nurbs_param_within_tol(u, u_min, u_max);
+                let v_clamped = clamp_nurbs_param_within_tol(v, v_min, v_max);
                 Ok(ns.eval(u_clamped, v_clamped)?)
             }
             _ => {
@@ -985,7 +1010,13 @@ impl Surface {
                 let radial = add3(scale3(*ref_dir, cu), scale3(v_dir, su));
                 add3(scale3(radial, cv), scale3(*axis, sv))
             }
-            Self::Nurbs(ns) => ns.normal(u, v).unwrap_or([f64::NAN; 3]),
+            Self::Nurbs(ns) => {
+                let (u_min, u_max) = ns.domain_u();
+                let (v_min, v_max) = ns.domain_v();
+                let uc = clamp_nurbs_param_within_tol(u, u_min, u_max);
+                let vc = clamp_nurbs_param_within_tol(v, v_min, v_max);
+                ns.normal(uc, vc).unwrap_or([f64::NAN; 3])
+            }
         }
     }
 
@@ -997,7 +1028,13 @@ impl Surface {
             )));
         }
         match self {
-            Self::Nurbs(ns) => Ok(ns.normal(u, v)?),
+            Self::Nurbs(ns) => {
+                let (u_min, u_max) = ns.domain_u();
+                let (v_min, v_max) = ns.domain_v();
+                let uc = clamp_nurbs_param_within_tol(u, u_min, u_max);
+                let vc = clamp_nurbs_param_within_tol(v, v_min, v_max);
+                Ok(ns.normal(uc, vc)?)
+            }
             _ => normalize3(self.normal(u, v), "surface normal"),
         }
     }
@@ -1117,7 +1154,11 @@ impl Surface {
                 })
             }
             Self::Nurbs(ns) => {
-                let skl = ns.eval_derivatives(u, v, 2)?;
+                let (u_min, u_max) = ns.domain_u();
+                let (v_min, v_max) = ns.domain_v();
+                let uc = clamp_nurbs_param_within_tol(u, u_min, u_max);
+                let vc = clamp_nurbs_param_within_tol(v, v_min, v_max);
+                let skl = ns.eval_derivatives(uc, vc, 2)?;
                 Ok(SurfaceDerivatives {
                     p: skl[0][0],
                     du: skl[1][0],
@@ -2498,6 +2539,97 @@ mod tests {
             cyl_nurbs.offset(-2.5),
             Err(BrepError::SelfIntersectingOffset(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_endpoint_tolerance_snaps_within_1e12_and_rejects_out_of_domain()
+    -> Result<(), BrepError> {
+        let arc = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            2.0,
+            0.0,
+            PI,
+        )?;
+        let (u0, u1) = arc.domain();
+        let curve = Curve::nurbs(arc);
+
+        assert_close3(curve.try_eval(u0 - 1e-15)?, curve.try_eval(u0)?, 0.0);
+        assert_close3(curve.try_eval(u1 + 1e-15)?, curve.try_eval(u1)?, 0.0);
+        assert_close3(curve.eval(u1 + 1e-15), curve.try_eval(u1)?, 0.0);
+        assert_close3(curve.tangent(u1 + 1e-15)?, curve.tangent(u1)?, 0.0);
+        assert_close3(
+            curve.try_derivative(u0 - 1e-15)?,
+            curve.try_derivative(u0)?,
+            0.0,
+        );
+
+        assert!(matches!(
+            curve.try_eval(u0 - 1e-3),
+            Err(BrepError::Nurbs(_))
+        ));
+        assert!(matches!(
+            curve.try_eval(u1 + 1e-3),
+            Err(BrepError::Nurbs(_))
+        ));
+        assert!(matches!(curve.tangent(u1 + 1e-3), Err(BrepError::Nurbs(_))));
+
+        let n2 = NurbsCurve2d::interpolate(&[[0.0, 0.0], [0.5, 0.25], [1.0, 1.0], [1.5, 2.25]], 3)?;
+        let (p0, p1) = n2.domain();
+        let curve2d = Curve2d::nurbs(n2);
+        assert_eq!(curve2d.eval(p0 - 1e-15)?, curve2d.eval(p0)?);
+        assert_eq!(curve2d.eval(p1 + 1e-15)?, curve2d.eval(p1)?);
+        assert_eq!(
+            curve2d.eval_derivative(p1 + 1e-15)?,
+            curve2d.eval_derivative(p1)?
+        );
+        assert!(matches!(curve2d.eval(p1 + 1e-3), Err(BrepError::Nurbs(_))));
+        assert!(matches!(
+            curve2d.eval_derivative(p0 - 1e-3),
+            Err(BrepError::Nurbs(_))
+        ));
+
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let patch = NurbsSurface::from_cartesian_weights(
+            1,
+            1,
+            knots.clone(),
+            knots,
+            2,
+            2,
+            &pts,
+            &[1.0; 4],
+        )?;
+        let (su0, su1) = patch.domain_u();
+        let (sv0, sv1) = patch.domain_v();
+        let surf = Surface::nurbs(patch);
+        assert_close3(
+            surf.try_eval(su1 + 1e-15, sv1 + 1e-15)?,
+            surf.try_eval(su1, sv1)?,
+            0.0,
+        );
+        assert_close3(
+            surf.try_normal(su0 - 1e-15, sv1 + 1e-15)?,
+            surf.try_normal(su0, sv1)?,
+            0.0,
+        );
+        assert!(matches!(
+            surf.try_eval(su1 + 1e-3, sv0),
+            Err(BrepError::Nurbs(_))
+        ));
+        assert!(matches!(
+            surf.try_normal(su0, sv1 + 1e-3),
+            Err(BrepError::Nurbs(_))
+        ));
+
         Ok(())
     }
 }

@@ -1441,6 +1441,8 @@ fn chain_cut_loops(
         return Ok(Vec::new());
     }
     const SNAP_TOL: f64 = 1e-5;
+    // Tessellated curved face borders can sag up to ~10 um from analytic quadric cuts.
+    const CURVED_SNAP_TOL: f64 = 2.5e-2;
     let mut used = vec![false; segments.len()];
     let mut raw_loops: Vec<RawLoop> = Vec::new();
 
@@ -1459,7 +1461,8 @@ fn chain_cut_loops(
         let mut cur2 = first.b2;
 
         loop {
-            if pts2.len() >= 3 && (cur2[0] - start2[0]).hypot(cur2[1] - start2[1]) <= SNAP_TOL {
+            let close_dist = (cur2[0] - start2[0]).hypot(cur2[1] - start2[1]);
+            if pts2.len() >= 3 && close_dist <= SNAP_TOL {
                 pts2.pop();
                 pts3.pop();
                 break;
@@ -1483,6 +1486,28 @@ fn chain_cut_loops(
                     let d_rev = (seg.b2[0] - cur2[0]).hypot(seg.b2[1] - cur2[1]);
                     if d_rev <= SNAP_TOL && best_next.is_none_or(|(_, _, bd)| d_rev < bd) {
                         best_next = Some((idx, true, d_rev));
+                    }
+                }
+            }
+            if best_next.is_none() {
+                if pts2.len() >= 3 && close_dist <= CURVED_SNAP_TOL {
+                    pts2.pop();
+                    pts3.pop();
+                    break;
+                }
+                for (idx, seg) in segments.iter().enumerate() {
+                    if used[idx] {
+                        continue;
+                    }
+                    let d_fwd = (seg.a2[0] - cur2[0]).hypot(seg.a2[1] - cur2[1]);
+                    let d_rev = (seg.b2[0] - cur2[0]).hypot(seg.b2[1] - cur2[1]);
+                    let (rev, d) = if d_fwd <= d_rev {
+                        (false, d_fwd)
+                    } else {
+                        (true, d_rev)
+                    };
+                    if d <= CURVED_SNAP_TOL && best_next.is_none_or(|(_, _, bd)| d < bd) {
+                        best_next = Some((idx, rev, d));
                     }
                 }
             }
@@ -2049,6 +2074,47 @@ mod tests {
             rel_err < 1e-5,
             "NURBS loft section area rel_err={rel_err} (got {area}, expected {expected})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn chain_cut_loops_snaps_curved_chord_sag_and_rejects_open_loops() -> Result<(), HlrError> {
+        let mut model = BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+        let (face, _) = model
+            .faces
+            .iter()
+            .next()
+            .ok_or_else(|| HlrError::InvalidGeometry("missing box face".to_string()))?;
+        let plane = SectionPlane::horizontal(0.0)?;
+
+        let make_seg = |a2: [f64; 2], b2: [f64; 2]| super::RawCutSegment {
+            face,
+            edge: None,
+            a3: plane.point_from_uv(a2),
+            b3: plane.point_from_uv(b2),
+            a2,
+            b2,
+        };
+
+        let closed_with_sag = vec![
+            make_seg([0.0, 0.0], [10.0, 0.0]),
+            make_seg([10.01, 0.0], [10.0, 10.0]),
+            make_seg([10.0, 10.0], [0.0, 10.0]),
+            make_seg([0.0, 10.0], [0.0, 0.01]),
+        ];
+        let loops = super::chain_cut_loops(solid, &plane, closed_with_sag)?;
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].plane_points.len(), 4);
+
+        let genuinely_open = vec![
+            make_seg([0.0, 0.0], [10.0, 0.0]),
+            make_seg([10.2, 0.0], [10.0, 10.0]),
+            make_seg([10.0, 10.0], [0.0, 10.0]),
+            make_seg([0.0, 10.0], [0.0, 0.0]),
+        ];
+        let err = super::chain_cut_loops(solid, &plane, genuinely_open);
+        assert!(matches!(err, Err(HlrError::OpenCutLoop(_))));
         Ok(())
     }
 }

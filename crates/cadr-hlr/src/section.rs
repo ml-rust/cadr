@@ -1109,16 +1109,67 @@ fn slice_ssi_face(
                 continue;
             }
             let tm = 0.5 * (ta + tb);
-            let mid = curve.try_eval(tm)?;
-            let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), tm, mid)?;
 
-            if let Some((ref outer_uv, ref inner_uvs)) = trim_loops
-                && !uv_inside_ssi_face(uv, &face.surface, outer_uv, inner_uvs)?
-            {
+            let Some((ref outer_uv, ref inner_uvs)) = trim_loops else {
+                let mid = curve.try_eval(tm)?;
+                let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), tm, mid)?;
+                push_oriented_ssi_segment(face_id, face, plane, pa, pb, uv, out);
+                continue;
+            };
+
+            let is_inside = |t: f64| -> Result<bool, HlrError> {
+                let pt = curve.try_eval(t)?;
+                let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), t, pt)?;
+                uv_inside_ssi_face(uv, &face.surface, outer_uv, inner_uvs)
+            };
+
+            let bisect_crossing = |mut t_in: f64, mut t_out: f64| -> Result<f64, HlrError> {
+                for _ in 0..28 {
+                    let t = 0.5 * (t_in + t_out);
+                    if is_inside(t)? {
+                        t_in = t;
+                    } else {
+                        t_out = t;
+                    }
+                }
+                Ok(0.5 * (t_in + t_out))
+            };
+
+            let in_a = is_inside(ta)?;
+            let in_b = is_inside(tb)?;
+
+            let (t_start, p_start, t_end, p_end) = match (in_a, in_b) {
+                (true, true) => (ta, pa, tb, pb),
+                (true, false) => {
+                    let t_cross = bisect_crossing(ta, tb)?;
+                    (ta, pa, t_cross, curve.try_eval(t_cross)?)
+                }
+                (false, true) => {
+                    let t_cross = bisect_crossing(tb, ta)?;
+                    (t_cross, curve.try_eval(t_cross)?, tb, pb)
+                }
+                (false, false) => {
+                    if !is_inside(tm)? {
+                        continue;
+                    }
+                    let t_enter = bisect_crossing(tm, ta)?;
+                    let t_exit = bisect_crossing(tm, tb)?;
+                    (
+                        t_enter,
+                        curve.try_eval(t_enter)?,
+                        t_exit,
+                        curve.try_eval(t_exit)?,
+                    )
+                }
+            };
+
+            if norm_sq3(sub3(p_end, p_start)) <= 1e-24 {
                 continue;
             }
-
-            push_oriented_ssi_segment(face_id, face, plane, pa, pb, uv, out);
+            let t_uv = 0.5 * (t_start + t_end);
+            let pt_uv = curve.try_eval(t_uv)?;
+            let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), t_uv, pt_uv)?;
+            push_oriented_ssi_segment(face_id, face, plane, p_start, p_end, uv, out);
         }
     }
 
@@ -2115,6 +2166,96 @@ mod tests {
         ];
         let err = super::chain_cut_loops(solid, &plane, genuinely_open);
         assert!(matches!(err, Err(HlrError::OpenCutLoop(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn slice_ssi_face_clips_boundary_crossing_segments_within_submicron() -> Result<(), HlrError> {
+        use cadr_nurbs::NurbsSurface;
+
+        // Curved degree-(2,1) NURBS patch over [0, 1]^2:
+        // S(u, v) = (2*u, 2*v, 0.8*u*(1 - u)).
+        let ns = NurbsSurface::new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            3,
+            2,
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 2.0, 0.0, 1.0],
+                [1.0, 0.0, 0.4, 1.0],
+                [1.0, 2.0, 0.4, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0, 2.0, 0.0, 1.0],
+            ],
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        // Trim the face in UV to [0.17, 0.83] x [0.23, 0.77] so the SSI curve at v = 0.5
+        // (y = 1.0) crosses the trim loop strictly between sample grid points.
+        let (u_lo, u_hi) = (0.17_f64, 0.83_f64);
+        let (v_lo, v_hi) = (0.23_f64, 0.77_f64);
+        let corners_uv = [[u_lo, v_lo], [u_hi, v_lo], [u_hi, v_hi], [u_lo, v_hi]];
+
+        let mut model = BrepModel::new();
+        let (_, shell_id) = model.create_solid_shell();
+        let mut verts = Vec::with_capacity(4);
+        let mut pts = Vec::with_capacity(4);
+        for &[u, v] in &corners_uv {
+            let p = ns
+                .eval(u, v)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+            pts.push(p);
+            verts.push(model.add_vertex(p)?);
+        }
+
+        let mut outer_edges = Vec::with_capacity(4);
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let dir = sub3(pts[j], pts[i]);
+            let eid = model.add_edge(
+                verts[i],
+                verts[j],
+                Curve::line(pts[i], dir)?,
+                (0.0, norm3(dir)),
+            );
+            outer_edges.push((eid, true, None));
+        }
+
+        let face_id =
+            model.add_face_with_loops(shell_id, Surface::Nurbs(ns), true, &outer_edges, &[])?;
+        let face = model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| HlrError::InvalidGeometry("missing trimmed NURBS face".to_string()))?;
+
+        let plane = SectionPlane::vertical([0.0, 1.0, 0.0], [0.0, 1.0, 0.0])?;
+        let plane_surf = plane.to_surface()?;
+        let mut raw = Vec::new();
+        super::slice_ssi_face(&model, face_id, face, &plane, &plane_surf, 5e-3, &mut raw)?;
+        assert!(!raw.is_empty());
+
+        let x_min_expected = 2.0 * u_lo;
+        let x_max_expected = 2.0 * u_hi;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for seg in &raw {
+            for p in [seg.a3, seg.b3] {
+                assert!(plane.signed_distance(p).abs() < 1e-7);
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+            }
+        }
+        assert!(
+            (min_x - x_min_expected).abs() < 1e-5,
+            "entry x={min_x} not clipped to {x_min_expected}"
+        );
+        assert!(
+            (max_x - x_max_expected).abs() < 1e-5,
+            "exit x={max_x} not clipped to {x_max_expected}"
+        );
         Ok(())
     }
 }

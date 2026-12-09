@@ -66,4 +66,4 @@ jobs:
           tool: nextest
 
       - name: Run tests
-        run: cargo nextest run --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --workspace --lib --bins --tests --examples --no-fail-fast

@@ -194,7 +194,9 @@ fn extract_planar_loop(
             .edges
             .get(ce.edge)
             .ok_or_else(|| BrepError::InvalidEntityId("missing edge".to_string()))?;
-        if edge.start == edge.end && !matches!(edge.curve, Curve::Line { .. }) {
+        if edge.start == edge.end
+            && matches!(edge.curve, Curve::Circle { .. } | Curve::Ellipse { .. })
+        {
             return Ok(PlanarLoopPoly {
                 edges: vec![PlanarLoopEdge::ClosedConic(edge.curve.clone())],
                 poly_2d: Vec::new(),
@@ -3150,6 +3152,88 @@ mod tests {
             &inners
         )?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn slice_planar_face_splits_across_single_coedge_closed_nurbs_inner_hole()
+    -> Result<(), HlrError> {
+        use cadr_nurbs::NurbsCurve;
+
+        let mut model = BrepModel::new();
+        let (_, shell_id) = model.create_solid_shell();
+
+        let outer_pts = [
+            [-5.0, -5.0, 0.0],
+            [5.0, -5.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [-5.0, 5.0, 0.0],
+        ];
+        let mut outer_verts = Vec::with_capacity(4);
+        for &p in &outer_pts {
+            outer_verts.push(model.add_vertex(p)?);
+        }
+        let mut outer_edges = Vec::with_capacity(4);
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let dir = sub3(outer_pts[j], outer_pts[i]);
+            let eid = model.add_edge(
+                outer_verts[i],
+                outer_verts[j],
+                Curve::line(outer_pts[i], dir)?,
+                (0.0, norm3(dir)),
+            );
+            outer_edges.push((eid, true, None));
+        }
+
+        let hole_r = 2.0_f64;
+        let hole_curve = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            hole_r,
+            0.0,
+            TAU,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let hole_domain = hole_curve.domain();
+        let v_hole = model.add_vertex([hole_r, 0.0, 0.0])?;
+        let e_hole = model.add_edge(v_hole, v_hole, Curve::nurbs(hole_curve), hole_domain);
+
+        let face_id = model.add_face_with_loops(
+            shell_id,
+            Surface::plane_with_u([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?,
+            true,
+            &outer_edges,
+            &[vec![(e_hole, false, None)]],
+        )?;
+        let face = model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| HlrError::InvalidGeometry("missing planar face".to_string()))?;
+
+        let plane = SectionPlane::vertical([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
+        let plane_surf = plane.to_surface()?;
+        let mut raw = Vec::new();
+        super::slice_planar_face(&model, face_id, face, &plane, &plane_surf, 1e-4, &mut raw)?;
+
+        assert_eq!(raw.len(), 2);
+        let mut spans: Vec<(f64, f64)> = raw
+            .iter()
+            .map(|seg| {
+                for p in [seg.a3, seg.b3] {
+                    assert!(p[1].abs() < 1e-11);
+                    assert!(p[2].abs() < 1e-11);
+                }
+                (seg.a3[0].min(seg.b3[0]), seg.a3[0].max(seg.b3[0]))
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        assert!((spans[0].0 - (-5.0)).abs() < 1e-4);
+        assert!((spans[0].1 - (-hole_r)).abs() < 1e-4);
+        assert!((spans[1].0 - hole_r).abs() < 1e-4);
+        assert!((spans[1].1 - 5.0).abs() < 1e-4);
         Ok(())
     }
 }

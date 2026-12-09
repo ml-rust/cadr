@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use cadr_nurbs::{NurbsCurve2d, basis_funs, find_span};
+use cadr_nurbs::{NurbsCurve2d, NurbsSurface, basis_funs, find_span};
 
 use crate::arena::{EdgeId, FaceId, LoopId};
 use crate::error::BrepError;
@@ -203,9 +203,60 @@ pub(crate) fn surface_periodicity(surface: &Surface) -> (bool, bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NurbsClosedAxes {
+    closed_u: bool,
+    closed_v: bool,
+    u_dom: (f64, f64),
+    v_dom: (f64, f64),
+}
+
+impl NurbsClosedAxes {
+    #[inline]
+    fn axes(self) -> [(usize, bool, (f64, f64)); 2] {
+        [
+            (0, self.closed_u, self.u_dom),
+            (1, self.closed_v, self.v_dom),
+        ]
+    }
+}
+
+fn nurbs_closed_axes(ns: &NurbsSurface) -> NurbsClosedAxes {
+    let (u0, u1) = ns.domain_u();
+    let (v0, v1) = ns.domain_v();
+    let u_span = u1 - u0;
+    let v_span = v1 - v0;
+    let closed_u = [0.25, 0.5, 0.75].iter().all(|&f| {
+        let v = v0 + f * v_span;
+        matches!((ns.eval(u0, v), ns.eval(u1, v)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
+    });
+    let closed_v = [0.25, 0.5, 0.75].iter().all(|&f| {
+        let u = u0 + f * u_span;
+        matches!((ns.eval(u, v0), ns.eval(u, v1)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
+    });
+    NurbsClosedAxes {
+        closed_u,
+        closed_v,
+        u_dom: (u0, u1),
+        v_dom: (v0, v1),
+    }
+}
+
+#[inline]
+fn snap_nurbs_seam(val: f64, neighbor: f64, d0: f64, d1: f64, span: f64) -> f64 {
+    let tol = 1e-5 * span;
+    if (val - d0).abs() <= tol && (d1 - neighbor).abs() < (val - neighbor).abs() {
+        d1
+    } else if (val - d1).abs() <= tol && (d0 - neighbor).abs() < (val - neighbor).abs() {
+        d0
+    } else {
+        val
+    }
+}
+
 /// Unwraps a continuous sequence of `(u, v)` coordinates across periodic `TAU` seams,
-/// and snaps closed NURBS seam endpoints (`u_min` / `u_max` or `v_min` / `v_max`) to the
-/// side continuous with adjacent samples.
+/// preserving `pts[0]` and snapping subsequent closed NURBS seam samples
+/// (`u_min` / `u_max` or `v_min` / `v_max`) to the side continuous with `pts[i - 1]`.
 pub fn unwrap_periodic_uv_sequence(surface: &Surface, pts: &mut [[f64; 2]]) {
     let (per_u, per_v) = surface_periodicity(surface);
     if per_u || per_v {
@@ -226,38 +277,14 @@ pub fn unwrap_periodic_uv_sequence(surface: &Surface, pts: &mut [[f64; 2]]) {
     if let Surface::Nurbs(ns) = surface
         && pts.len() >= 2
     {
-        let (u0, u1) = ns.domain_u();
-        let (v0, v1) = ns.domain_v();
-        let u_span = u1 - u0;
-        let v_span = v1 - v0;
-        let u_closed = [0.25, 0.5, 0.75].iter().all(|&f| {
-            let v = v0 + f * v_span;
-            matches!((ns.eval(u0, v), ns.eval(u1, v)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
-        });
-        let v_closed = [0.25, 0.5, 0.75].iter().all(|&f| {
-            let u = u0 + f * u_span;
-            matches!((ns.eval(u, v0), ns.eval(u, v1)), (Ok(a), Ok(b)) if norm3(sub3(a, b)) < 1e-7)
-        });
-        let snap_seam = |val: f64, neighbor: f64, d0: f64, d1: f64, span: f64| -> f64 {
-            let tol = 1e-5 * span;
-            if (val - d0).abs() <= tol && (d1 - neighbor).abs() < (val - neighbor).abs() {
-                d1
-            } else if (val - d1).abs() <= tol && (d0 - neighbor).abs() < (val - neighbor).abs() {
-                d0
-            } else {
-                val
+        let closed_axes = nurbs_closed_axes(ns);
+        for (ax, closed, (d0, d1)) in closed_axes.axes() {
+            if !closed {
+                continue;
             }
-        };
-        if u_closed {
-            pts[0][0] = snap_seam(pts[0][0], pts[1][0], u0, u1, u_span);
+            let span = d1 - d0;
             for i in 1..pts.len() {
-                pts[i][0] = snap_seam(pts[i][0], pts[i - 1][0], u0, u1, u_span);
-            }
-        }
-        if v_closed {
-            pts[0][1] = snap_seam(pts[0][1], pts[1][1], v0, v1, v_span);
-            for i in 1..pts.len() {
-                pts[i][1] = snap_seam(pts[i][1], pts[i - 1][1], v0, v1, v_span);
+                pts[i][ax] = snap_nurbs_seam(pts[i][ax], pts[i - 1][ax], d0, d1, span);
             }
         }
     }
@@ -415,6 +442,10 @@ fn extract_single_loop_uv_segments(
 ) -> Result<Vec<RawUvSeg>, BrepError> {
     let ces = model.loop_coedges(loop_id)?;
     let (per_u, per_v) = surface_periodicity(surface);
+    let nurbs_closed = match surface {
+        Surface::Nurbs(ns) => Some(nurbs_closed_axes(ns)),
+        _ => None,
+    };
     let mut raw: Vec<RawUvSeg> = Vec::with_capacity(ces.len() + 2);
     let mut prev_end_uv: Option<[f64; 2]> = None;
 
@@ -428,15 +459,29 @@ fn extract_single_loop_uv_segments(
             .get(ce.edge)
             .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
         let t_range = edge.t_range;
+        let t_start = if ce.sense { t_range.0 } else { t_range.1 };
 
         let mut pc = match &ce.pcurve {
-            Some(existing) if curves_approx_sync(surface, &edge.curve, existing, t_range)? => {
+            Some(existing)
+                if curves_approx_sync(surface, &edge.curve, existing, t_range)?
+                    && pcurve_matches_nurbs_seam_hint(
+                        nurbs_closed,
+                        existing,
+                        t_start,
+                        prev_end_uv,
+                    )? =>
+            {
                 existing.clone()
             }
-            _ => build_synchronized_pcurve(surface, &edge.curve, t_range, prev_end_uv)?,
+            _ => build_synchronized_pcurve_anchored(
+                surface,
+                &edge.curve,
+                t_range,
+                prev_end_uv,
+                ce.sense,
+            )?,
         };
 
-        let t_start = if ce.sense { t_range.0 } else { t_range.1 };
         let uv_s = pc.eval(t_start)?;
 
         if let Some(pe) = prev_end_uv {
@@ -822,6 +867,58 @@ pub(crate) fn build_synchronized_pcurve(
     t_range: (f64, f64),
     start_uv_hint: Option<[f64; 2]>,
 ) -> Result<Curve2d, BrepError> {
+    build_synchronized_pcurve_anchored(surface, curve, t_range, start_uv_hint, true)
+}
+
+fn pcurve_matches_nurbs_seam_hint(
+    nurbs_closed: Option<NurbsClosedAxes>,
+    pc: &Curve2d,
+    t_start: f64,
+    prev_end_uv: Option<[f64; 2]>,
+) -> Result<bool, BrepError> {
+    let (Some(closed_axes), Some(pe)) = (nurbs_closed, prev_end_uv) else {
+        return Ok(true);
+    };
+    if !closed_axes.closed_u && !closed_axes.closed_v {
+        return Ok(true);
+    }
+    let uv_s = pc.eval(t_start)?;
+    for (ax, closed, (d0, d1)) in closed_axes.axes() {
+        if closed && snap_nurbs_seam(uv_s[ax], pe[ax], d0, d1, d1 - d0) != uv_s[ax] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn align_unhinted_nurbs_seam_start(uvs: &mut [[f64; 2]], closed_axes: NurbsClosedAxes) {
+    if uvs.len() < 2 {
+        return;
+    }
+    for (ax, closed, (d0, d1)) in closed_axes.axes() {
+        if !closed {
+            continue;
+        }
+        let span = d1 - d0;
+        let tol = 1e-5 * span;
+        if let Some(interior) = uvs
+            .iter()
+            .skip(1)
+            .map(|p| p[ax])
+            .find(|&val| (val - d0).abs() > tol && (val - d1).abs() > tol)
+        {
+            uvs[0][ax] = snap_nurbs_seam(uvs[0][ax], interior, d0, d1, span);
+        }
+    }
+}
+
+fn build_synchronized_pcurve_anchored(
+    surface: &Surface,
+    curve: &Curve,
+    t_range: (f64, f64),
+    uv_hint: Option<[f64; 2]>,
+    hint_at_t0: bool,
+) -> Result<Curve2d, BrepError> {
     let (t0, t1) = t_range;
     if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
         return Err(BrepError::DegenerateTopology(format!(
@@ -861,6 +958,10 @@ pub(crate) fn build_synchronized_pcurve(
     }
 
     let (per_u, per_v) = surface_periodicity(surface);
+    let nurbs_closed = match surface {
+        Surface::Nurbs(ns) => Some(nurbs_closed_axes(ns)),
+        _ => None,
+    };
     let mut n_samples = match curve {
         Curve::Line { .. } => 9usize,
         Curve::Circle { .. } | Curve::Ellipse { .. } => 33usize,
@@ -881,19 +982,40 @@ pub(crate) fn build_synchronized_pcurve(
             ts.push(t);
             let p3 = curve.try_eval(t)?;
             let mut uv = project_singular_aware(surface, curve, t, t_range, p3)?;
-            if k == 0
-                && let Some(prev) = start_uv_hint
-            {
+            let is_hint_sample = if hint_at_t0 {
+                k == 0
+            } else {
+                k + 1 == n_samples
+            };
+            if is_hint_sample && let Some(prev) = uv_hint {
                 if per_u {
                     uv[0] = wrap_near(uv[0], prev[0]);
                 }
                 if per_v {
                     uv[1] = wrap_near(uv[1], prev[1]);
                 }
+                if let Some(closed_axes) = nurbs_closed {
+                    for (ax, closed, (d0, d1)) in closed_axes.axes() {
+                        if closed {
+                            uv[ax] = snap_nurbs_seam(uv[ax], prev[ax], d0, d1, d1 - d0);
+                        }
+                    }
+                }
             }
             uvs.push(uv);
         }
-        unwrap_periodic_uv_sequence(surface, &mut uvs);
+        if uv_hint.is_some() && !hint_at_t0 {
+            uvs.reverse();
+            unwrap_periodic_uv_sequence(surface, &mut uvs);
+            uvs.reverse();
+        } else {
+            if uv_hint.is_none()
+                && let Some(closed_axes) = nurbs_closed
+            {
+                align_unhinted_nurbs_seam_start(&mut uvs, closed_axes);
+            }
+            unwrap_periodic_uv_sequence(surface, &mut uvs);
+        }
 
         // Check if UV trajectory is an exact straight line in parameter space.
         let dt = t1 - t0;
@@ -3002,6 +3124,210 @@ mod tests {
         assert_eq!(
             classify_uv_point_in_face(sph_surf, [PI, FRAC_PI_2 - 0.1], &loops, dom, 1e-7),
             super::PointInUv::Inside
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_booleans_on_closed_u_nurbs_loft_preserve_seam_pcurves() -> Result<(), BrepError> {
+        use cadr_nurbs::NurbsCurve;
+
+        use crate::boolean::{BooleanOp, boolean_solids};
+        use crate::surface::Surface;
+        use crate::sweep::{EndCondition, NurbsLoftSpec, loft_nurbs_solid};
+
+        let sec0 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            TAU,
+        )?;
+        let sec1 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 4.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            0.0,
+            TAU,
+        )?;
+        let mut loft_model = BrepModel::new();
+        let (loft_solid, _) = loft_nurbs_solid(
+            &mut loft_model,
+            &NurbsLoftSpec {
+                sections: vec![sec0, sec1],
+                start_condition: EndCondition::Free,
+                end_condition: EndCondition::Free,
+                guides: Vec::new(),
+            },
+        )?;
+
+        let loft_sh = loft_model
+            .solids
+            .get(loft_solid)
+            .ok_or_else(|| BrepError::InvalidEntityId("loft solid".to_string()))?
+            .outer_shell;
+        let loft_faces = &loft_model
+            .shells
+            .get(loft_sh)
+            .ok_or_else(|| BrepError::InvalidEntityId("loft shell".to_string()))?
+            .faces;
+        let nurbs_surf = loft_faces
+            .iter()
+            .find_map(|&fid| match &loft_model.faces.get(fid)?.surface {
+                s @ Surface::Nurbs(_) => Some(s.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| BrepError::BooleanError("missing lateral NURBS face".to_string()))?;
+
+        // Direct checks for closed-U seam hinting and ULP-noise unwrapping.
+        if let Surface::Nurbs(ns) = &nurbs_surf {
+            let (u0, u1) = ns.domain_u();
+            let (v0, v1) = ns.domain_v();
+            let seam_curve = Curve::Nurbs(ns.isocurve_u(u0)?);
+
+            let pc_min =
+                build_synchronized_pcurve(&nurbs_surf, &seam_curve, (v0, v1), Some([u0, v0]))?;
+            let pc_max =
+                build_synchronized_pcurve(&nurbs_surf, &seam_curve, (v0, v1), Some([u1, v0]))?;
+            for frac in [0.0, 0.5, 1.0] {
+                let t = v0 + frac * (v1 - v0);
+                assert!((pc_min.eval(t)?[0] - u0).abs() < 1e-9);
+                assert!((pc_max.eval(t)?[0] - u1).abs() < 1e-9);
+            }
+
+            let mut pts = [[u0, v0], [u1 - 1e-14, 0.5 * (v0 + v1)], [u1, v1]];
+            super::unwrap_periodic_uv_sequence(&nurbs_surf, &mut pts);
+            assert_eq!(pts[0][0], u0);
+            assert!((pts[1][0] - u0).abs() < 1e-12);
+            assert!((pts[2][0] - u0).abs() < 1e-12);
+        }
+
+        let mut box1_model = BrepModel::new();
+        let box1 = box1_model.make_box([-3.0, -3.0, 2.0], [6.0, 6.0, 3.0])?;
+        let (m1, _) = boolean_solids(
+            &loft_model,
+            loft_solid,
+            &box1_model,
+            box1,
+            BooleanOp::Difference,
+        )?;
+        let s1 = m1
+            .solids
+            .iter()
+            .next()
+            .map(|(id, _)| id)
+            .ok_or_else(|| BrepError::BooleanError("missing solid after cut 1".to_string()))?;
+        let rep1 = m1.check_manifold_and_euler(s1)?;
+        assert_eq!(rep1.euler_characteristic, 2);
+        assert_eq!(rep1.genus, 0);
+        let exp_v1 = (PI * 2.0 / 3.0) * (2.0 * 2.0 + 2.0 * 1.5 + 1.5 * 1.5);
+        let rel1 = (rep1.volume - exp_v1).abs() / exp_v1;
+        assert!(
+            rel1 < 1e-5,
+            "cut 1 volume rel_err={rel1:.3e} (got {}, expected {exp_v1})",
+            rep1.volume
+        );
+
+        // Verify reversed coedges without pcurves rebuild cleanly against prev_end_uv at t_range.1.
+        let mut m1_rebuilt = m1.clone();
+        let sh1 = m1_rebuilt
+            .solids
+            .get(s1)
+            .ok_or_else(|| BrepError::InvalidEntityId("solid s1".to_string()))?
+            .outer_shell;
+        let f1_ids = m1_rebuilt
+            .shells
+            .get(sh1)
+            .ok_or_else(|| BrepError::InvalidEntityId("shell s1".to_string()))?
+            .faces
+            .clone();
+        let mut checked_rebuilt = false;
+        for fid in f1_ids {
+            let (is_nurbs, outer_lid, u_span) = {
+                let face = m1_rebuilt
+                    .faces
+                    .get(fid)
+                    .ok_or_else(|| BrepError::InvalidEntityId("face s1".to_string()))?;
+                match &face.surface {
+                    Surface::Nurbs(ns) => {
+                        let (u0, u1) = ns.domain_u();
+                        (true, face.outer_loop, u1 - u0)
+                    }
+                    _ => (false, face.outer_loop, 0.0),
+                }
+            };
+            if !is_nurbs {
+                continue;
+            }
+            let ces = m1_rebuilt.loop_coedges(outer_lid)?;
+            let mut cleared_reversed = false;
+            for (idx, &ce_id) in ces.iter().enumerate() {
+                if idx > 0
+                    && let Some(ce) = m1_rebuilt.coedges.get_mut(ce_id)
+                    && !ce.sense
+                {
+                    ce.pcurve = None;
+                    cleared_reversed = true;
+                }
+            }
+            assert!(cleared_reversed);
+            let (loops, dom, _) = face_uv_loops_unwrapped(&m1_rebuilt, fid)?;
+            assert_eq!(loops.len(), 1);
+            assert!((dom.0.1 - dom.0.0 - u_span).abs() < 1e-6);
+            checked_rebuilt = true;
+        }
+        assert!(checked_rebuilt);
+
+        let mut box2_model = BrepModel::new();
+        let box2 = box2_model.make_box([-3.0, -3.0, 1.0], [6.0, 6.0, 3.0])?;
+        let (m2, _) = boolean_solids(&m1, s1, &box2_model, box2, BooleanOp::Difference)?;
+        let s2 = m2
+            .solids
+            .iter()
+            .next()
+            .map(|(id, _)| id)
+            .ok_or_else(|| BrepError::BooleanError("missing solid after cut 2".to_string()))?;
+        let rep2 = m2.check_manifold_and_euler(s2)?;
+        assert_eq!(rep2.euler_characteristic, 2);
+        assert_eq!(rep2.genus, 0);
+        let exp_v2 = (PI / 3.0) * (2.0 * 2.0 + 2.0 * 1.75 + 1.75 * 1.75);
+        let rel2 = (rep2.volume - exp_v2).abs() / exp_v2;
+        assert!(
+            rel2 < 1e-5,
+            "cut 2 volume rel_err={rel2:.3e} (got {}, expected {exp_v2})",
+            rep2.volume
+        );
+
+        let mut box3_model = BrepModel::new();
+        let box3 = box3_model.make_box([-0.5, -0.5, -1.0], [1.0, 1.0, 3.0])?;
+        let (m3, _) = boolean_solids(&m2, s2, &box3_model, box3, BooleanOp::Difference)?;
+        let s3 = m3
+            .solids
+            .iter()
+            .next()
+            .map(|(id, _)| id)
+            .ok_or_else(|| BrepError::BooleanError("missing solid after cut 3".to_string()))?;
+        let rep3 = m3.check_manifold_and_euler(s3)?;
+        assert_eq!(rep3.euler_characteristic, 0);
+        assert_eq!(rep3.genus, 1);
+        let exp_v3 = exp_v2 - 1.0;
+        let rel3 = (rep3.volume - exp_v3).abs() / exp_v3;
+        assert!(
+            rel3 < 1e-5,
+            "cut 3 topo volume rel_err={rel3:.3e} (got {}, expected {exp_v3})",
+            rep3.volume
+        );
+        let mp3 = m3.mass_properties(s3, 1.0)?;
+        // `mass_properties` integrates `Curve2d::Line` spans in one 16-pt GL panel without
+        // splitting at interior `Surface::Nurbs` knots (`0.25, 0.5, 0.75`).
+        let mp_rel3 = (mp3.volume - exp_v3).abs() / exp_v3;
+        assert!(
+            mp_rel3 < 5e-3,
+            "cut 3 mass_properties volume rel_err={mp_rel3:.3e} (got {}, expected {exp_v3}, topo {})",
+            mp3.volume,
+            rep3.volume
         );
         Ok(())
     }

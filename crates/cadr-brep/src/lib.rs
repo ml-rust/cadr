@@ -3,6 +3,7 @@
 mod arena;
 mod boolean;
 mod bvh;
+pub mod collision;
 pub mod continuity;
 mod direct_edit;
 mod error;

@@ -3,7 +3,8 @@
 //! Shared across B-Rep ray-casting, surface intersection acceleration, assembly interference,
 //! and mesh distance queries.
 
-use crate::surface::{add3, cross3, dot3, norm_sq3, scale3, sub3};
+use crate::collision::closest_on_triangle_raw;
+use crate::surface::{cross3, dot3, norm_sq3, sub3};
 
 const SAH_BINS: usize = 12;
 const LEAF_MAX_TRIS: usize = 4;
@@ -128,6 +129,23 @@ impl BvhAabb {
                 let d = p[k] - self.max[k];
                 d2 += d * d;
             }
+        }
+        d2
+    }
+
+    /// Returns the squared gap distance between this box and `other`.
+    ///
+    /// The gap is measured per axis and is `0.0` on any axis where the extents overlap or
+    /// touch, so the result is `0.0` when the boxes overlap or touch.
+    #[inline]
+    #[must_use]
+    pub fn distance_sq(&self, other: &Self) -> f64 {
+        let mut d2 = 0.0;
+        for k in 0..3 {
+            let g = (self.min[k] - other.max[k])
+                .max(other.min[k] - self.max[k])
+                .max(0.0);
+            d2 += g * g;
         }
         d2
     }
@@ -472,7 +490,7 @@ impl TriangleBvh {
                 let end = start + node.count as usize;
                 for prim in &self.prims[start..end] {
                     let (closest_pt, bary) =
-                        closest_point_on_triangle(point, prim.v0, prim.v1, prim.v2);
+                        closest_on_triangle_raw(point, prim.v0, prim.v1, prim.v2);
                     let d2 = norm_sq3(sub3(point, closest_pt));
                     let better = match best {
                         None => true,
@@ -767,73 +785,6 @@ fn moller_trumbore(
     Some((t, [u, v]))
 }
 
-/// Exact closest point on triangle `(a, b, c)` to query point `p` via Voronoi region classification.
-///
-/// Returns `(closest_point, [u, v])` where `closest_point = (1 - u - v) * a + u * b + v * c`.
-#[inline]
-fn closest_point_on_triangle(
-    p: [f64; 3],
-    a: [f64; 3],
-    b: [f64; 3],
-    c: [f64; 3],
-) -> ([f64; 3], [f64; 2]) {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, [0.0, 0.0]);
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (b, [1.0, 0.0]);
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let u = if denom > 0.0 { d1 / denom } else { 0.0 };
-        return (add3(a, scale3(ab, u)), [u, 0.0]);
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (c, [0.0, 1.0]);
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let v = if denom > 0.0 { d2 / denom } else { 0.0 };
-        return (add3(a, scale3(ac, v)), [0.0, v]);
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 };
-        let bc = sub3(c, b);
-        return (add3(b, scale3(bc, w)), [1.0 - w, w]);
-    }
-
-    let denom_sum = va + vb + vc;
-    if denom_sum.abs() <= 1e-30 {
-        return (a, [0.0, 0.0]);
-    }
-    let inv = 1.0 / denom_sum;
-    let u = vb * inv;
-    let v = vc * inv;
-    let pt = add3(add3(a, scale3(ab, u)), scale3(ac, v));
-    (pt, [u, v])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,7 +800,7 @@ mod tests {
         let mut best: Option<(usize, f64)> = None;
         for (idx, &[ia, ib, ic]) in triangles.iter().enumerate() {
             let (cp, _) =
-                closest_point_on_triangle(point, positions[ia], positions[ib], positions[ic]);
+                closest_on_triangle_raw(point, positions[ia], positions[ib], positions[ic]);
             let d2 = norm_sq3(sub3(point, cp));
             if best.is_none_or(|(_, bd2)| d2 < bd2) {
                 best = Some((idx, d2));
@@ -980,5 +931,27 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    fn unit_box(offset: [f64; 3]) -> BvhAabb {
+        BvhAabb {
+            min: offset,
+            max: [offset[0] + 1.0, offset[1] + 1.0, offset[2] + 1.0],
+        }
+    }
+
+    #[test]
+    fn aabb_distance_sq_cases() {
+        let a = unit_box([0.0, 0.0, 0.0]);
+        // Overlapping and touching.
+        assert_eq!(a.distance_sq(&unit_box([0.5, 0.5, 0.5])), 0.0);
+        assert_eq!(a.distance_sq(&unit_box([1.0, 0.0, 0.0])), 0.0);
+        // Separated on one, two, and three axes.
+        assert_eq!(a.distance_sq(&unit_box([3.0, 0.0, 0.0])), 4.0);
+        assert_eq!(a.distance_sq(&unit_box([3.0, 4.0, 0.0])), 4.0 + 9.0);
+        assert_eq!(a.distance_sq(&unit_box([3.0, 4.0, 6.0])), 4.0 + 9.0 + 25.0);
+        // Symmetric.
+        let b = unit_box([3.0, -4.0, 6.0]);
+        assert_eq!(a.distance_sq(&b), b.distance_sq(&a));
     }
 }

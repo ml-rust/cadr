@@ -624,6 +624,83 @@ pub(crate) fn curve_arc_sampling(
     Ok((t0, span, n_seg))
 }
 
+pub(crate) fn sample_curve_params(
+    curve: &Curve,
+    t0: f64,
+    t1: f64,
+    min_segs: usize,
+    chord_tol: f64,
+) -> Result<Vec<f64>, HlrError> {
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return Err(HlrError::InvalidGeometry(format!(
+            "invalid curve parameter range ({t0}, {t1})"
+        )));
+    }
+    let mut seeds = Vec::new();
+    let eps = 1e-12 * (t1 - t0).max(1.0);
+    seeds.push(t0);
+    if let Curve::Nurbs(nc) = curve {
+        for &k in nc.knots() {
+            if k > t0 + eps
+                && k < t1 - eps
+                && seeds.last().is_none_or(|&prev| (k - prev).abs() > eps)
+            {
+                seeds.push(k);
+            }
+        }
+    }
+    let segs = min_segs.max(1);
+    for k in 1..segs {
+        let t = t0 + (t1 - t0) * (k as f64 / segs as f64);
+        if seeds.iter().all(|&s| (s - t).abs() > eps) {
+            seeds.push(t);
+        }
+    }
+    seeds.push(t1);
+    seeds.sort_by(f64::total_cmp);
+
+    let mut out = Vec::with_capacity(seeds.len() * 2);
+    for pair in seeds.windows(2) {
+        out.push(pair[0]);
+        subdivide_curve_span(curve, pair[0], pair[1], chord_tol, 0, &mut out)?;
+    }
+    if let Some(&last) = seeds.last() {
+        out.push(last);
+    }
+    Ok(out)
+}
+
+fn subdivide_curve_span(
+    curve: &Curve,
+    ta: f64,
+    tb: f64,
+    chord_tol: f64,
+    depth: usize,
+    out: &mut Vec<f64>,
+) -> Result<(), HlrError> {
+    if depth >= 12 || tb - ta <= 1e-11 * (ta.abs() + tb.abs() + 1.0) {
+        return Ok(());
+    }
+    let pa = curve.try_eval(ta)?;
+    let pb = curve.try_eval(tb)?;
+    let tm = 0.5 * (ta + tb);
+    let pm = curve.try_eval(tm)?;
+    let ab = sub3(pb, pa);
+    let len_sq = norm_sq3(ab);
+    let dev = if len_sq <= 1e-24 {
+        norm3(sub3(pm, pa))
+    } else {
+        let frac = (dot3(sub3(pm, pa), ab) / len_sq).clamp(0.0, 1.0);
+        norm3(sub3(pm, lerp3(pa, pb, frac)))
+    };
+    if dev > chord_tol {
+        subdivide_curve_span(curve, ta, tm, chord_tol, depth + 1, out)?;
+        out.push(tm);
+        subdivide_curve_span(curve, tm, tb, chord_tol, depth + 1, out)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn for_each_loop_sample_3d(
     model: &BrepModel,
     loop_id: LoopId,
@@ -641,6 +718,33 @@ pub(crate) fn for_each_loop_sample_3d(
             .get(ce.edge)
             .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
         let (p_start, p_end) = edge_endpoints(model, edge)?;
+
+        if matches!(edge.curve, Curve::Nurbs(_)) {
+            let (t0, t1) = edge.t_range;
+            let params = sample_curve_params(&edge.curve, t0, t1, 16, chord_tol)?;
+            if ce.sense {
+                if let Some((_, init)) = params.split_last() {
+                    for (idx, &t) in init.iter().enumerate() {
+                        let pt = if idx == 0 {
+                            p_start
+                        } else {
+                            edge.curve.try_eval(t)?
+                        };
+                        emit(pt, None);
+                    }
+                }
+            } else if let Some((_, rest)) = params.split_first() {
+                for (rev_idx, &t) in rest.iter().rev().enumerate() {
+                    let pt = if rev_idx == 0 {
+                        p_end
+                    } else {
+                        edge.curve.try_eval(t)?
+                    };
+                    emit(pt, None);
+                }
+            }
+            continue;
+        }
 
         match curve_radius_hint(&edge.curve) {
             None => {

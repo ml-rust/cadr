@@ -13,7 +13,7 @@ use cadr_predicates::{Orientation, orient2d};
 
 use crate::bvh::{
     QuadricDomain, angle_in_domain, circle_segments, for_each_loop_sample_3d, quadric_uv_bounds,
-    signed_twice_area_2d,
+    sample_curve_params, signed_twice_area_2d,
 };
 use crate::error::HlrError;
 use crate::projection::{
@@ -705,6 +705,155 @@ fn slice_sphere_face(
     Ok(())
 }
 
+fn effective_cone_domain(dom: QuadricDomain, trim_loops: Option<&UvTrimLoops>) -> QuadricDomain {
+    let Some((outer_uv, _)) = trim_loops else {
+        return dom;
+    };
+    let mut ou_min = f64::INFINITY;
+    let mut ou_max = f64::NEG_INFINITY;
+    let mut ov_min = f64::INFINITY;
+    let mut ov_max = f64::NEG_INFINITY;
+    for &[u, v] in outer_uv {
+        ou_min = ou_min.min(u);
+        ou_max = ou_max.max(u);
+        ov_min = ov_min.min(v);
+        ov_max = ov_max.max(v);
+    }
+    let is_full_u = dom.is_full_u || (ou_max - ou_min) >= TAU - 1e-6;
+    let (u_min, u_max) = if is_full_u {
+        (0.0, TAU)
+    } else {
+        (ou_min, ou_max)
+    };
+    QuadricDomain {
+        u_min,
+        u_max,
+        is_full_u,
+        v_min: dom.v_min.min(ov_min),
+        v_max: dom.v_max.max(ov_max),
+        is_full_v: dom.is_full_v,
+    }
+}
+
+fn cone_ruling_v_seeds(
+    u: f64,
+    v_lo: f64,
+    v_hi: f64,
+    outer_uv: &[[f64; 2]],
+    inner_uvs: &[Vec<[f64; 2]>],
+) -> Vec<f64> {
+    const N_UNIFORM: usize = 64;
+    let mut v_seeds = Vec::with_capacity(N_UNIFORM + 4);
+    for k in 0..=N_UNIFORM {
+        v_seeds.push(v_lo + (v_hi - v_lo) * (k as f64 / N_UNIFORM as f64));
+    }
+    if v_lo < 0.0 && v_hi > 0.0 {
+        v_seeds.push(0.0);
+    }
+    let mut v_crossings = Vec::new();
+    for ring in std::iter::once(outer_uv).chain(inner_uvs.iter().map(Vec::as_slice)) {
+        let n_pts = ring.len();
+        for i in 0..n_pts {
+            let a = ring[i];
+            let b = ring[(i + 1) % n_pts];
+            let du = b[0] - a[0];
+            for ku in -2..=2 {
+                let u_target = u + (ku as f64) * TAU;
+                let crosses = (a[0] <= u_target && b[0] >= u_target)
+                    || (b[0] <= u_target && a[0] >= u_target);
+                if !crosses {
+                    continue;
+                }
+                if du.abs() > 1e-12 {
+                    let frac = ((u_target - a[0]) / du).clamp(0.0, 1.0);
+                    let vc = a[1] + frac * (b[1] - a[1]);
+                    if vc >= v_lo - 1e-9 && vc <= v_hi + 1e-9 {
+                        v_crossings.push(vc.clamp(v_lo, v_hi));
+                    }
+                } else if (a[0] - u_target).abs() <= 1e-9 {
+                    for vc in [a[1], b[1]] {
+                        if vc >= v_lo - 1e-9 && vc <= v_hi + 1e-9 {
+                            v_crossings.push(vc.clamp(v_lo, v_hi));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v_crossings.sort_by(f64::total_cmp);
+    v_crossings.dedup_by(|a, b| (*a - *b).abs() <= 1e-11);
+    for w in v_crossings.windows(2) {
+        v_seeds.push(0.5 * (w[0] + w[1]));
+    }
+    v_seeds.sort_by(f64::total_cmp);
+    v_seeds.dedup_by(|a, b| (*a - *b).abs() <= 1e-11 * (a.abs() + b.abs() + 1.0));
+    v_seeds
+}
+
+fn slice_cone_ruling(
+    face_id: FaceId,
+    face: &Face,
+    plane: &SectionPlane,
+    eff_dom: &QuadricDomain,
+    trim_loops: Option<&UvTrimLoops>,
+    u: f64,
+    out: &mut Vec<RawCutSegment>,
+) -> Result<(), HlrError> {
+    let domain_pad = if trim_loops.is_some() { 1e-4 } else { 0.0 };
+    if !eff_dom.is_full_u
+        && !angle_in_domain(u, eff_dom.u_min - domain_pad, eff_dom.u_max + domain_pad)
+    {
+        return Ok(());
+    }
+    let Some((outer_uv, inner_uvs)) = trim_loops else {
+        let pa = face.surface.eval(u, eff_dom.v_min);
+        let pb = face.surface.eval(u, eff_dom.v_max);
+        if norm_sq3(sub3(pb, pa)) > 1e-24 {
+            push_oriented_quadric_segment(face_id, face, plane, pa, pb, out)?;
+        }
+        return Ok(());
+    };
+    let v_lo = eff_dom.v_min;
+    let v_hi = eff_dom.v_max;
+    if v_hi - v_lo <= 1e-12 {
+        return Ok(());
+    }
+    let v_seeds = cone_ruling_v_seeds(u, v_lo, v_hi, outer_uv, inner_uvs);
+    let mut ruling_intervals: Vec<(f64, f64)> = Vec::new();
+    for pair in v_seeds.windows(2) {
+        let Some((va, vb)) = clip_param_segment_to_uv_trim(
+            pair[0],
+            pair[1],
+            &face.surface,
+            outer_uv,
+            inner_uvs,
+            &|v| Ok([u, v]),
+        )?
+        else {
+            continue;
+        };
+        if vb - va <= 1e-12 {
+            continue;
+        }
+        if let Some(last) = ruling_intervals.last_mut()
+            && (va - last.1).abs() <= 1e-10 * (last.1.abs() + 1.0)
+            && !(last.0 < -1e-12 && last.1 <= 1e-12 && va >= -1e-12 && vb > 1e-12)
+        {
+            last.1 = vb;
+        } else {
+            ruling_intervals.push((va, vb));
+        }
+    }
+    for (v_enter, v_exit) in ruling_intervals {
+        let pa = face.surface.eval(u, v_enter);
+        let pb = face.surface.eval(u, v_exit);
+        if norm_sq3(sub3(pb, pa)) > 1e-24 {
+            push_oriented_quadric_segment(face_id, face, plane, pa, pb, out)?;
+        }
+    }
+    Ok(())
+}
+
 fn slice_cone_face(
     model: &BrepModel,
     face_id: FaceId,
@@ -723,6 +872,9 @@ fn slice_cone_face(
         return Ok(());
     };
     let dom = quadric_uv_bounds(model, face, chord_tol)?;
+    let trim_loops = extract_ssi_face_uv_trim(model, face, (chord_tol * 0.001).clamp(1e-6, 5e-5))?;
+    let eff_dom = effective_cone_domain(dom, trim_loops.as_ref());
+
     let e1 = ref_dir;
     let e2 = cross3(axis, ref_dir);
     let n = plane.normal;
@@ -750,14 +902,7 @@ fn slice_cone_face(
         }
         let delta = ratio.acos();
         for u in [phi - delta, phi + delta] {
-            if !dom.is_full_u && !angle_in_domain(u, dom.u_min, dom.u_max) {
-                continue;
-            }
-            let pa = face.surface.eval(u, dom.v_min);
-            let pb = face.surface.eval(u, dom.v_max);
-            if norm_sq3(sub3(pb, pa)) > 1e-24 {
-                push_oriented_quadric_segment(face_id, face, plane, pa, pb, out)?;
-            }
+            slice_cone_ruling(face_id, face, plane, &eff_dom, trim_loops.as_ref(), u, out)?;
         }
         return Ok(());
     }
@@ -765,48 +910,68 @@ fn slice_cone_face(
     if coeff_b <= 1e-12 * coeff_a.abs().max(1.0) {
         // Plane is perpendicular to the cone axis -> circular section at constant v0.
         let v0 = h / coeff_a;
-        if v0 < dom.v_min - 1e-9 || v0 > dom.v_max + 1e-9 || v0.abs() <= 1e-12 {
+        if v0 < eff_dom.v_min - 1e-9 || v0 > eff_dom.v_max + 1e-9 || v0.abs() <= 1e-12 {
             return Ok(());
         }
-        let v_clamped = v0.clamp(dom.v_min, dom.v_max);
+        let v_clamped = v0.clamp(eff_dom.v_min, eff_dom.v_max);
         let circ_r = (v_clamped.abs() * sa).max(1e-9);
         let full_n = circle_segments(circ_r, chord_tol);
-        let span = (dom.u_max - dom.u_min).abs();
-        let n_seg = (((span / TAU) * full_n as f64).ceil() as usize).max(16);
+        let span = (eff_dom.u_max - eff_dom.u_min).abs();
+        let min_segs = if trim_loops.is_some() { 32 } else { 16 };
+        let n_seg = (((span / TAU) * full_n as f64).ceil() as usize).max(min_segs);
         for k in 0..n_seg {
-            let ua = dom.u_min + (k as f64 / n_seg as f64) * span;
-            let ub = dom.u_min + ((k + 1) as f64 / n_seg as f64) * span;
-            let pa = face.surface.eval(ua, v_clamped);
-            let pb = face.surface.eval(ub, v_clamped);
+            let ua = eff_dom.u_min + (k as f64 / n_seg as f64) * span;
+            let ub = eff_dom.u_min + ((k + 1) as f64 / n_seg as f64) * span;
+            let (u_start, u_end) = if let Some((ref outer_uv, ref inner_uvs)) = trim_loops {
+                let Some(clipped) = clip_param_segment_to_uv_trim(
+                    ua,
+                    ub,
+                    &face.surface,
+                    outer_uv,
+                    inner_uvs,
+                    &|u| Ok([u, v_clamped]),
+                )?
+                else {
+                    continue;
+                };
+                clipped
+            } else {
+                (ua, ub)
+            };
+            if (u_end - u_start).abs() <= 1e-12 {
+                continue;
+            }
+            let pa = face.surface.eval(u_start, v_clamped);
+            let pb = face.surface.eval(u_end, v_clamped);
             push_oriented_quadric_segment(face_id, face, plane, pa, pb, out)?;
         }
         return Ok(());
     }
 
     // General conic section (ellipse, parabola, or hyperbola branch): v(u) = h / (A + B * cos(u - phi)).
-    let intervals = collect_cone_u_intervals(&dom, h, coeff_a, coeff_b, phi);
+    let intervals = collect_cone_u_intervals(&eff_dom, h, coeff_a, coeff_b, phi);
 
-    let eval_conic = |u: f64| -> [f64; 3] {
+    let eval_conic_v = |u: f64| -> f64 {
         let denom = coeff_a + coeff_b * (u - phi).cos();
-        let v = (h / denom).clamp(dom.v_min, dom.v_max);
-        face.surface.eval(u, v)
+        (h / denom).clamp(eff_dom.v_min, eff_dom.v_max)
     };
+    let eval_conic = |u: f64| -> [f64; 3] { face.surface.eval(u, eval_conic_v(u)) };
 
     for (ua, ub) in intervals {
-        let clipped_ranges = if dom.is_full_u {
+        let clipped_ranges = if eff_dom.is_full_u {
             vec![(ua, ub)]
         } else {
-            intersect_periodic_interval(ua, ub, dom.u_min, dom.u_max)
+            intersect_periodic_interval(ua, ub, eff_dom.u_min, eff_dom.u_max)
         };
 
         for (ra, rb) in clipped_ranges {
             if rb - ra <= 1e-11 {
                 continue;
             }
-            let max_r = (dom.v_min.abs().max(dom.v_max.abs()) * sa).max(chord_tol);
+            let max_r = (eff_dom.v_min.abs().max(eff_dom.v_max.abs()) * sa).max(chord_tol);
             let n_full = circle_segments(max_r, chord_tol);
             let n_init = (((rb - ra) / TAU) * n_full as f64).ceil() as usize;
-            let n_init = n_init.max(16);
+            let n_init = n_init.max(if trim_loops.is_some() { 32 } else { 16 });
 
             let mut params = Vec::with_capacity(n_init + 1);
             for k in 0..=n_init {
@@ -814,8 +979,27 @@ fn slice_cone_face(
             }
             let refined = refine_conic_params(&params, &eval_conic, chord_tol);
             for pair in refined.windows(2) {
-                let pa = eval_conic(pair[0]);
-                let pb = eval_conic(pair[1]);
+                let (u_start, u_end) = if let Some((ref outer_uv, ref inner_uvs)) = trim_loops {
+                    let Some(clipped) = clip_param_segment_to_uv_trim(
+                        pair[0],
+                        pair[1],
+                        &face.surface,
+                        outer_uv,
+                        inner_uvs,
+                        &|u| Ok([u, eval_conic_v(u)]),
+                    )?
+                    else {
+                        continue;
+                    };
+                    clipped
+                } else {
+                    (pair[0], pair[1])
+                };
+                if (u_end - u_start).abs() <= 1e-12 {
+                    continue;
+                }
+                let pa = eval_conic(u_start);
+                let pb = eval_conic(u_end);
                 push_oriented_quadric_segment(face_id, face, plane, pa, pb, out)?;
             }
         }
@@ -1099,7 +1283,7 @@ fn slice_ssi_face(
             },
         };
 
-        let params = sample_ssi_curve_params(&curve, t0, t1, chord_tol)?;
+        let params = sample_curve_params(&curve, t0, t1, 32, chord_tol)?;
         for pair in params.windows(2) {
             let ta = pair[0];
             let tb = pair[1];
@@ -1117,51 +1301,16 @@ fn slice_ssi_face(
                 continue;
             };
 
-            let is_inside = |t: f64| -> Result<bool, HlrError> {
-                let pt = curve.try_eval(t)?;
-                let uv = resolve_ssi_uv(&face.surface, pcurve2.as_ref(), t, pt)?;
-                uv_inside_ssi_face(uv, &face.surface, outer_uv, inner_uvs)
+            let Some((t_start, t_end)) =
+                clip_param_segment_to_uv_trim(ta, tb, &face.surface, outer_uv, inner_uvs, &|t| {
+                    let pt = curve.try_eval(t)?;
+                    resolve_ssi_uv(&face.surface, pcurve2.as_ref(), t, pt)
+                })?
+            else {
+                continue;
             };
-
-            let bisect_crossing = |mut t_in: f64, mut t_out: f64| -> Result<f64, HlrError> {
-                for _ in 0..28 {
-                    let t = 0.5 * (t_in + t_out);
-                    if is_inside(t)? {
-                        t_in = t;
-                    } else {
-                        t_out = t;
-                    }
-                }
-                Ok(0.5 * (t_in + t_out))
-            };
-
-            let in_a = is_inside(ta)?;
-            let in_b = is_inside(tb)?;
-
-            let (t_start, p_start, t_end, p_end) = match (in_a, in_b) {
-                (true, true) => (ta, pa, tb, pb),
-                (true, false) => {
-                    let t_cross = bisect_crossing(ta, tb)?;
-                    (ta, pa, t_cross, curve.try_eval(t_cross)?)
-                }
-                (false, true) => {
-                    let t_cross = bisect_crossing(tb, ta)?;
-                    (t_cross, curve.try_eval(t_cross)?, tb, pb)
-                }
-                (false, false) => {
-                    if !is_inside(tm)? {
-                        continue;
-                    }
-                    let t_enter = bisect_crossing(tm, ta)?;
-                    let t_exit = bisect_crossing(tm, tb)?;
-                    (
-                        t_enter,
-                        curve.try_eval(t_enter)?,
-                        t_exit,
-                        curve.try_eval(t_exit)?,
-                    )
-                }
-            };
+            let p_start = curve.try_eval(t_start)?;
+            let p_end = curve.try_eval(t_end)?;
 
             if norm_sq3(sub3(p_end, p_start)) <= 1e-24 {
                 continue;
@@ -1193,78 +1342,53 @@ fn resolve_ssi_uv(
     Ok([u, v])
 }
 
-fn sample_ssi_curve_params(
-    curve: &Curve,
-    t0: f64,
-    t1: f64,
-    chord_tol: f64,
-) -> Result<Vec<f64>, HlrError> {
-    let mut seeds = Vec::new();
-    let eps = 1e-12 * (t1 - t0).max(1.0);
-    seeds.push(t0);
-    if let Curve::Nurbs(nc) = curve {
-        for &k in nc.knots() {
-            if k > t0 + eps
-                && k < t1 - eps
-                && seeds.last().is_none_or(|&prev| (k - prev).abs() > eps)
-            {
-                seeds.push(k);
-            }
-        }
-    }
-    seeds.push(t1);
-
-    let min_segs = 32usize;
-    if seeds.len().saturating_sub(1) < min_segs {
-        for k in 1..min_segs {
-            let t = t0 + (t1 - t0) * (k as f64 / min_segs as f64);
-            if seeds.iter().all(|&s| (s - t).abs() > eps) {
-                seeds.push(t);
-            }
-        }
-        seeds.sort_by(f64::total_cmp);
-    }
-
-    let mut out = Vec::with_capacity(seeds.len() * 2);
-    for pair in seeds.windows(2) {
-        out.push(pair[0]);
-        subdivide_ssi_span(curve, pair[0], pair[1], chord_tol, 0, &mut out)?;
-    }
-    if let Some(&last) = seeds.last() {
-        out.push(last);
-    }
-    Ok(out)
-}
-
-fn subdivide_ssi_span(
-    curve: &Curve,
+fn clip_param_segment_to_uv_trim(
     ta: f64,
     tb: f64,
-    chord_tol: f64,
-    depth: usize,
-    out: &mut Vec<f64>,
-) -> Result<(), HlrError> {
-    if depth >= 12 || tb - ta <= 1e-11 * (ta.abs() + tb.abs() + 1.0) {
-        return Ok(());
-    }
-    let pa = curve.try_eval(ta)?;
-    let pb = curve.try_eval(tb)?;
-    let tm = 0.5 * (ta + tb);
-    let pm = curve.try_eval(tm)?;
-    let ab = sub3(pb, pa);
-    let len_sq = norm_sq3(ab);
-    let dev = if len_sq <= 1e-24 {
-        norm3(sub3(pm, pa))
-    } else {
-        let frac = (dot3(sub3(pm, pa), ab) / len_sq).clamp(0.0, 1.0);
-        norm3(sub3(pm, lerp3(pa, pb, frac)))
+    surface: &Surface,
+    outer_uv: &[[f64; 2]],
+    inner_uvs: &[Vec<[f64; 2]>],
+    uv_at: &impl Fn(f64) -> Result<[f64; 2], HlrError>,
+) -> Result<Option<(f64, f64)>, HlrError> {
+    let is_inside = |t: f64| -> Result<bool, HlrError> {
+        let uv = uv_at(t)?;
+        uv_inside_ssi_face(uv, surface, outer_uv, inner_uvs)
     };
-    if dev > chord_tol {
-        subdivide_ssi_span(curve, ta, tm, chord_tol, depth + 1, out)?;
-        out.push(tm);
-        subdivide_ssi_span(curve, tm, tb, chord_tol, depth + 1, out)?;
-    }
-    Ok(())
+    let bisect_crossing = |mut t_in: f64, mut t_out: f64| -> Result<f64, HlrError> {
+        for _ in 0..28 {
+            let t = 0.5 * (t_in + t_out);
+            if is_inside(t)? {
+                t_in = t;
+            } else {
+                t_out = t;
+            }
+        }
+        Ok(0.5 * (t_in + t_out))
+    };
+
+    let in_a = is_inside(ta)?;
+    let in_b = is_inside(tb)?;
+
+    let clipped = match (in_a, in_b) {
+        (true, true) => Some((ta, tb)),
+        (true, false) => Some((ta, bisect_crossing(ta, tb)?)),
+        (false, true) => Some((bisect_crossing(tb, ta)?, tb)),
+        (false, false) => {
+            let tm = 0.5 * (ta + tb);
+            if is_inside(tm)? {
+                Some((bisect_crossing(tm, ta)?, bisect_crossing(tm, tb)?))
+            } else {
+                None
+            }
+        }
+    };
+    Ok(clipped)
+}
+
+#[inline]
+fn wrap_near(val: f64, target: f64) -> f64 {
+    let k = ((target - val) / TAU).round();
+    val + k * TAU
 }
 
 fn subdivide_pcurve_span(
@@ -1392,43 +1516,88 @@ fn extract_ssi_face_uv_trim(
         }
     }
 
-    let extract_loop =
-        |loop_id: LoopId| -> Result<Vec<[f64; 2]>, HlrError> {
-            let ces = model.loop_coedges(loop_id)?;
-            let mut pcurve_edges = Vec::with_capacity(ces.len());
-            let mut all_have_pcurves = !ces.is_empty();
-            for &ce_id in &ces {
-                let ce = model.coedges.get(ce_id).ok_or_else(|| {
-                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
-                })?;
-                let Some(ref pc) = ce.pcurve else {
-                    all_have_pcurves = false;
-                    break;
-                };
-                let edge = model.edges.get(ce.edge).ok_or_else(|| {
-                    BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge))
-                })?;
-                pcurve_edges.push((pc, edge.t_range, ce.sense));
-            }
+    let extract_loop = |loop_id: LoopId| -> Result<Vec<[f64; 2]>, HlrError> {
+        let ces = model.loop_coedges(loop_id)?;
+        let mut pcurve_edges = Vec::with_capacity(ces.len());
+        let mut all_have_pcurves = !ces.is_empty();
+        for &ce_id in &ces {
+            let ce = model
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let Some(ref pc) = ce.pcurve else {
+                all_have_pcurves = false;
+                break;
+            };
+            let edge = model
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {:?}", ce.edge)))?;
+            pcurve_edges.push((pc, edge.t_range, ce.sense));
+        }
 
-            if all_have_pcurves {
-                let mut uvs = Vec::new();
-                for (pc, t_range, sense) in pcurve_edges {
-                    append_sampled_pcurve_uv(pc, t_range, sense, sample_tol, &mut uvs)?;
+        if all_have_pcurves {
+            let per_u = matches!(
+                face.surface,
+                Surface::Cylinder { .. }
+                    | Surface::Cone { .. }
+                    | Surface::Sphere { .. }
+                    | Surface::Torus { .. }
+            );
+            let per_v = matches!(face.surface, Surface::Torus { .. });
+            let is_cone = matches!(face.surface, Surface::Cone { .. });
+            let mut uvs = Vec::new();
+            let mut prev_end_uv: Option<[f64; 2]> = None;
+
+            for (pc, t_range, sense) in pcurve_edges {
+                let mut block = Vec::new();
+                append_sampled_pcurve_uv(pc, t_range, sense, sample_tol, &mut block)?;
+                let t_end = if sense { t_range.1 } else { t_range.0 };
+                let mut end_uv = pc.eval(t_end)?;
+
+                if (per_u || per_v)
+                    && let Some(pe) = prev_end_uv
+                    && let Some(&first) = block.first()
+                {
+                    let at_cone_apex = is_cone && (pe[1].abs() <= 1e-7 || first[1].abs() <= 1e-7);
+                    if !at_cone_apex {
+                        let du = if per_u {
+                            wrap_near(first[0], pe[0]) - first[0]
+                        } else {
+                            0.0
+                        };
+                        let dv = if per_v {
+                            wrap_near(first[1], pe[1]) - first[1]
+                        } else {
+                            0.0
+                        };
+                        if du != 0.0 || dv != 0.0 {
+                            for pt in &mut block {
+                                pt[0] += du;
+                                pt[1] += dv;
+                            }
+                            end_uv[0] += du;
+                            end_uv[1] += dv;
+                        }
+                    }
                 }
-                return Ok(uvs);
-            }
 
-            let mut pts3 = Vec::new();
-            for_each_loop_sample_3d(model, loop_id, sample_tol, |pt, _| pts3.push(pt))?;
-            let mut uvs = Vec::with_capacity(pts3.len());
-            for pt in pts3 {
-                let (u, v) = face.surface.uv_project(pt)?;
-                uvs.push([u, v]);
+                prev_end_uv = Some(end_uv);
+                uvs.extend(block);
             }
-            unwrap_periodic_uv_sequence(&face.surface, &mut uvs);
-            Ok(uvs)
-        };
+            return Ok(uvs);
+        }
+
+        let mut pts3 = Vec::new();
+        for_each_loop_sample_3d(model, loop_id, sample_tol, |pt, _| pts3.push(pt))?;
+        let mut uvs = Vec::with_capacity(pts3.len());
+        for pt in pts3 {
+            let (u, v) = face.surface.uv_project(pt)?;
+            uvs.push([u, v]);
+        }
+        unwrap_periodic_uv_sequence(&face.surface, &mut uvs);
+        Ok(uvs)
+    };
 
     let outer = extract_loop(face.outer_loop)?;
     if outer.len() < 3 || signed_twice_area_2d(&outer).abs() <= 1e-10 {
@@ -1452,20 +1621,24 @@ fn uv_inside_ssi_face(
     outer: &[[f64; 2]],
     inners: &[Vec<[f64; 2]>],
 ) -> Result<bool, HlrError> {
-    let candidates: Vec<[f64; 2]> = if matches!(surface, Surface::Torus { .. }) {
-        let mut c = Vec::with_capacity(9);
-        for ku in -1..=1 {
-            for kv in -1..=1 {
-                c.push([uv[0] + (ku as f64) * TAU, uv[1] + (kv as f64) * TAU]);
+    let candidates: Vec<[f64; 2]> = match surface {
+        Surface::Torus { .. } => {
+            let mut c = Vec::with_capacity(25);
+            for ku in -2..=2 {
+                for kv in -2..=2 {
+                    c.push([uv[0] + (ku as f64) * TAU, uv[1] + (kv as f64) * TAU]);
+                }
             }
+            c
         }
-        c
-    } else {
-        vec![uv]
+        Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } => (-2..=2)
+            .map(|ku| [uv[0] + (ku as f64) * TAU, uv[1]])
+            .collect(),
+        Surface::Plane { .. } | Surface::Nurbs(_) => vec![uv],
     };
 
     for cand in candidates {
-        if point_inside_or_on_ring_2d(cand, outer, 1e-6)? {
+        if point_inside_or_on_ring_2d(cand, outer, 1e-7)? {
             let mut in_hole = false;
             for hole in inners {
                 if point_strictly_inside_ring_2d(cand, hole)? {
@@ -2542,6 +2715,440 @@ mod tests {
             &mut below_raw,
         )?;
         assert!(below_raw.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn nurbs_trimmed_cone_vertical_axis_section_clips_ruling_to_boundary_and_closes()
+    -> Result<(), HlrError> {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+        use cadr_brep::Curve2d;
+        use cadr_nurbs::{NurbsCurve, NurbsSurface};
+
+        let half_angle = FRAC_PI_6;
+        let apex = [0.0, 0.0, 0.0];
+        let axis = [0.0, 0.0, 1.0];
+        let cone_surf = Surface::cone(apex, axis, Some([1.0, 0.0, 0.0]), half_angle)?;
+
+        let (sa, ca) = half_angle.sin_cos();
+        let v_bot = 2.0_f64;
+        let r_bot = v_bot * sa;
+        let z_bot = v_bot * ca;
+        let x_back = 0.4_f64;
+
+        let n_samples = 65usize;
+        let mut top_pts = Vec::with_capacity(n_samples);
+        let mut inner_pts = Vec::with_capacity(n_samples);
+        for k in 0..n_samples {
+            let u = -FRAC_PI_4 + (k as f64 / (n_samples - 1) as f64) * FRAC_PI_2;
+            let v_top = 4.5 + 1.2 * (2.0 * u).cos() + 0.5 * u.sin();
+            top_pts.push(cone_surf.eval(u, v_top));
+            inner_pts.push([x_back, x_back * u.tan(), v_top * ca + 0.6]);
+        }
+
+        let c_inner_raw = NurbsCurve::interpolate(&inner_pts, 3)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let c_top_raw = NurbsCurve::interpolate(&top_pts, 3)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let compat = NurbsCurve::make_compatible(&[c_inner_raw, c_top_raw])
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let c_inner = compat[0].clone();
+        let c_top = compat[1].clone();
+
+        let num_u = c_top.num_control_points();
+        let mut surf_ctrl = Vec::with_capacity(num_u * 3);
+        for i in 0..num_u {
+            let p_in = c_inner.control_points()[i];
+            let p_out = c_top.control_points()[i];
+            let ci = [p_in[0] / p_in[3], p_in[1] / p_in[3], p_in[2] / p_in[3]];
+            let co = [
+                p_out[0] / p_out[3],
+                p_out[1] / p_out[3],
+                p_out[2] / p_out[3],
+            ];
+            let cm = [
+                0.5 * (ci[0] + co[0]),
+                0.5 * (ci[1] + co[1]),
+                0.5 * (ci[2] + co[2]) + 0.25,
+                1.0,
+            ];
+            surf_ctrl.push(p_in);
+            surf_ctrl.push(cm);
+            surf_ctrl.push(p_out);
+        }
+        let s_top = NurbsSurface::new(
+            c_top.degree(),
+            2,
+            c_top.knots().to_vec(),
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            num_u,
+            3,
+            surf_ctrl,
+        )
+        .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let iso_u0 = s_top
+            .isocurve_u(0.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let iso_u1 = s_top
+            .isocurve_u(1.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let p_bl = [x_back, -x_back, z_bot];
+        let p_br = [x_back, x_back, z_bot];
+        let p_fl = cone_surf.eval(-FRAC_PI_4, v_bot);
+        let p_fr = cone_surf.eval(FRAC_PI_4, v_bot);
+        let p_tl_in = c_inner
+            .eval(0.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let p_tr_in = c_inner
+            .eval(1.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let p_tl_out = c_top
+            .eval(0.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let p_tr_out = c_top
+            .eval(1.0)
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+
+        let mut model = BrepModel::new();
+        let (solid_id, shell_id) = model.create_solid_shell();
+        let v_bl = model.add_vertex(p_bl)?;
+        let v_br = model.add_vertex(p_br)?;
+        let v_fl = model.add_vertex(p_fl)?;
+        let v_fr = model.add_vertex(p_fr)?;
+        let v_tl_in = model.add_vertex(p_tl_in)?;
+        let v_tr_in = model.add_vertex(p_tr_in)?;
+        let v_tl_out = model.add_vertex(p_tl_out)?;
+        let v_tr_out = model.add_vertex(p_tr_out)?;
+
+        let add_line = |m: &mut BrepModel,
+                        a,
+                        b,
+                        pa: [f64; 3],
+                        pb: [f64; 3]|
+         -> Result<cadr_brep::EdgeId, HlrError> {
+            let d = sub3(pb, pa);
+            Ok(m.add_edge(a, b, Curve::line(pa, d)?, (0.0, norm3(d))))
+        };
+        let e_bot_back = add_line(&mut model, v_bl, v_br, p_bl, p_br)?;
+        let e_bot_right = add_line(&mut model, v_br, v_fr, p_br, p_fr)?;
+        let e_bot_arc = model.add_edge(
+            v_fl,
+            v_fr,
+            Curve::circle([0.0, 0.0, z_bot], axis, Some([1.0, 0.0, 0.0]), r_bot)?,
+            (7.0 * FRAC_PI_4, 9.0 * FRAC_PI_4),
+        );
+        let e_bot_left = add_line(&mut model, v_fl, v_bl, p_fl, p_bl)?;
+        let e_back_left = add_line(&mut model, v_bl, v_tl_in, p_bl, p_tl_in)?;
+        let e_back_right = add_line(&mut model, v_br, v_tr_in, p_br, p_tr_in)?;
+        let e_front_left = add_line(&mut model, v_fl, v_tl_out, p_fl, p_tl_out)?;
+        let e_front_right = add_line(&mut model, v_fr, v_tr_out, p_fr, p_tr_out)?;
+        let e_top_back = model.add_edge(v_tl_in, v_tr_in, Curve::Nurbs(c_inner), (0.0, 1.0));
+        let e_top_right = model.add_edge(v_tr_in, v_tr_out, Curve::Nurbs(iso_u1), (0.0, 1.0));
+        let e_top_front =
+            model.add_edge(v_tl_out, v_tr_out, Curve::Nurbs(c_top.clone()), (0.0, 1.0));
+        let e_top_left = model.add_edge(v_tl_in, v_tl_out, Curve::Nurbs(iso_u0), (0.0, 1.0));
+
+        let _f_bot = model.add_face_with_loops(
+            shell_id,
+            Surface::plane_with_u([0.0, 0.0, z_bot], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0])?,
+            true,
+            &[
+                (e_bot_back, true, None),
+                (e_bot_right, true, None),
+                (e_bot_arc, false, None),
+                (e_bot_left, true, None),
+            ],
+            &[],
+        )?;
+        let f_cone = model.add_face_with_loops(
+            shell_id,
+            cone_surf.clone(),
+            true,
+            &[
+                (e_bot_arc, true, None),
+                (e_front_right, true, None),
+                (e_top_front, false, None),
+                (e_front_left, false, None),
+            ],
+            &[],
+        )?;
+        let _f_back = model.add_face_with_loops(
+            shell_id,
+            Surface::plane_with_u(p_bl, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0])?,
+            true,
+            &[
+                (e_bot_back, false, None),
+                (e_back_left, true, None),
+                (e_top_back, true, None),
+                (e_back_right, false, None),
+            ],
+            &[],
+        )?;
+        let _f_right = model.add_face_with_loops(
+            shell_id,
+            Surface::plane_with_u(
+                p_br,
+                [-FRAC_PI_4.sin(), FRAC_PI_4.cos(), 0.0],
+                [FRAC_PI_4.cos(), FRAC_PI_4.sin(), 0.0],
+            )?,
+            true,
+            &[
+                (e_bot_right, false, None),
+                (e_back_right, true, None),
+                (e_top_right, true, None),
+                (e_front_right, false, None),
+            ],
+            &[],
+        )?;
+        let _f_left = model.add_face_with_loops(
+            shell_id,
+            Surface::plane_with_u(
+                p_bl,
+                [-FRAC_PI_4.cos(), -FRAC_PI_4.sin(), 0.0],
+                [FRAC_PI_4.cos(), -FRAC_PI_4.sin(), 0.0],
+            )?,
+            true,
+            &[
+                (e_bot_left, false, None),
+                (e_front_left, true, None),
+                (e_top_left, false, None),
+                (e_back_left, false, None),
+            ],
+            &[],
+        )?;
+        let _f_top = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(s_top),
+            false,
+            &[
+                (
+                    e_top_back,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_top_left,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_top_front,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 1.0],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+                (
+                    e_top_right,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [1.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+
+        // Check NURBS loop sampling emits >= 16 points per NURBS edge rather than 1 vertex.
+        let cone_face = model
+            .faces
+            .get(f_cone)
+            .ok_or_else(|| HlrError::InvalidGeometry("missing cone face".to_string()))?;
+        let mut nurbs_sample_count = 0usize;
+        crate::bvh::for_each_loop_sample_3d(&model, cone_face.outer_loop, 1e-3, |_, _| {
+            nurbs_sample_count += 1;
+        })?;
+        assert!(nurbs_sample_count >= 32);
+
+        // Slice with a vertical plane passing through the cone axis at u_cut = 0.2.
+        let u_cut = 0.2_f64;
+        let plane = SectionPlane::vertical(apex, [-u_cut.sin(), u_cut.cos(), 0.0])?;
+
+        // Locate exact intersection of c_top with plane.
+        let mut t_lo = 0.0_f64;
+        let mut t_hi = 1.0_f64;
+        let d_lo = plane.signed_distance(
+            c_top
+                .eval(t_lo)
+                .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+        );
+        for _ in 0..50 {
+            let tm = 0.5 * (t_lo + t_hi);
+            let dm = plane.signed_distance(
+                c_top
+                    .eval(tm)
+                    .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?,
+            );
+            if (dm >= 0.0) == (d_lo >= 0.0) {
+                t_lo = tm;
+            } else {
+                t_hi = tm;
+            }
+        }
+        let p_hit_exact = c_top
+            .eval(0.5 * (t_lo + t_hi))
+            .map_err(|e| HlrError::InvalidGeometry(e.to_string()))?;
+        let p_bot_exact = cone_surf.eval(u_cut, v_bot);
+
+        let mut cone_raw = Vec::new();
+        super::slice_cone_face(&model, f_cone, cone_face, &plane, 1e-3, &mut cone_raw)?;
+        assert_eq!(cone_raw.len(), 1);
+        let seg = &cone_raw[0];
+        let (low_pt, high_pt) = if seg.a3[2] <= seg.b3[2] {
+            (seg.a3, seg.b3)
+        } else {
+            (seg.b3, seg.a3)
+        };
+        let bot_err = norm3(sub3(low_pt, p_bot_exact));
+        let top_err = norm3(sub3(high_pt, p_hit_exact));
+        assert!(
+            bot_err < 1e-5,
+            "cone ruling bottom endpoint error {bot_err} >= 1e-5"
+        );
+        assert!(
+            top_err < 1e-5,
+            "cone ruling top endpoint error {top_err} >= 1e-5"
+        );
+
+        let res = slice_solid(&model, solid_id, &plane, 1e-3)?;
+        assert_eq!(res.loops.len(), 1);
+        let lp = &res.loops[0];
+        assert!(lp.is_outer);
+        assert!(0.5 * signed_twice_area_2d(&lp.plane_points) > 0.0);
+        for &wp in &lp.world_points {
+            assert!(plane.signed_distance(wp).abs() < 1e-7);
+        }
+        let loop_top_err = lp
+            .world_points
+            .iter()
+            .map(|&wp| norm3(sub3(wp, p_hit_exact)))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            loop_top_err < 1e-5,
+            "closed loop vertex missed curved NURBS boundary by {loop_top_err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn cone_pcurve_trim_aligns_across_tau_seam_and_skips_apex_singularity() -> Result<(), HlrError>
+    {
+        use cadr_brep::Curve2d;
+
+        let half_angle = FRAC_PI_6;
+        let cone_surf = Surface::cone(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some([1.0, 0.0, 0.0]),
+            half_angle,
+        )?;
+        let (sa, ca) = half_angle.sin_cos();
+
+        // Cone sector spanning u in [0.2, 4.5] (> PI) from apex (v = 0) to v = 5.0,
+        // with coedge 1 shifted by +TAU so seam alignment must fix non-apex edges while
+        // skipping wrap_near across the apex (v = 0).
+        let u_a = 0.2_f64;
+        let u_b = 4.5_f64;
+        let v_top = 5.0_f64;
+
+        let mut model = BrepModel::new();
+        let (_, shell_id) = model.create_solid_shell();
+        let p_apex = [0.0, 0.0, 0.0];
+        let p_a = cone_surf.eval(u_a, v_top);
+        let p_b = cone_surf.eval(u_b, v_top);
+        let v_apex = model.add_vertex(p_apex)?;
+        let va = model.add_vertex(p_a)?;
+        let vb = model.add_vertex(p_b)?;
+
+        let e_ruling_b =
+            model.add_edge(vb, v_apex, Curve::line(p_b, sub3(p_apex, p_b))?, (0.0, 1.0));
+        let e_ruling_a = model.add_edge(v_apex, va, Curve::line(p_apex, p_a)?, (0.0, 1.0));
+        let e_top_arc = model.add_edge(
+            va,
+            vb,
+            Curve::circle(
+                [0.0, 0.0, v_top * ca],
+                [0.0, 0.0, 1.0],
+                Some([1.0, 0.0, 0.0]),
+                v_top * sa,
+            )?,
+            (u_a, u_b),
+        );
+
+        let face_id = model.add_face_with_loops(
+            shell_id,
+            cone_surf,
+            true,
+            &[
+                (
+                    e_ruling_b,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [u_b, v_top],
+                        dir: [0.0, -v_top],
+                    }),
+                ),
+                (
+                    e_ruling_a,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [u_a, 0.0],
+                        dir: [0.0, v_top],
+                    }),
+                ),
+                (
+                    e_top_arc,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [TAU, v_top],
+                        dir: [1.0, 0.0],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+        let face = model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| HlrError::InvalidGeometry("missing apex cone face".to_string()))?;
+
+        let trim = super::extract_ssi_face_uv_trim(&model, face, 1e-3)?;
+        let (outer_uv, inners) = trim.ok_or_else(|| {
+            HlrError::InvalidGeometry("expected UV trim for cone sector".to_string())
+        })?;
+        assert!(inners.is_empty());
+
+        // Mid-sector point (2.0, 2.5) and its -TAU shift must be inside; complementary sector (5.5, 2.5) must be outside.
+        assert!(super::uv_inside_ssi_face(
+            [2.0, 2.5],
+            &face.surface,
+            &outer_uv,
+            &inners
+        )?);
+        assert!(super::uv_inside_ssi_face(
+            [2.0 - TAU, 2.5],
+            &face.surface,
+            &outer_uv,
+            &inners
+        )?);
+        assert!(!super::uv_inside_ssi_face(
+            [5.5, 2.5],
+            &face.surface,
+            &outer_uv,
+            &inners
+        )?);
 
         Ok(())
     }

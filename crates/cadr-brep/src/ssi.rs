@@ -329,33 +329,9 @@ pub(crate) fn plane_pcurve_conic(
                     radius: *radius,
                 }));
             }
-            let v_dir = cross3(*axis, *ref_dir);
-            let x2 = [dot3(*ref_dir, *u_axis), dot3(*ref_dir, *v_axis)];
-            let y2 = [dot3(v_dir, *u_axis), dot3(v_dir, *v_axis)];
-            let nc = rational_conic_2d_circle(c2, x2, y2, *radius)?;
-            Ok(Some(Curve2d::Nurbs(nc)))
+            Ok(None)
         }
-        Curve::Ellipse {
-            center,
-            axis,
-            major_dir,
-            major_radius,
-            minor_radius,
-        } => {
-            let rel = sub3(*center, *po);
-            let c2 = [dot3(rel, *u_axis), dot3(rel, *v_axis)];
-            let minor_dir = cross3(*axis, *major_dir);
-            let x2 = [
-                dot3(*major_dir, *u_axis) * *major_radius,
-                dot3(*major_dir, *v_axis) * *major_radius,
-            ];
-            let y2 = [
-                dot3(minor_dir, *u_axis) * *minor_radius,
-                dot3(minor_dir, *v_axis) * *minor_radius,
-            ];
-            let nc = rational_conic_2d_ellipse(c2, x2, y2)?;
-            Ok(Some(Curve2d::Nurbs(nc)))
-        }
+        Curve::Ellipse { .. } => Ok(None),
         Curve::Nurbs(nc3) => {
             let ctrl3 = nc3.control_points();
             let mut ctrl2 = Vec::with_capacity(ctrl3.len());
@@ -373,66 +349,6 @@ pub(crate) fn plane_pcurve_conic(
             )?)))
         }
     }
-}
-
-pub(crate) fn rational_conic_2d_circle(
-    center: [f64; 2],
-    x_dir: [f64; 2],
-    y_dir: [f64; 2],
-    radius: f64,
-) -> Result<NurbsCurve2d, BrepError> {
-    rational_conic_2d_ellipse(
-        center,
-        [x_dir[0] * radius, x_dir[1] * radius],
-        [y_dir[0] * radius, y_dir[1] * radius],
-    )
-}
-
-fn rational_conic_2d_ellipse(
-    center: [f64; 2],
-    u_vec: [f64; 2],
-    v_vec: [f64; 2],
-) -> Result<NurbsCurve2d, BrepError> {
-    let wm = FRAC_PI_2.mul_add(0.5, 0.0).cos();
-    let pts = [
-        [center[0] + u_vec[0], center[1] + u_vec[1]],
-        [
-            center[0] + u_vec[0] + v_vec[0],
-            center[1] + u_vec[1] + v_vec[1],
-        ],
-        [center[0] + v_vec[0], center[1] + v_vec[1]],
-        [
-            center[0] - u_vec[0] + v_vec[0],
-            center[1] - u_vec[1] + v_vec[1],
-        ],
-        [center[0] - u_vec[0], center[1] - u_vec[1]],
-        [
-            center[0] - u_vec[0] - v_vec[0],
-            center[1] - u_vec[1] - v_vec[1],
-        ],
-        [center[0] - v_vec[0], center[1] - v_vec[1]],
-        [
-            center[0] + u_vec[0] - v_vec[0],
-            center[1] + u_vec[1] - v_vec[1],
-        ],
-        [center[0] + u_vec[0], center[1] + u_vec[1]],
-    ];
-    let wts = [1.0, wm, 1.0, wm, 1.0, wm, 1.0, wm, 1.0];
-    let knots = vec![
-        0.0,
-        0.0,
-        0.0,
-        FRAC_PI_2,
-        FRAC_PI_2,
-        PI,
-        PI,
-        3.0 * FRAC_PI_2,
-        3.0 * FRAC_PI_2,
-        TAU,
-        TAU,
-        TAU,
-    ];
-    Ok(NurbsCurve2d::from_cartesian_weights(2, knots, &pts, &wts)?)
 }
 
 fn intersect_plane_plane_ssi(p1: &Surface, p2: &Surface) -> Result<Vec<SsiBranch>, BrepError> {

@@ -4811,4 +4811,166 @@ mod tests {
         assert!(!hi.faces.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn boolean_revolved_hub_backplate_subtract_keyed_bore() -> Result<(), BrepError> {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        use crate::continuity::{ContinuityConfig, measure_surface_continuity};
+        use crate::generators::{
+            ExtrudeConfig, Profile2d, ProfileLoop2d, ProfileSegment2d, RevolveConfig,
+            extrude_profile, revolve_profile,
+        };
+        use crate::history::OriginFeature;
+
+        let r_od = 70.0_f64;
+        let r_hub = 24.0_f64;
+        let t_plate = 10.0_f64;
+        let h_total = 30.0_f64;
+
+        let hub_loop = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [0.0, 0.0],
+                end: [r_od, 0.0],
+            },
+            ProfileSegment2d::Line {
+                start: [r_od, 0.0],
+                end: [r_od, t_plate],
+            },
+            ProfileSegment2d::Line {
+                start: [r_od, t_plate],
+                end: [r_hub, t_plate],
+            },
+            ProfileSegment2d::Line {
+                start: [r_hub, t_plate],
+                end: [r_hub, h_total],
+            },
+            ProfileSegment2d::Line {
+                start: [r_hub, h_total],
+                end: [0.0, h_total],
+            },
+            ProfileSegment2d::Line {
+                start: [0.0, h_total],
+                end: [0.0, 0.0],
+            },
+        ])?;
+        let hub_prof = Profile2d::new(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            hub_loop,
+            Vec::new(),
+        )?;
+        let mut hub_model = BrepModel::new();
+        let (hub_solid, _) = revolve_profile(
+            &mut hub_model,
+            &hub_prof,
+            RevolveConfig::new(
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                TAU,
+                OriginFeature::new(100, 0),
+            ),
+        )?;
+        let _ = hub_model.check_manifold_and_euler(hub_solid)?;
+
+        // Keyed bore: r = 12 mm, keyway 8 x 3.3 mm (2 circular arcs + 3 keyway lines).
+        let r_bore = 12.0_f64;
+        let kw_half_w = 4.0_f64;
+        let kw_depth = 3.3_f64;
+        let y_chord = (r_bore * r_bore - kw_half_w * kw_half_w).sqrt();
+        let y_top = r_bore + kw_depth;
+        let theta_r = y_chord.atan2(kw_half_w);
+        let theta_l = PI - theta_r;
+        let arc_sweep = FRAC_PI_2 + theta_r;
+
+        let bore_loop = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [kw_half_w, y_chord],
+                end: [kw_half_w, y_top],
+            },
+            ProfileSegment2d::Line {
+                start: [kw_half_w, y_top],
+                end: [-kw_half_w, y_top],
+            },
+            ProfileSegment2d::Line {
+                start: [-kw_half_w, y_top],
+                end: [-kw_half_w, y_chord],
+            },
+            ProfileSegment2d::Arc {
+                center: [0.0, 0.0],
+                radius: r_bore,
+                start_angle: theta_l,
+                sweep: arc_sweep,
+            },
+            ProfileSegment2d::Arc {
+                center: [0.0, 0.0],
+                radius: r_bore,
+                start_angle: -FRAC_PI_2,
+                sweep: arc_sweep,
+            },
+        ])?;
+        let bore_prof = Profile2d::new(
+            [0.0, 0.0, -5.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            bore_loop,
+            Vec::new(),
+        )?;
+        let mut bore_model = BrepModel::new();
+        let (bore_solid, _) = extrude_profile(
+            &mut bore_model,
+            &bore_prof,
+            ExtrudeConfig::new(40.0, false, OriginFeature::new(101, 0)),
+        )?;
+        let _ = bore_model.check_manifold_and_euler(bore_solid)?;
+
+        let (out_model, _) = boolean_solids(
+            &hub_model,
+            hub_solid,
+            &bore_model,
+            bore_solid,
+            BooleanOp::Difference,
+        )?;
+        assert_eq!(out_model.solids.len(), 1);
+        let out_solid = first_solid(&out_model)?;
+        let rep = out_model.check_manifold_and_euler(out_solid)?;
+        assert_eq!(rep.genus, 1);
+        assert_eq!(rep.euler_characteristic, 0);
+        assert_eq!(rep.inner_loops, 3);
+
+        let shell_id = out_model
+            .solids
+            .get(out_solid)
+            .ok_or_else(|| BrepError::InvalidEntityId("missing output solid".to_string()))?
+            .outer_shell;
+        let shell_faces = &out_model
+            .shells
+            .get(shell_id)
+            .ok_or_else(|| BrepError::InvalidEntityId("missing output shell".to_string()))?
+            .faces;
+        let cont_cfg = ContinuityConfig::default();
+        let cont = measure_surface_continuity(&out_model, shell_faces, &cont_cfg)?;
+        assert_eq!(cont.open_edge_count, 0);
+
+        let v_hub_plate = PI * r_od * r_od * t_plate + PI * r_hub * r_hub * (h_total - t_plate);
+        let alpha = 2.0 * (kw_half_w / r_bore).asin();
+        let a_bore = PI * r_bore * r_bore - 0.5 * r_bore * r_bore * alpha + 2.0 * kw_half_w * y_top
+            - kw_half_w * y_chord;
+        let expected_vol = v_hub_plate - a_bore * h_total;
+        let rel_err = (rep.volume - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 1e-6,
+            "volume rel_err={rel_err:.3e} (got {}, expected {expected_vol})",
+            rep.volume
+        );
+        let mp = out_model.mass_properties(out_solid, 1.0)?;
+        let mp_rel_err = (mp.volume - expected_vol).abs() / expected_vol;
+        assert!(
+            mp_rel_err < 1e-6,
+            "mass_properties volume rel_err={mp_rel_err:.3e} (got {}, expected {expected_vol})",
+            mp.volume
+        );
+        Ok(())
+    }
 }

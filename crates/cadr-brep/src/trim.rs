@@ -337,8 +337,12 @@ fn curves_approx_sync(
         }
     }
     let sync_tol = crate::ssi::RESIDUAL_TOL;
-    for k in 0..=4 {
-        let t = t_range.0 + (t_range.1 - t_range.0) * ((k as f64) / 4.0);
+    for k in 0..=12 {
+        let t = if k == 12 {
+            t_range.1
+        } else {
+            t_range.0 + (t_range.1 - t_range.0) * ((k as f64) / 12.0)
+        };
         let Ok(uv) = pc.eval(t) else {
             return Ok(false);
         };
@@ -701,37 +705,57 @@ fn reverse_curve2d_to_range(
             })
         }
         Curve2d::Circle { .. } | Curve2d::Nurbs(_) => {
-            let sub_opt = match pc {
-                Curve2d::Circle { center, radius } if t0 >= 0.0 && t1 <= TAU => {
-                    let nc = crate::ssi::rational_conic_2d_circle(
-                        *center,
-                        [1.0, 0.0],
-                        [0.0, 1.0],
-                        *radius,
-                    )?;
-                    Some(subsegment_nurbs2(&nc, t0, t1)?)
-                }
-                Curve2d::Nurbs(nc2) => Some(subsegment_nurbs2(nc2, t0, t1)?),
-                _ => None,
-            };
-            if let Some(sub) = sub_opt {
+            if let Curve2d::Nurbs(nc2) = pc {
+                let sub = subsegment_nurbs2(nc2, t0, t1)?;
                 let rev = sub.reverse();
                 let (d0, d1) = rev.domain();
                 if u0 >= d0 && u1 <= d1 && (d0 - u0).abs() <= 1e-12 && (d1 - u1).abs() <= 1e-12 {
                     return Ok(Curve2d::Nurbs(rev));
                 }
             }
-            let n = 129usize;
-            let mut pts = Vec::with_capacity(n);
-            let mut ts = Vec::with_capacity(n);
-            for k in 0..n {
-                let frac = (k as f64) / ((n - 1) as f64);
-                let t = t1 - frac * (t1 - t0);
-                let u = u0 + frac * (u1 - u0);
-                pts.push(pc.eval(t)?);
-                ts.push(u);
+            let u_span = u1 - u0;
+            if !u_span.is_finite() || u_span <= 0.0 {
+                return Err(BrepError::DegenerateTopology(format!(
+                    "invalid target_range {target_range:?} in reverse_curve2d_to_range"
+                )));
             }
-            Ok(Curve2d::Nurbs(interpolate_2d_with_params(&pts, &ts, 3)?))
+            let mut n = 65usize;
+            for attempt in 0..3 {
+                let mut pts = Vec::with_capacity(n);
+                let mut ts = Vec::with_capacity(n);
+                for k in 0..n {
+                    let frac = (k as f64) / ((n - 1) as f64);
+                    let (t, u) = if k == 0 {
+                        (t1, u0)
+                    } else if k + 1 == n {
+                        (t0, u1)
+                    } else {
+                        (t1 - frac * (t1 - t0), u0 + frac * u_span)
+                    };
+                    pts.push(pc.eval(t)?);
+                    ts.push(u);
+                }
+                let nc2 = interpolate_2d_with_params(&pts, &ts, 3)?;
+                if attempt == 2 {
+                    return Ok(Curve2d::Nurbs(nc2));
+                }
+                let mut max_err = 0.0_f64;
+                for w in ts.windows(2) {
+                    let um = 0.5 * (w[0] + w[1]);
+                    let frac = (um - u0) / u_span;
+                    let tm = t1 - frac * (t1 - t0);
+                    let p_fit = nc2.eval(um)?;
+                    let p_ref = pc.eval(tm)?;
+                    max_err = max_err.max((p_fit[0] - p_ref[0]).hypot(p_fit[1] - p_ref[1]));
+                }
+                if max_err <= 1e-9 {
+                    return Ok(Curve2d::Nurbs(nc2));
+                }
+                n = n * 2 - 1;
+            }
+            Err(BrepError::Nurbs(
+                "failed to reverse 2D pcurve within tolerance".to_string(),
+            ))
         }
     }
 }
@@ -1164,10 +1188,13 @@ fn build_synchronized_pcurve_anchored(
     if matches!(surface, Surface::Plane { .. })
         && let Some(pc) = crate::ssi::plane_pcurve_conic(surface, curve)?
     {
-        let tm = 0.5 * (t0 + t1);
-        let q1 = 0.5 * (t0 + tm);
-        let q3 = 0.5 * (tm + t1);
-        let check_ts = [t0, q1, tm, q3, t1];
+        let check_ts: [f64; 13] = std::array::from_fn(|k| {
+            if k == 12 {
+                t1
+            } else {
+                t0 + (t1 - t0) * ((k as f64) / 12.0)
+            }
+        });
         let exact_cand = match pc {
             Curve2d::Line { .. } | Curve2d::Circle { .. } => {
                 (max_pcurve_3d_err(surface, curve, &pc, &check_ts)? <= 1e-10).then_some(pc)
@@ -3688,6 +3715,108 @@ mod tests {
             }],
         )?;
         assert_eq!(regions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn planar_circle_pcurve_sync_and_reversed_circle() -> Result<(), BrepError> {
+        use std::f64::consts::FRAC_PI_4;
+
+        use cadr_nurbs::NurbsCurve2d;
+
+        use crate::surface::{
+            Curve2d, PlaneCylinderIntersection, Surface, intersect_plane_cylinder,
+        };
+
+        let plane = Surface::plane_with_u([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let cyl = Surface::cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, 12.0)?;
+        let PlaneCylinderIntersection::Circle(c_cut) = intersect_plane_cylinder(&plane, &cyl)?
+        else {
+            return Err(BrepError::BooleanError(
+                "expected circle intersection".to_string(),
+            ));
+        };
+        assert!(matches!(
+            crate::ssi::plane_pcurve_conic(&plane, &c_cut)?,
+            Some(Curve2d::Circle { radius, .. }) if (radius - 12.0).abs() < 1e-12
+        ));
+
+        let c_rot = Curve::circle(
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            Some([0.0, 1.0, 0.0]),
+            12.0,
+        )?;
+        assert!(crate::ssi::plane_pcurve_conic(&plane, &c_rot)?.is_none());
+        let pc_rot = build_synchronized_pcurve(&plane, &c_rot, (0.0, TAU), None)?;
+        for k in 0..=48 {
+            let t = TAU * ((k as f64) / 48.0);
+            let uv = pc_rot.eval(t)?;
+            let err = norm3(sub3(plane.try_eval(uv[0], uv[1])?, c_rot.eval(t)));
+            assert!(err < 1e-7, "rotated circle pcurve sync err {err} at t={t}");
+        }
+
+        let ell = Curve::ellipse([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 12.0, 7.0)?;
+        assert!(crate::ssi::plane_pcurve_conic(&plane, &ell)?.is_none());
+        let pc_ell = build_synchronized_pcurve(&plane, &ell, (0.0, TAU), None)?;
+        for k in 0..=48 {
+            let t = TAU * ((k as f64) / 48.0);
+            let uv = pc_ell.eval(t)?;
+            let err = norm3(sub3(plane.try_eval(uv[0], uv[1])?, ell.eval(t)));
+            assert!(err < 1e-7, "ellipse pcurve sync err {err} at t={t}");
+        }
+
+        // Degree-2 rational Bezier circle matches (cos t, sin t) at k * PI/4, must be rejected.
+        let r = 12.0_f64;
+        let wm = FRAC_PI_4.cos();
+        let pts = [
+            [r, 0.0],
+            [r, r],
+            [0.0, r],
+            [-r, r],
+            [-r, 0.0],
+            [-r, -r],
+            [0.0, -r],
+            [r, -r],
+            [r, 0.0],
+        ];
+        let wts = [1.0, wm, 1.0, wm, 1.0, wm, 1.0, wm, 1.0];
+        let knots = vec![
+            0.0,
+            0.0,
+            0.0,
+            FRAC_PI_2,
+            FRAC_PI_2,
+            PI,
+            PI,
+            3.0 * FRAC_PI_2,
+            3.0 * FRAC_PI_2,
+            TAU,
+            TAU,
+            TAU,
+        ];
+        let rat_pc = Curve2d::Nurbs(NurbsCurve2d::from_cartesian_weights(2, knots, &pts, &wts)?);
+        assert!(!super::curves_approx_sync(
+            &plane,
+            &c_cut,
+            &rat_pc,
+            (0.0, TAU)
+        )?);
+
+        let (rev_c3, rev_pc, (rt0, rt1)) = super::reverse_curve_pair(
+            &c_cut,
+            &Curve2d::Circle {
+                center: [0.0, 0.0],
+                radius: r,
+            },
+            (0.0, TAU),
+        )?;
+        for k in 0..=48 {
+            let t = rt0 + (rt1 - rt0) * ((k as f64) / 48.0);
+            let uv = rev_pc.eval(t)?;
+            let err = norm3(sub3(plane.try_eval(uv[0], uv[1])?, rev_c3.eval(t)));
+            assert!(err < 1e-7, "reversed circle pcurve sync err {err} at t={t}");
+        }
         Ok(())
     }
 }

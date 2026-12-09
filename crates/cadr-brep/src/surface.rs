@@ -2004,6 +2004,7 @@ pub fn intersect_plane_cylinder(
         Surface::Plane {
             origin: p0,
             normal: n,
+            u_axis,
             ..
         },
         Surface::Cylinder {
@@ -2048,7 +2049,10 @@ pub fn intersect_plane_cylinder(
     let sin_sq = (1.0 - cos_theta * cos_theta).max(0.0);
     if sin_sq <= TOL_DEGEN * TOL_DEGEN {
         return Ok(PlaneCylinderIntersection::Circle(Curve::circle(
-            center, unit_n, None, *radius,
+            center,
+            unit_n,
+            Some(*u_axis),
+            *radius,
         )?));
     }
 

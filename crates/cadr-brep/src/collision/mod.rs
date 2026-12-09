@@ -1,5 +1,6 @@
-//! Exact closest-point and distance kernels, overlap tests, and GJK/EPA queries for triangles,
-//! segments, boxes, and convex shapes.
+//! Exact closest-point and distance kernels, overlap tests, GJK/EPA queries, and mesh
+//! containment (ray parity and generalized winding number) for triangles, segments, boxes, and
+//! convex shapes.
 
 mod closest;
 mod convex;
@@ -11,6 +12,7 @@ mod gjk_reference;
 mod gjk_tests;
 mod sat;
 mod tri_tri;
+mod winding;
 
 pub(crate) use closest::closest_on_triangle_raw;
 pub use closest::{
@@ -26,3 +28,5 @@ pub use tri_tri::{
     triangle_triangle_intersection,
 };
 pub(crate) use tri_tri::{MIN_CLOSED_MESH_TRIANGLES, RAY_HIT_MIN_T, count_surface_crossings};
+pub use winding::{WINDING_ON_VERTEX, WINDING_VERTEX_TOL, point_inside_by_winding, winding_number};
+pub(crate) use winding::{is_inside_winding, winding_of_triangles};

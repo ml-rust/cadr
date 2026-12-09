@@ -5,6 +5,7 @@
 
 use crate::collision::{
     MIN_CLOSED_MESH_TRIANGLES, RAY_HIT_MIN_T, closest_on_triangle_raw, count_surface_crossings,
+    is_inside_winding, winding_of_triangles,
 };
 use crate::surface::{cross3, dot3, norm_sq3, sub3};
 
@@ -486,6 +487,30 @@ impl TriangleBvh {
             .filter(|&t| t > RAY_HIT_MIN_T)
             .collect();
         count_surface_crossings(&mut ts) % 2 == 1
+    }
+
+    /// Generalized winding number of `point` over the triangles held by this BVH.
+    ///
+    /// Same value (up to floating-point summation order, since the BVH reorders triangles) and
+    /// on-surface conventions as [`crate::collision::winding_number`], including [`crate::collision::WINDING_ON_VERTEX`] when `point` is on a vertex. It is an
+    /// exact sum over every triangle, so the cost is `O(n)`: the hierarchy does not prune it.
+    /// Triangles that [`Self::from_mesh`] dropped for invalid indices do not contribute.
+    #[must_use]
+    pub fn winding_number(&self, point: [f64; 3]) -> f64 {
+        winding_of_triangles(
+            point,
+            self.prims.iter().map(|prim| [prim.v0, prim.v1, prim.v2]),
+        )
+    }
+
+    /// Tests whether `point` lies inside by winding number (`|w| > 0.5`), tolerating grazing
+    /// rays and small cracks.
+    ///
+    /// Same semantics as [`crate::collision::point_inside_by_winding`]; cost is `O(n)`, see
+    /// [`Self::winding_number`].
+    #[must_use]
+    pub fn point_inside_by_winding(&self, point: [f64; 3]) -> bool {
+        is_inside_winding(self.winding_number(point))
     }
 
     fn ray_core(

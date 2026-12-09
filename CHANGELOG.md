@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `collision`: exact closest-point and distance queries plus separating-axis overlap tests for oriented boxes, triangle-box and triangle-triangle pairs, and ray-parity containment in closed meshes under `cadr::brep::collision`. Call these for proximity, clearance, and clash checks on meshes.
+- `collision`: exact closest-point and distance queries, separating-axis overlap tests, GJK distance and EPA penetration depth for convex shapes (user shapes plug in through a support-function trait), and ray-parity containment in closed meshes under `cadr::brep::collision`. Call these for proximity, clearance, and clash checks on meshes and solids.
 
 ## [0.6.4] - 2026-12-09
 

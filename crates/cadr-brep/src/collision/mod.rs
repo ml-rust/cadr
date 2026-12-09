@@ -1,6 +1,14 @@
-//! Exact closest-point and distance kernels and overlap tests for triangles, segments, and boxes.
+//! Exact closest-point and distance kernels, overlap tests, and GJK/EPA queries for triangles,
+//! segments, boxes, and convex shapes.
 
 mod closest;
+mod convex;
+mod epa;
+mod gjk;
+#[cfg(test)]
+mod gjk_reference;
+#[cfg(test)]
+mod gjk_tests;
 mod sat;
 mod tri_tri;
 
@@ -9,6 +17,9 @@ pub use closest::{
     ClosestOnTriangle, SegmentClosest, TriangleDistance, closest_point_on_triangle,
     closest_points_segment_segment, triangle_triangle_distance,
 };
+pub use convex::{ConvexShape, Cylinder, Triangle};
+pub use epa::{Penetration, epa_penetration};
+pub use gjk::{GjkResult, Simplex, gjk_distance};
 pub use sat::{Obb, ObbOverlap, SatOverlap, obb_obb_overlap, triangle_obb_overlap};
 pub use tri_tri::{
     DEFAULT_RAY_DIR, TriTriContact, closed_mesh_containment_depth, point_inside_closed_mesh,

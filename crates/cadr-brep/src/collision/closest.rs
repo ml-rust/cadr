@@ -6,6 +6,8 @@ use crate::surface::{add3, cross3, dot3, norm_sq3, scale3, sub3};
 const DEGENERATE_SEGMENT_SQ: f64 = 1e-18;
 /// Squared distance below which an edge/plane crossing counts as lying on the triangle.
 const CROSSING_ON_TRIANGLE_SQ: f64 = 1e-24;
+/// Magnitude of the barycentric denominator at or below which a triangle counts as degenerate.
+const DEGENERATE_TRIANGLE_DENOM: f64 = 1e-30;
 
 /// Closest point on a triangle to a query point.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +55,10 @@ pub fn closest_point_on_triangle(p: [f64; 3], tri: &[[f64; 3]; 3]) -> ClosestOnT
     ClosestOnTriangle { point, barycentric }
 }
 
+/// Closest point on triangle `(a, b, c)` to `p`, as `(point, [u, v])`.
+///
+/// `u` and `v` are the barycentric weights of `b` and `c`, so
+/// `point = (1 - u - v) * a + u * b + v * c`. Degenerate triangles return finite results.
 #[inline]
 pub(crate) fn closest_on_triangle_raw(
     p: [f64; 3],
@@ -107,7 +113,7 @@ pub(crate) fn closest_on_triangle_raw(
     }
 
     let denom_sum = va + vb + vc;
-    if denom_sum.abs() <= 1e-30 {
+    if denom_sum.abs() <= DEGENERATE_TRIANGLE_DENOM {
         return (a, [0.0, 0.0]);
     }
     let inv = 1.0 / denom_sum;

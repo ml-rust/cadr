@@ -156,9 +156,11 @@ pub struct ObbOverlap {
 pub struct SatOverlap {
     /// Minimum penetration depth over all candidate axes (`>= 0.0`).
     pub depth: f64,
-    /// Unit axis of minimum penetration in world coordinates.
+    /// Unit axis of minimum penetration in world coordinates. Its sign is not oriented toward
+    /// either shape.
     pub axis: [f64; 3],
-    /// Representative contact point in world coordinates.
+    /// Midpoint, in world coordinates, between the triangle centroid clamped into the box and
+    /// that point's closest point on the triangle.
     pub point: [f64; 3],
 }
 

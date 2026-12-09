@@ -155,10 +155,18 @@ fn compute_interval_3d(
     let sgn = if line_dir[axis] >= 0.0 { 1.0 } else { -1.0 };
     let pts = [(tri[0], d[0]), (tri[1], d[1]), (tri[2], d[2])];
 
-    let mut cut_pts: Vec<(f64, [f64; 3])> = Vec::with_capacity(3);
+    // At most three cut points exist: vertices on the plane plus strict sign-change edges.
+    let mut cut_pts = [(0.0, [0.0; 3]); 3];
+    let mut cut_len = 0_usize;
+    let mut push_cut = |item: (f64, [f64; 3])| {
+        if let Some(slot) = cut_pts.get_mut(cut_len) {
+            *slot = item;
+            cut_len += 1;
+        }
+    };
     for &(p, dist) in &pts {
         if dist == 0.0 {
-            cut_pts.push((p[axis] * sgn, p));
+            push_cut((p[axis] * sgn, p));
         }
     }
     for (i, j) in [(0, 1), (1, 2), (2, 0)] {
@@ -167,15 +175,13 @@ fn compute_interval_3d(
         if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
             let alpha = da / (da - db);
             let p = add3(pa, scale3(sub3(pb, pa), alpha));
-            cut_pts.push((p[axis] * sgn, p));
+            push_cut((p[axis] * sgn, p));
         }
     }
-    if cut_pts.is_empty() {
-        return None;
-    }
-    let mut lo = cut_pts[0];
-    let mut hi = cut_pts[0];
-    for item in cut_pts.into_iter().skip(1) {
+    let first = *cut_pts.first().filter(|_| cut_len > 0)?;
+    let mut lo = first;
+    let mut hi = first;
+    for &item in cut_pts.iter().take(cut_len).skip(1) {
         if item.0 < lo.0 {
             lo = item;
         }
@@ -198,7 +204,7 @@ fn coplanar_tri_tri_intersect(
     let p1 = t1.map(|p| [p[ax_u], p[ax_v]]);
     let p2 = t2.map(|p| [p[ax_u], p[ax_v]]);
 
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(24);
     for (idx, &q) in p1.iter().enumerate() {
         if point_in_tri_2d(q, p2) {
             hits.push(t1[idx]);
@@ -223,13 +229,11 @@ fn coplanar_tri_tri_intersect(
         }
     }
 
-    if hits.is_empty() {
-        return None;
-    }
+    let first = *hits.first()?;
     let avg = average_points(&hits);
     // Estimate coplanar overlap depth from spread of intersection points.
-    let mut min_p = hits[0];
-    let mut max_p = hits[0];
+    let mut min_p = first;
+    let mut max_p = first;
     for p in &hits {
         for k in 0..3 {
             min_p[k] = min_p[k].min(p[k]);

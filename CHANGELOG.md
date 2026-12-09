@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `collision`: exact closest-point and distance queries between triangles, segments, and bounding boxes under `cadr::brep::collision`. Call these for proximity and clearance checks on meshes.
+- `collision`: exact closest-point and distance queries plus separating-axis overlap tests for oriented boxes, triangle-box and triangle-triangle pairs, and ray-parity containment in closed meshes under `cadr::brep::collision`. Call these for proximity, clearance, and clash checks on meshes.
 
 ## [0.6.4] - 2026-12-09
 

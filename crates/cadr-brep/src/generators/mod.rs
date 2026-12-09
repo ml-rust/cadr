@@ -3,6 +3,7 @@
 mod extrude;
 mod hole;
 mod profile;
+mod profile_boolean;
 mod revolve;
 
 pub use extrude::{ExtrudeConfig, extrude_profile};
@@ -11,4 +12,5 @@ pub use hole::{
     HoleKind, HoleSpec, hole_feature,
 };
 pub use profile::{Profile2d, ProfileLoop2d, ProfileSegment2d};
+pub use profile_boolean::{boolean_profile_loops_2d, boolean_profiles_2d};
 pub use revolve::{RevolveConfig, revolve_profile};

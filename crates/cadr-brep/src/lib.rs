@@ -35,7 +35,7 @@ pub use fillet::{RadiusLaw, chamfer_edges, fillet_edges, fillet_edges_variable};
 pub use generators::{
     ExtrudeConfig, HOLE_BOTTOM_ROLE, HOLE_CBORE_WALL_ROLE, HOLE_SEAT_ROLE, HOLE_TIP_ROLE,
     HOLE_WALL_ROLE, HoleKind, HoleSpec, Profile2d, ProfileLoop2d, ProfileSegment2d, RevolveConfig,
-    extrude_profile, hole_feature, revolve_profile,
+    boolean_profile_loops_2d, boolean_profiles_2d, extrude_profile, hole_feature, revolve_profile,
 };
 pub use history::{
     DisambiguationStage, EdgeEvolution, EdgeQuery, EdgeSignature, EntityKind, EvolutionHistory,

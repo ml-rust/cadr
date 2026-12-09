@@ -3,6 +3,32 @@
 use crate::entity::{Circle2Id, EntityId, Line2Id, Plane3Id, Point2Id, Point3Id, PointRef2};
 use crate::error::ConstraintError;
 
+/// Planar 2D orientation guard preventing a triangle or polygon loop from flipping
+/// chirality or collapsing below a minimum signed area during Levenberg-Marquardt steps.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChiralityGuard2 {
+    /// Guards signed double-area `(b - a) x (c - a)` against sign flip or collapse below
+    /// `min_double_area`.
+    Triangle {
+        /// First triangle vertex.
+        a: PointRef2,
+        /// Second triangle vertex.
+        b: PointRef2,
+        /// Third triangle vertex.
+        c: PointRef2,
+        /// Minimum allowed magnitude of `2 * signed_area` (`>= 0.0`).
+        min_double_area: f64,
+    },
+    /// Guards Shoelace signed area of a closed 2D polygon loop against sign flip or collapse
+    /// below `min_area`.
+    PolygonLoop {
+        /// Ordered closed loop vertices (at least 3).
+        vertices: Vec<PointRef2>,
+        /// Minimum allowed magnitude of polygon signed area (`>= 0.0`).
+        min_area: f64,
+    },
+}
+
 /// Geometric constraint applied to 2D or 3D entities in a constraint system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Constraint {
@@ -396,15 +422,8 @@ pub(crate) fn validate_constraint_ids_and_params(
     has_point3: impl Fn(Point3Id) -> bool,
     has_plane3: impl Fn(Plane3Id) -> bool,
 ) -> Result<(), ConstraintError> {
-    let check_pt_ref2 = |r: PointRef2| -> Result<(), ConstraintError> {
-        match r {
-            PointRef2::Point(id) => check_exists(has_point2(id), "Point2Id", id.index()),
-            PointRef2::LineStart(id) | PointRef2::LineEnd(id) => {
-                check_exists(has_line2(id), "Line2Id", id.index())
-            }
-            PointRef2::CircleCenter(id) => check_exists(has_circle2(id), "Circle2Id", id.index()),
-        }
-    };
+    let check_pt_ref2 =
+        |r: PointRef2| check_point_ref2_exists(r, &has_point2, &has_line2, &has_circle2);
 
     match *constraint {
         Constraint::Fixed(id) => match id {
@@ -494,6 +513,69 @@ fn check_exists(exists: bool, kind: &str, index: usize) -> Result<(), Constraint
         Err(ConstraintError::InvalidConstraint(format!(
             "unknown {kind}({index})"
         )))
+    }
+}
+
+#[inline]
+fn check_point_ref2_exists(
+    r: PointRef2,
+    has_point2: &impl Fn(Point2Id) -> bool,
+    has_line2: &impl Fn(Line2Id) -> bool,
+    has_circle2: &impl Fn(Circle2Id) -> bool,
+) -> Result<(), ConstraintError> {
+    match r {
+        PointRef2::Point(id) => check_exists(has_point2(id), "Point2Id", id.index()),
+        PointRef2::LineStart(id) | PointRef2::LineEnd(id) => {
+            check_exists(has_line2(id), "Line2Id", id.index())
+        }
+        PointRef2::CircleCenter(id) => check_exists(has_circle2(id), "Circle2Id", id.index()),
+    }
+}
+
+/// Validates chirality guard entity references, vertex counts, and minimum area thresholds.
+pub(crate) fn validate_chirality_guard2_ids_and_params(
+    guard: &ChiralityGuard2,
+    has_point2: impl Fn(Point2Id) -> bool,
+    has_line2: impl Fn(Line2Id) -> bool,
+    has_circle2: impl Fn(Circle2Id) -> bool,
+) -> Result<(), ConstraintError> {
+    let check_pt_ref2 =
+        |r: PointRef2| check_point_ref2_exists(r, &has_point2, &has_line2, &has_circle2);
+
+    match guard {
+        ChiralityGuard2::Triangle {
+            a,
+            b,
+            c,
+            min_double_area,
+        } => {
+            check_pt_ref2(*a)?;
+            check_pt_ref2(*b)?;
+            check_pt_ref2(*c)?;
+            if !min_double_area.is_finite() || *min_double_area < 0.0 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "chirality guard min_double_area must be finite and non-negative, got {min_double_area}"
+                )));
+            }
+            Ok(())
+        }
+        ChiralityGuard2::PolygonLoop { vertices, min_area } => {
+            if vertices.len() < 3 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "PolygonLoop chirality guard requires at least 3 vertices, got {}",
+                    vertices.len()
+                )));
+            }
+            if !min_area.is_finite() || *min_area < 0.0 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "chirality guard min_area must be finite and non-negative, got {min_area}"
+                )));
+            }
+            for &v in vertices {
+                check_pt_ref2(v)?;
+            }
+            Ok(())
+        }
     }
 }
 

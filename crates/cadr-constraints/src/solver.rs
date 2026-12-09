@@ -7,8 +7,9 @@ use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 use crate::constraint::{
-    CompiledEquation, Constraint, EquationKind, LineRefs2, ScalarRef,
-    choose_parallel_planes_drop_axis, validate_constraint_ids_and_params,
+    ChiralityGuard2, CompiledEquation, Constraint, EquationKind, LineRefs2, ScalarRef,
+    choose_parallel_planes_drop_axis, validate_chirality_guard2_ids_and_params,
+    validate_constraint_ids_and_params,
 };
 use crate::entity::{
     Circle2, Circle2Id, EntityId, Line2, Line2Id, Plane3, Plane3Id, Point2, Point2Id, Point3,
@@ -118,6 +119,7 @@ pub struct ConstraintSystem {
     points3: Vec<Point3>,
     planes3: Vec<Plane3>,
     constraints: Vec<ConstraintEntry>,
+    chirality_guards: Vec<ChiralityGuard2>,
 }
 
 impl ConstraintSystem {
@@ -186,6 +188,23 @@ impl ConstraintSystem {
             fixed_target,
         });
         Ok(())
+    }
+
+    /// Validates and registers a 2D chirality (signed-area orientation) guard in the system.
+    pub fn add_chirality_guard2(&mut self, guard: ChiralityGuard2) -> Result<(), ConstraintError> {
+        validate_chirality_guard2_ids_and_params(
+            &guard,
+            |id| id.index() < self.points2.len(),
+            |id| id.index() < self.lines2.len(),
+            |id| id.index() < self.circles2.len(),
+        )?;
+        self.chirality_guards.push(guard);
+        Ok(())
+    }
+
+    /// Removes all registered 2D chirality guards from the system.
+    pub fn clear_chirality_guards(&mut self) {
+        self.chirality_guards.clear();
     }
 
     /// Returns a reference to the 2D point identified by `id`.
@@ -302,6 +321,7 @@ impl ConstraintSystem {
                 vars: &mut layout.vars,
                 equations: &mut layout.equations,
                 is_radius_var: &layout.is_radius_var,
+                guards: &layout.guards,
                 options,
                 dtype,
             };
@@ -520,10 +540,16 @@ impl ConstraintSystem {
             compile_constraint_entry(entry, &refs, &vars, &mut equations)?;
         }
 
+        let mut guards = Vec::with_capacity(self.chirality_guards.len());
+        for guard in &self.chirality_guards {
+            guards.push(compile_chirality_guard2(guard, &refs, &vars)?);
+        }
+
         Ok(CompiledLayout {
             vars,
             is_radius_var,
             equations,
+            guards,
             pt2_spans,
             line2_spans,
             circle2_spans,
@@ -576,11 +602,164 @@ struct CompiledLayout {
     vars: Vec<f64>,
     is_radius_var: Vec<bool>,
     equations: Vec<CompiledEquation>,
+    guards: Vec<CompiledChiralityGuard2>,
     pt2_spans: Vec<Option<usize>>,
     line2_spans: Vec<Option<usize>>,
     circle2_spans: Vec<Option<usize>>,
     pt3_spans: Vec<Option<usize>>,
     plane3_spans: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledGuardKind2 {
+    Triangle {
+        a: [ScalarRef; 2],
+        b: [ScalarRef; 2],
+        c: [ScalarRef; 2],
+    },
+    PolygonLoop {
+        vertices: Vec<[ScalarRef; 2]>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledChiralityGuard2 {
+    kind: CompiledGuardKind2,
+    expected_sign: f64,
+    min_threshold: f64,
+    var_indices: Vec<usize>,
+}
+
+impl CompiledChiralityGuard2 {
+    fn eval(&self, vars: &[f64]) -> f64 {
+        match &self.kind {
+            CompiledGuardKind2::Triangle { a, b, c } => {
+                let ax = a[0].eval(vars);
+                let ay = a[1].eval(vars);
+                let bx = b[0].eval(vars);
+                let by = b[1].eval(vars);
+                let cx = c[0].eval(vars);
+                let cy = c[1].eval(vars);
+                (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            }
+            CompiledGuardKind2::PolygonLoop { vertices } => {
+                let Some(first) = vertices.first() else {
+                    return 0.0;
+                };
+                let p0x = first[0].eval(vars);
+                let p0y = first[1].eval(vars);
+                let n = vertices.len();
+                let mut double_area = 0.0_f64;
+                for (i, cur) in vertices.iter().enumerate() {
+                    let next = &vertices[(i + 1) % n];
+                    let ux = cur[0].eval(vars) - p0x;
+                    let uy = cur[1].eval(vars) - p0y;
+                    let vx = next[0].eval(vars) - p0x;
+                    let vy = next[1].eval(vars) - p0y;
+                    double_area += ux * vy - uy * vx;
+                }
+                0.5 * double_area
+            }
+        }
+    }
+
+    #[inline]
+    fn is_active_on(&self, active_mask: &[bool]) -> bool {
+        self.var_indices
+            .iter()
+            .any(|&v| active_mask.get(v).copied().unwrap_or(false))
+    }
+
+    #[inline]
+    fn is_satisfied(&self, vars: &[f64]) -> bool {
+        let signed = self.expected_sign * self.eval(vars);
+        signed.is_finite() && signed > 0.0 && signed >= self.min_threshold
+    }
+}
+
+fn compile_chirality_guard2(
+    guard: &ChiralityGuard2,
+    refs: &RefResolver<'_>,
+    vars: &[f64],
+) -> Result<CompiledChiralityGuard2, ConstraintError> {
+    let mut var_indices = Vec::new();
+    let push_pt_vars = |pt: [ScalarRef; 2], out: &mut Vec<usize>| {
+        for s in pt {
+            if let ScalarRef::Var(idx) = s {
+                out.push(idx);
+            }
+        }
+    };
+
+    let (kind, min_threshold) = match guard {
+        ChiralityGuard2::Triangle {
+            a,
+            b,
+            c,
+            min_double_area,
+        } => {
+            if !min_double_area.is_finite() || *min_double_area < 0.0 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "chirality guard min_double_area must be finite and non-negative, got {min_double_area}"
+                )));
+            }
+            let ra = refs.pt_ref2(*a)?;
+            let rb = refs.pt_ref2(*b)?;
+            let rc = refs.pt_ref2(*c)?;
+            push_pt_vars(ra, &mut var_indices);
+            push_pt_vars(rb, &mut var_indices);
+            push_pt_vars(rc, &mut var_indices);
+            (
+                CompiledGuardKind2::Triangle {
+                    a: ra,
+                    b: rb,
+                    c: rc,
+                },
+                *min_double_area,
+            )
+        }
+        ChiralityGuard2::PolygonLoop { vertices, min_area } => {
+            if vertices.len() < 3 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "PolygonLoop chirality guard requires at least 3 vertices, got {}",
+                    vertices.len()
+                )));
+            }
+            if !min_area.is_finite() || *min_area < 0.0 {
+                return Err(ConstraintError::InvalidConstraint(format!(
+                    "chirality guard min_area must be finite and non-negative, got {min_area}"
+                )));
+            }
+            let mut rverts = Vec::with_capacity(vertices.len());
+            for &v in vertices {
+                let rv = refs.pt_ref2(v)?;
+                push_pt_vars(rv, &mut var_indices);
+                rverts.push(rv);
+            }
+            (
+                CompiledGuardKind2::PolygonLoop { vertices: rverts },
+                *min_area,
+            )
+        }
+    };
+
+    var_indices.sort_unstable();
+    var_indices.dedup();
+
+    let mut compiled = CompiledChiralityGuard2 {
+        kind,
+        expected_sign: 1.0,
+        min_threshold,
+        var_indices,
+    };
+    let init_val = compiled.eval(vars);
+    if !init_val.is_finite() || init_val.abs() < min_threshold || init_val.abs() <= 1e-15 {
+        return Err(ConstraintError::InvalidConstraint(format!(
+            "degenerate initial chirality guard orientation ({init_val:.3e}, min_threshold = {min_threshold:.3e})"
+        )));
+    }
+    compiled.expected_sign = if init_val > 0.0 { 1.0 } else { -1.0 };
+    Ok(compiled)
 }
 
 struct RefResolver<'a> {
@@ -870,6 +1049,7 @@ struct SolverState<'a> {
     vars: &'a mut [f64],
     equations: &'a mut [CompiledEquation],
     is_radius_var: &'a [bool],
+    guards: &'a [CompiledChiralityGuard2],
     options: &'a SolveOptions,
     dtype: DType,
 }
@@ -895,6 +1075,12 @@ where
     for &v in block.vars_map {
         active_mask[v] = true;
     }
+    let active_guards: Vec<usize> = state
+        .guards
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| g.is_active_on(&active_mask).then_some(idx))
+        .collect();
 
     let mut scratch = BlockEvalScratch::new(m_sub, n_sub, total_vars, block.vars_map);
     let mut vars_trial = vec![0.0_f64; total_vars];
@@ -959,18 +1145,31 @@ where
             break;
         }
 
-        vars_trial.copy_from_slice(state.vars);
-        let mut violates_radius = false;
-        for (&global_col, &d) in block.vars_map.iter().zip(&delta) {
-            let next_val = vars_trial[global_col] + d;
-            if !next_val.is_finite() || (state.is_radius_var[global_col] && next_val <= 0.0) {
-                violates_radius = true;
+        let mut alpha = 1.0_f64;
+        let mut step_accepted_guards = false;
+        for _ in 0..16 {
+            vars_trial.copy_from_slice(state.vars);
+            let mut valid_trial = true;
+            for (&global_col, &d) in block.vars_map.iter().zip(&delta) {
+                let next_val = vars_trial[global_col] + alpha * d;
+                if !next_val.is_finite() || (state.is_radius_var[global_col] && next_val <= 0.0) {
+                    valid_trial = false;
+                    break;
+                }
+                vars_trial[global_col] = next_val;
+            }
+            if valid_trial
+                && active_guards
+                    .iter()
+                    .all(|&gi| state.guards[gi].is_satisfied(&vars_trial))
+            {
+                step_accepted_guards = true;
                 break;
             }
-            vars_trial[global_col] = next_val;
+            alpha *= 0.5;
         }
 
-        if violates_radius {
+        if !step_accepted_guards {
             lambda *= nu;
             nu *= 2.0;
             if lambda > MAX_DAMPING {
@@ -983,10 +1182,11 @@ where
         let r_trial_norm = l2_norm(&r_trial);
         let actual_red = 0.5 * (r_norm * r_norm - r_trial_norm * r_trial_norm);
         let pred_red = 0.5
+            * alpha
             * delta
                 .iter()
                 .zip(&jtr_host)
-                .map(|(&d, &g)| d * (lambda * d - g))
+                .map(|(&d, &g)| d * (alpha * lambda * d - (2.0 - alpha) * g))
                 .sum::<f64>();
 
         let rho = if !r_trial_norm.is_finite() {
@@ -1001,9 +1201,11 @@ where
 
         if rho > 0.0 {
             state.vars.copy_from_slice(&vars_trial);
-            let t = 2.0 * rho - 1.0;
-            let factor = (1.0 - t * t * t).max(1.0 / 3.0);
-            lambda = (lambda * factor).max(MIN_DAMPING);
+            if alpha == 1.0 {
+                let t = 2.0 * rho - 1.0;
+                let factor = (1.0 - t * t * t).max(1.0 / 3.0);
+                lambda = (lambda * factor).max(MIN_DAMPING);
+            }
             nu = 2.0;
         } else {
             lambda *= nu;
@@ -1272,7 +1474,7 @@ mod tests {
     use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
     use super::{ConstraintStatus, ConstraintSystem, SolveOptions};
-    use crate::constraint::Constraint;
+    use crate::constraint::{ChiralityGuard2, Constraint};
     use crate::entity::{Circle2, Line2, Plane3, Point2, Point3, PointRef2};
     use crate::error::ConstraintError;
 
@@ -1884,6 +2086,265 @@ mod tests {
         assert!(matches!(
             err,
             Err(ConstraintError::UnsupportedDType(DType::I32))
+        ));
+        Ok(())
+    }
+
+    fn triangle_double_area(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    }
+
+    fn polygon_signed_area(pts: &[[f64; 2]]) -> f64 {
+        let Some(&p0) = pts.first() else {
+            return 0.0;
+        };
+        let n = pts.len();
+        let mut double_area = 0.0_f64;
+        for (i, &cur) in pts.iter().enumerate() {
+            let next = pts[(i + 1) % n];
+            double_area +=
+                (cur[0] - p0[0]) * (next[1] - p0[1]) - (cur[1] - p0[1]) * (next[0] - p0[0]);
+        }
+        0.5 * double_area
+    }
+
+    #[test]
+    fn chirality_guard_triangle_prevents_quadrant_flip_under_aggressive_drag()
+    -> Result<(), ConstraintError> {
+        let client = cpu_client();
+        let opts = SolveOptions::default();
+
+        let build_dragged_triangle =
+            || -> Result<(ConstraintSystem, [crate::entity::Point2Id; 3]), ConstraintError> {
+                let mut sys = ConstraintSystem::new();
+                let p0 = sys.add_point2(Point2 {
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                })?;
+                let p1 = sys.add_point2(Point2 {
+                    x: 10.0,
+                    y: 0.0,
+                    fixed: true,
+                })?;
+                let p2 = sys.add_point2(Point2 {
+                    x: 5.0,
+                    y: 3.0,
+                    fixed: false,
+                })?;
+                let drag_target = sys.add_point2(Point2 {
+                    x: 3.6,
+                    y: -6.0,
+                    fixed: true,
+                })?;
+                sys.add_constraint(Constraint::Distance(p0.into(), p2.into(), 6.0))?;
+                sys.add_constraint(Constraint::Distance(p1.into(), p2.into(), 8.0))?;
+                sys.add_constraint(Constraint::Distance(p2.into(), drag_target.into(), 0.0))?;
+                Ok((sys, [p0, p1, p2]))
+            };
+
+        // Without guard, aggressive target drag across baseline flips p2 into the negative branch.
+        let (mut unguarded, [_, _, p2_u]) = build_dragged_triangle()?;
+        let _ = unguarded.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        assert!(unguarded.point2(p2_u)?.y < 0.0);
+
+        // With Triangle chirality guard, p2 stays strictly on its initial CCW orientation branch.
+        let (mut guarded, [p0, p1, p2]) = build_dragged_triangle()?;
+        guarded.add_chirality_guard2(ChiralityGuard2::Triangle {
+            a: p0.into(),
+            b: p1.into(),
+            c: p2.into(),
+            min_double_area: 4.0,
+        })?;
+        let _ = guarded.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        let solved_p2 = guarded.point2(p2)?;
+        let da = triangle_double_area([0.0, 0.0], [10.0, 0.0], [solved_p2.x, solved_p2.y]);
+        assert!(solved_p2.y > 0.0);
+        assert!(da >= 4.0 - 1e-12);
+
+        // Clearing guards restores unguarded behavior.
+        guarded.clear_chirality_guards();
+        let _ = guarded.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        assert!(guarded.point2(p2)?.y < 0.0);
+
+        // Well-constrained near-baseline triangle converges cleanly to the positive branch.
+        let mut well = ConstraintSystem::new();
+        let a = well.add_point2(Point2 {
+            x: 0.0,
+            y: 0.0,
+            fixed: true,
+        })?;
+        let b = well.add_point2(Point2 {
+            x: 10.0,
+            y: 0.0,
+            fixed: true,
+        })?;
+        let c = well.add_point2(Point2 {
+            x: 3.6,
+            y: 0.2,
+            fixed: false,
+        })?;
+        well.add_constraint(Constraint::Distance(a.into(), c.into(), 6.0))?;
+        well.add_constraint(Constraint::Distance(b.into(), c.into(), 8.0))?;
+        well.add_chirality_guard2(ChiralityGuard2::Triangle {
+            a: a.into(),
+            b: b.into(),
+            c: c.into(),
+            min_double_area: 1.0,
+        })?;
+        let res = well.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        assert_eq!(res.status, ConstraintStatus::WellConstrained);
+        assert!(res.residual_norm < 1e-10);
+        let sc = well.point2(c)?;
+        assert!((sc.x - 3.6).abs() < 1e-9);
+        assert!((sc.y - 4.8).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn chirality_guard_polygon_loop_prevents_quadrilateral_inversion() -> Result<(), ConstraintError>
+    {
+        let client = cpu_client();
+        let opts = SolveOptions::default();
+
+        let build_dragged_quad =
+            || -> Result<(ConstraintSystem, [crate::entity::Point2Id; 4]), ConstraintError> {
+                let mut sys = ConstraintSystem::new();
+                let p0 = sys.add_point2(Point2 {
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                })?;
+                let p1 = sys.add_point2(Point2 {
+                    x: 10.0,
+                    y: 0.0,
+                    fixed: true,
+                })?;
+                let p2 = sys.add_point2(Point2 {
+                    x: 8.0,
+                    y: 5.0,
+                    fixed: false,
+                })?;
+                let p3 = sys.add_point2(Point2 {
+                    x: 2.0,
+                    y: 5.0,
+                    fixed: false,
+                })?;
+                let drag2 = sys.add_point2(Point2 {
+                    x: 8.0,
+                    y: -7.0,
+                    fixed: true,
+                })?;
+                let drag3 = sys.add_point2(Point2 {
+                    x: 2.0,
+                    y: -7.0,
+                    fixed: true,
+                })?;
+                sys.add_constraint(Constraint::Distance(p1.into(), p2.into(), 6.0))?;
+                sys.add_constraint(Constraint::Distance(p2.into(), p3.into(), 8.0))?;
+                sys.add_constraint(Constraint::Distance(p3.into(), p0.into(), 6.0))?;
+                sys.add_constraint(Constraint::Distance(p2.into(), drag2.into(), 0.0))?;
+                sys.add_constraint(Constraint::Distance(p3.into(), drag3.into(), 0.0))?;
+                Ok((sys, [p0, p1, p2, p3]))
+            };
+
+        let quad_area = |sys: &ConstraintSystem,
+                         ids: [crate::entity::Point2Id; 4]|
+         -> Result<f64, ConstraintError> {
+            let mut pts = Vec::with_capacity(4);
+            for id in ids {
+                let p = sys.point2(id)?;
+                pts.push([p.x, p.y]);
+            }
+            Ok(polygon_signed_area(&pts))
+        };
+
+        let (mut unguarded, ids_u) = build_dragged_quad()?;
+        let _ = unguarded.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        assert!(quad_area(&unguarded, ids_u)? < 0.0);
+
+        let (mut guarded, ids) = build_dragged_quad()?;
+        guarded.add_chirality_guard2(ChiralityGuard2::PolygonLoop {
+            vertices: ids.iter().map(|&id| id.into()).collect(),
+            min_area: 4.0,
+        })?;
+        let _ = guarded.solve::<CpuRuntime>(&client, DType::F64, &opts)?;
+        assert!(quad_area(&guarded, ids)? >= 4.0 - 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn chirality_guard_rejects_degenerate_initial_state_and_bad_inputs()
+    -> Result<(), ConstraintError> {
+        let client = cpu_client();
+        let opts = SolveOptions::default();
+
+        let mut sys = ConstraintSystem::new();
+        let a = sys.add_point2(Point2 {
+            x: 0.0,
+            y: 0.0,
+            fixed: true,
+        })?;
+        let b = sys.add_point2(Point2 {
+            x: 5.0,
+            y: 0.0,
+            fixed: true,
+        })?;
+        let c = sys.add_point2(Point2 {
+            x: 10.0,
+            y: 0.0,
+            fixed: false,
+        })?;
+
+        // Invalid guard registration checks.
+        assert!(matches!(
+            sys.add_chirality_guard2(ChiralityGuard2::Triangle {
+                a: crate::entity::Point2Id(99).into(),
+                b: b.into(),
+                c: c.into(),
+                min_double_area: 1e-3,
+            }),
+            Err(ConstraintError::InvalidConstraint(_))
+        ));
+        assert!(matches!(
+            sys.add_chirality_guard2(ChiralityGuard2::Triangle {
+                a: a.into(),
+                b: b.into(),
+                c: c.into(),
+                min_double_area: -1.0,
+            }),
+            Err(ConstraintError::InvalidConstraint(_))
+        ));
+        assert!(matches!(
+            sys.add_chirality_guard2(ChiralityGuard2::PolygonLoop {
+                vertices: vec![a.into(), b.into()],
+                min_area: 1.0,
+            }),
+            Err(ConstraintError::InvalidConstraint(_))
+        ));
+
+        // Collinear initial triangle must fail compile/solve with InvalidConstraint.
+        sys.add_chirality_guard2(ChiralityGuard2::Triangle {
+            a: a.into(),
+            b: b.into(),
+            c: c.into(),
+            min_double_area: 1e-3,
+        })?;
+        assert!(matches!(
+            sys.solve::<CpuRuntime>(&client, DType::F64, &opts),
+            Err(ConstraintError::InvalidConstraint(_))
+        ));
+
+        sys.clear_chirality_guards();
+        sys.add_chirality_guard2(ChiralityGuard2::Triangle {
+            a: a.into(),
+            b: b.into(),
+            c: c.into(),
+            min_double_area: 0.0,
+        })?;
+        assert!(matches!(
+            sys.solve::<CpuRuntime>(&client, DType::F64, &opts),
+            Err(ConstraintError::InvalidConstraint(_))
         ));
         Ok(())
     }

@@ -24,8 +24,9 @@ use crate::surface::{
 use crate::topology::BrepModel;
 use crate::trim::{
     RawUvSeg, TrimCurveInput, TrimmedEdgeSegment, averaged_knots_over_params,
-    build_synchronized_pcurve, extract_face_uv_segments, reverse_curve_pair, reverse_trimmed_loop,
-    solve_dense_linear, split_face_in_uv, split_uv_loops_internal, subsegment_curve3d, wrap_near,
+    build_synchronized_pcurve, extract_face_uv_segments, nurbs_closed_axes, reverse_curve_pair,
+    reverse_trimmed_loop, solve_dense_linear, split_face_in_uv, split_uv_loops_internal,
+    subsegment_curve3d, wrap_near,
 };
 
 #[derive(Debug, Clone)]
@@ -4242,6 +4243,30 @@ fn clamp_surface_uv(surf: &Surface, u: f64, v: f64) -> (f64, f64) {
     }
 }
 
+fn wrap_or_clamp_surface_uv(surf: &Surface, u: f64, v: f64) -> (f64, f64) {
+    if let Surface::Nurbs(ns) = surf {
+        let (u0, u1) = ns.domain_u();
+        let (v0, v1) = ns.domain_v();
+        if u >= u0 && u <= u1 && v >= v0 && v <= v1 {
+            return (u, v);
+        }
+        let closed = nurbs_closed_axes(ns);
+        let uc = if closed.closed_u && (u < u0 || u > u1) && u1 > u0 {
+            u0 + (u - u0).rem_euclid(u1 - u0)
+        } else {
+            u.clamp(u0, u1)
+        };
+        let vc = if closed.closed_v && (v < v0 || v > v1) && v1 > v0 {
+            v0 + (v - v0).rem_euclid(v1 - v0)
+        } else {
+            v.clamp(v0, v1)
+        };
+        (uc, vc)
+    } else {
+        (u, v)
+    }
+}
+
 fn offset_surface_point(
     surf: &Surface,
     sign: f64,
@@ -4353,8 +4378,8 @@ fn solve_rolling_ball_station(
                 .sqrt();
         if res_norm < 1e-12 {
             let c_pt = scale3(add3(o1, o2), 0.5);
-            let (u1c, v1c) = clamp_surface_uv(s1, x[0], x[1]);
-            let (u2c, v2c) = clamp_surface_uv(s2, x[2], x[3]);
+            let (u1c, v1c) = wrap_or_clamp_surface_uv(s1, x[0], x[1]);
+            let (u2c, v2c) = wrap_or_clamp_surface_uv(s2, x[2], x[3]);
             let q1 = s1.try_eval(u1c, v1c)?;
             let q2 = s2.try_eval(u2c, v2c)?;
             return Ok(([u1c, v1c, u2c, v2c], c_pt, q1, q2));
@@ -4385,8 +4410,8 @@ fn solve_rolling_ball_station(
                 x[2] + alpha * delta[2],
                 x[3] + alpha * delta[3],
             ];
-            let (u1c, v1c) = clamp_surface_uv(s1, cand[0], cand[1]);
-            let (u2c, v2c) = clamp_surface_uv(s2, cand[2], cand[3]);
+            let (u1c, v1c) = wrap_or_clamp_surface_uv(s1, cand[0], cand[1]);
+            let (u2c, v2c) = wrap_or_clamp_surface_uv(s2, cand[2], cand[3]);
             let cand_c = [u1c, v1c, u2c, v2c];
             if let Ok((fc, _, _)) = eval_res(cand_c) {
                 let cn = (fc[0] * fc[0] + fc[1] * fc[1] + fc[2] * fc[2] + fc[3] * fc[3]).sqrt();
@@ -4413,8 +4438,8 @@ fn solve_rolling_ball_station(
         )));
     }
     let c_pt = scale3(add3(o1, o2), 0.5);
-    let (u1c, v1c) = clamp_surface_uv(s1, x[0], x[1]);
-    let (u2c, v2c) = clamp_surface_uv(s2, x[2], x[3]);
+    let (u1c, v1c) = wrap_or_clamp_surface_uv(s1, x[0], x[1]);
+    let (u2c, v2c) = wrap_or_clamp_surface_uv(s2, x[2], x[3]);
     let q1 = s1.try_eval(u1c, v1c)?;
     let q2 = s2.try_eval(u2c, v2c)?;
     Ok(([u1c, v1c, u2c, v2c], c_pt, q1, q2))
@@ -4447,7 +4472,23 @@ fn compute_variable_fillet_data(
         }
     }
 
-    let n_u = 33usize;
+    let t_mid_edge = 0.5 * (edge.t_range.0 + edge.t_range.1);
+    let raw_t_mid = edge.curve.tangent(t_mid_edge)?;
+    let f1_sense = dot3(raw_t_mid, tg.dir1_mid) >= 0.0;
+    let seam_raw_t = if is_closed {
+        let t_a = edge.curve.tangent(tau0)?;
+        let t_b = edge.curve.tangent(tau1)?;
+        let t_sum = add3(t_a, t_b);
+        if norm3(t_sum) > 1e-12 {
+            normalize3(t_sum, "var seam tangent")?
+        } else {
+            t_a
+        }
+    } else {
+        [0.0; 3]
+    };
+
+    let n_u = if is_closed { 129usize } else { 33usize };
     let solve_station =
         |k: usize| -> Result<(f64, NurbsCurve, RollingBallStation, [f64; 4]), BrepError> {
             let s = if k + 1 == n_u {
@@ -4458,18 +4499,18 @@ fn compute_variable_fillet_data(
             let tau = tau0 + s * (tau1 - tau0);
             let r_k = law.evaluate(s)?;
             let p_e = edge.curve.try_eval(tau)?;
-            let raw_t = edge.curve.tangent(tau)?;
+            let raw_t = if is_closed && k == 0 {
+                seam_raw_t
+            } else {
+                edge.curve.tangent(tau)?
+            };
             let t_e = if tau1 >= tau0 { raw_t } else { neg3(raw_t) };
 
             let (u1_0, v1_0) = s1.uv_project(p_e)?;
             let (u2_0, v2_0) = s2.uv_project(p_e)?;
             let n1 = f1.face_normal_at(u1_0, v1_0);
             let n2 = f2.face_normal_at(u2_0, v2_0);
-            let dir1 = if dot3(t_e, tg.dir1_mid) >= 0.0 {
-                t_e
-            } else {
-                neg3(t_e)
-            };
+            let dir1 = if f1_sense { raw_t } else { neg3(raw_t) };
             let m1 = normalize3(cross3(n1, dir1), "var init m1")?;
             let m2 = normalize3(cross3(dir1, n2), "var init m2")?;
             let cos_phi = dot3(n1, n2).clamp(-0.999, 0.999);
@@ -4501,19 +4542,20 @@ fn compute_variable_fillet_data(
             ))
         };
 
+    let solve_count = if is_closed { n_u - 1 } else { n_u };
     type StationOutcome = Result<(f64, NurbsCurve, RollingBallStation, [f64; 4]), BrepError>;
     let station_map: BTreeMap<usize, StationOutcome> = {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
-            (0..n_u)
+            (0..solve_count)
                 .into_par_iter()
                 .map(|k| (k, solve_station(k)))
                 .collect()
         }
         #[cfg(not(feature = "rayon"))]
         {
-            (0..n_u).map(|k| (k, solve_station(k))).collect()
+            (0..solve_count).map(|k| (k, solve_station(k))).collect()
         }
     };
 
@@ -4566,6 +4608,26 @@ fn compute_variable_fillet_data(
         stations.push(station);
     }
 
+    if is_closed {
+        let Some(arc_0) = arcs.first().cloned() else {
+            return Err(BrepError::DegenerateTopology(
+                "missing station 0 arc for closed variable fillet".to_string(),
+            ));
+        };
+        let Some(st_0) = stations.first().cloned() else {
+            return Err(BrepError::DegenerateTopology(
+                "missing station 0 data for closed variable fillet".to_string(),
+            ));
+        };
+        arcs.push(arc_0);
+        u_params.push(1.0);
+        stations.push(RollingBallStation {
+            s: 1.0,
+            center: st_0.center,
+            radius: st_0.radius,
+        });
+    }
+
     let deg_u = 3usize;
     let nv = arcs[0].num_control_points();
     let deg_v = arcs[0].degree();
@@ -4587,6 +4649,12 @@ fn compute_variable_fillet_data(
         let mut mat_copy = basis_mat.clone();
         let mut rhs: Vec<[f64; 4]> = arcs.iter().map(|a| a.control_points()[col]).collect();
         solve_dense_linear(&mut mat_copy, &mut rhs)?;
+        if is_closed {
+            let first_cp = rhs.first().copied();
+            if let (Some(first), Some(last)) = (first_cp, rhs.last_mut()) {
+                *last = first;
+            }
+        }
         cols.push(rhs);
     }
     let mut ctrl_pts = Vec::with_capacity(n_u * nv);
@@ -4655,13 +4723,25 @@ fn emit_variable_fillet(
     let r1_nc = active_ns.isocurve_v(0.0)?;
     let r2_nc = active_ns.isocurve_v(1.0)?;
     let cap0_nc = active_ns.isocurve_u(u0)?;
-    let cap1_nc = active_ns.isocurve_u(u1)?;
     let c0_r = cap0_nc.domain();
-    let c1_r = cap1_nc.domain();
     let r1_c = Curve::Nurbs(r1_nc);
     let r2_c = Curve::Nurbs(r2_nc);
     let cap0 = Curve::Nurbs(cap0_nc);
-    let cap1 = Curve::Nurbs(cap1_nc);
+    let p_00 = active_ns.eval(u0, 0.0)?;
+    let p_01 = active_ns.eval(u0, 1.0)?;
+    let is_full_closed = vd.is_closed && s_lo <= 1e-12 && s_hi >= 1.0 - 1e-12;
+    let (p_10, p_11, cap1, c1_r) = if is_full_closed {
+        (p_00, p_01, cap0.clone(), c0_r)
+    } else {
+        let cap1_nc = active_ns.isocurve_u(u1)?;
+        let c1_r = cap1_nc.domain();
+        (
+            active_ns.eval(u1, 0.0)?,
+            active_ns.eval(u1, 1.0)?,
+            Curve::Nurbs(cap1_nc),
+            c1_r,
+        )
+    };
 
     trims_per_face
         .entry(tg.f1)
@@ -4679,11 +4759,6 @@ fn emit_variable_fillet(
             t_range: (u0, u1),
             pcurve_hint: None,
         });
-
-    let p_00 = active_ns.eval(u0, 0.0)?;
-    let p_10 = active_ns.eval(u1, 0.0)?;
-    let p_11 = active_ns.eval(u1, 1.0)?;
-    let p_01 = active_ns.eval(u0, 1.0)?;
 
     if !vd.is_closed {
         for (vid, has_setback, cap_c, cap_r, q1_end, q2_end) in [
@@ -6155,6 +6230,126 @@ mod tests {
             (max_radius_mm - 10.0).abs() < 1e-3,
             "expected max_radius_mm = 10.0, got {max_radius_mm}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn fillet_closed_u_nurbs_blade_loft_concave_root_watertight() -> Result<(), BrepError> {
+        use std::f64::consts::TAU;
+
+        use cadr_nurbs::NurbsCurve;
+
+        use crate::sweep::{EndCondition, NurbsLoftSpec, loft_nurbs_solid};
+
+        let make_blade_section =
+            |z: f64, rx: f64, ry: f64, twist_rad: f64| -> Result<NurbsCurve, BrepError> {
+                let (st, ct) = twist_rad.sin_cos();
+                let base = NurbsCurve::circle_arc(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    1.0,
+                    0.0,
+                    TAU,
+                )?;
+                let ctrl: Vec<[f64; 4]> = base
+                    .control_points()
+                    .iter()
+                    .map(|&[wx, wy, _wz, w]| {
+                        let x = wx * rx;
+                        let y = wy * ry;
+                        let xr = x * ct - y * st;
+                        let yr = x * st + y * ct;
+                        [xr, yr, w * z, w]
+                    })
+                    .collect();
+                Ok(NurbsCurve::new(base.degree(), base.knots().to_vec(), ctrl)?)
+            };
+
+        for twist_rad in [0.0_f64, 0.12_f64] {
+            let mut plate_m = BrepModel::new();
+            let plate_s = plate_m.make_box([-6.0, -6.0, 0.0], [12.0, 12.0, 2.0])?;
+
+            let sec0 = make_blade_section(1.0, 2.4, 1.2, 0.0)?;
+            let sec1 = make_blade_section(6.0, 1.5, 0.75, twist_rad)?;
+            let mut boss_m = BrepModel::new();
+            let (boss_s, _) = loft_nurbs_solid(
+                &mut boss_m,
+                &NurbsLoftSpec {
+                    sections: vec![sec0, sec1],
+                    start_condition: EndCondition::Free,
+                    end_condition: EndCondition::Free,
+                    guides: Vec::new(),
+                },
+            )?;
+
+            let (mut union_m, _) =
+                boolean_solids(&plate_m, plate_s, &boss_m, boss_s, BooleanOp::Union)?;
+            assert_eq!(union_m.solids.len(), 1);
+            let Some((union_s, _)) = union_m.solids.iter().next() else {
+                return Err(BrepError::BooleanError(
+                    "missing blade union solid".to_string(),
+                ));
+            };
+            let v_union = union_m.check_manifold_and_euler(union_s)?.volume;
+
+            let mut root_edges = Vec::new();
+            for (eid, e) in union_m.edges.iter() {
+                let pm = e.curve.try_eval(0.5 * (e.t_range.0 + e.t_range.1))?;
+                if e.start == e.end
+                    && (pm[2] - 2.0).abs() < 1e-5
+                    && pm[0].abs() < 5.0
+                    && pm[1].abs() < 5.0
+                {
+                    root_edges.push(eid);
+                }
+            }
+            assert_eq!(root_edges.len(), 1);
+
+            let (fil_s, hist) = fillet_edges(&mut union_m, union_s, &root_edges, 0.35)
+                .map_err(|err| BrepError::BooleanError(format!("twist_rad={twist_rad}: {err}")))?;
+            let rep = union_m.check_manifold_and_euler(fil_s)?;
+            assert_eq!(rep.shells, 1);
+            assert_eq!(rep.euler_characteristic, 2);
+            assert_eq!(rep.genus, 0);
+            assert!(rep.volume > v_union);
+
+            let sh_id = union_m
+                .solids
+                .get(fil_s)
+                .ok_or_else(|| BrepError::InvalidEntityId("missing filleted solid".to_string()))?
+                .outer_shell;
+            let sh_faces = &union_m
+                .shells
+                .get(sh_id)
+                .ok_or_else(|| BrepError::InvalidEntityId("missing filleted shell".to_string()))?
+                .faces;
+            for &fid in sh_faces {
+                let f = union_m
+                    .faces
+                    .get(fid)
+                    .ok_or_else(|| BrepError::InvalidEntityId("missing face".to_string()))?;
+                for lid in std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()) {
+                    for ce_id in union_m.loop_coedges(lid)? {
+                        let ce = union_m.coedges.get(ce_id).ok_or_else(|| {
+                            BrepError::InvalidEntityId("missing coedge".to_string())
+                        })?;
+                        assert_eq!(union_m.edge_coedges(ce.edge)?.len(), 2);
+                    }
+                }
+            }
+
+            let gen_faces: Vec<_> = hist
+                .faces
+                .iter()
+                .filter(|fe| fe.kind == crate::history::EvolutionKind::Generated)
+                .flat_map(|fe| fe.results.iter().copied())
+                .collect();
+            assert_eq!(gen_faces.len(), 1);
+            let max_g1 = verify_g1_for_setback_or_variable(&union_m, fil_s, &gen_faces, 1e-4)?;
+            assert!(max_g1 < 1e-4);
+        }
 
         Ok(())
     }

@@ -229,6 +229,46 @@ const QUERY_RAYS: [([f64; 3], [f64; 3]); 5] = [
 ];
 
 #[test]
+fn aabb_query_into_reuses_buffer_and_matches_aabb_query() -> Result<(), BrepError> {
+    let (torus_model, torus) = make_torus(3.0, 1.0)?;
+    let (sphere_model, sphere) = make_sphere(2.0)?;
+    let queries = [
+        BvhAabb {
+            min: [1.5, -1.0, -1.0],
+            max: [4.5, 1.0, 1.0],
+        },
+        BvhAabb {
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+        },
+        BvhAabb {
+            min: [-10.0, -10.0, -10.0],
+            max: [10.0, 10.0, 10.0],
+        },
+        BvhAabb {
+            min: [50.0, 50.0, 50.0],
+            max: [51.0, 51.0, 51.0],
+        },
+        BvhAabb {
+            min: [-3.5, -0.2, -1.2],
+            max: [-2.0, 0.2, 1.2],
+        },
+    ];
+
+    let mut buf = vec![usize::MAX; 7];
+    for (model, solid) in [(&torus_model, torus), (&sphere_model, sphere)] {
+        let mesh = tessellate_solid(model, solid, TessellationLod::Fine)?;
+        let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+        for q in &queries {
+            bvh.aabb_query_into(q, &mut buf);
+            assert_eq!(buf, bvh.aabb_query(q));
+            assert!(buf.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn closest_point_cutoff_matches_brute_force() -> Result<(), BrepError> {
     for (positions, triangles) in mesh_fixtures()? {
         let bvh = TriangleBvh::from_mesh(&positions, &triangles);

@@ -714,11 +714,24 @@ impl TriangleBvh {
     }
 
     /// Returns the sorted original indices of all triangles whose AABBs overlap `query`.
+    ///
+    /// Allocates a new `Vec` per call; use [`Self::aabb_query_into`] to reuse a buffer.
     #[must_use]
     pub fn aabb_query(&self, query: &BvhAabb) -> Vec<usize> {
         let mut out = Vec::new();
+        self.aabb_query_into(query, &mut out);
+        out
+    }
+
+    /// Writes the ascending original indices of all triangles whose AABBs overlap `query`
+    /// into `out`.
+    ///
+    /// `out` is cleared first and its capacity is reused, so repeated queries with one buffer
+    /// avoid per-call allocation. The result equals [`Self::aabb_query`].
+    pub fn aabb_query_into(&self, query: &BvhAabb, out: &mut Vec<usize>) {
+        out.clear();
         if self.nodes.is_empty() || !self.nodes[0].aabb.overlaps(query) {
-            return out;
+            return;
         }
 
         let mut stack = TraversalStack::new(0);
@@ -748,7 +761,6 @@ impl TriangleBvh {
         }
 
         out.sort_unstable();
-        out
     }
 }
 

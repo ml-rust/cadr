@@ -138,10 +138,9 @@ fn triangle_distance_matches_triangle_triangle_distance() {
 
 fn z_cylinder() -> Cylinder {
     Cylinder {
-        center: [0.0; 3],
-        axis: [0.0, 0.0, 1.0],
+        p0: [0.0, 0.0, -1.0],
+        p1: [0.0, 0.0, 1.0],
         radius: 1.0,
-        half_height: 1.0,
     }
 }
 
@@ -187,10 +186,9 @@ fn degenerate_shapes_do_not_panic() {
     let zero_tri = Triangle([[0.5; 3]; 3]);
     let line_tri = Triangle([[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
     let flat_cyl = Cylinder {
-        center: [0.5; 3],
-        axis: [0.0, 0.0, 1.0],
+        p0: [0.5; 3],
+        p1: [0.5; 3],
         radius: 0.0,
-        half_height: 0.0,
     };
     let shapes: [&dyn ConvexShape; 7] = [
         &point,

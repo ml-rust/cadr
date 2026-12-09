@@ -24,17 +24,46 @@ pub trait ConvexShape {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Triangle(pub [[f64; 3]; 3]);
 
-/// A finite solid circular cylinder given by its center, unit axis, radius, and half-height.
+/// Axis length at or below which a cylinder is treated as degenerate (axis `+Z`, zero length).
+const CYL_AXIS_MIN_LEN: f64 = 1e-12;
+
+/// A finite solid circular cylinder given by its two cap centres and radius.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cylinder {
-    /// Center of the cylinder (midpoint of the two cap centers).
-    pub center: [f64; 3],
-    /// Unit axis direction.
-    pub axis: [f64; 3],
+    /// Centre of the first cap (axis start).
+    pub p0: [f64; 3],
+    /// Centre of the second cap (axis end).
+    pub p1: [f64; 3],
     /// Radius (`>= 0.0`).
     pub radius: f64,
-    /// Half of the length along the axis (`>= 0.0`).
-    pub half_height: f64,
+}
+
+impl Cylinder {
+    /// Returns the unit axis from `p0` to `p1` and the axis length.
+    ///
+    /// A non-finite or near-zero length yields axis `[0, 0, 1]` and length `0.0`.
+    #[must_use]
+    pub fn axis_and_length(&self) -> ([f64; 3], f64) {
+        let d0 = self.p1[0] - self.p0[0];
+        let d1 = self.p1[1] - self.p0[1];
+        let d2 = self.p1[2] - self.p0[2];
+        let len = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+        if !len.is_finite() || len <= CYL_AXIS_MIN_LEN {
+            ([0.0, 0.0, 1.0], 0.0)
+        } else {
+            ([d0 / len, d1 / len, d2 / len], len)
+        }
+    }
+
+    /// Returns the midpoint of the two cap centres.
+    #[must_use]
+    pub fn midpoint(&self) -> [f64; 3] {
+        [
+            0.5 * (self.p0[0] + self.p1[0]),
+            0.5 * (self.p0[1] + self.p1[1]),
+            0.5 * (self.p0[2] + self.p1[2]),
+        ]
+    }
 }
 
 impl ConvexShape for Obb {
@@ -98,14 +127,10 @@ impl ConvexShape for BvhAabb {
 
 impl ConvexShape for Cylinder {
     fn support(&self, dir: [f64; 3]) -> [f64; 3] {
-        let offset = scale3(self.axis, self.half_height);
-        let d_dot_u = dot3(dir, self.axis);
-        let axial = if d_dot_u >= 0.0 {
-            add3(self.center, offset)
-        } else {
-            sub3(self.center, offset)
-        };
-        let perp = sub3(dir, scale3(self.axis, d_dot_u));
+        let (axis, _) = self.axis_and_length();
+        let d_dot_u = dot3(dir, axis);
+        let axial = if d_dot_u >= 0.0 { self.p1 } else { self.p0 };
+        let perp = sub3(dir, scale3(axis, d_dot_u));
         let plen = norm3(perp);
         if plen > CYL_PERP_MIN_LEN {
             add3(axial, scale3(perp, self.radius / plen))
@@ -115,6 +140,6 @@ impl ConvexShape for Cylinder {
     }
 
     fn center(&self) -> [f64; 3] {
-        self.center
+        self.midpoint()
     }
 }

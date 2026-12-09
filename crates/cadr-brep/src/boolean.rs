@@ -3531,6 +3531,15 @@ fn split_indexed_loop_t_junctions(
         let (t0, t1) = seg.t_range;
         let span = t1 - t0;
         let is_periodic = matches!(seg.curve3d, Curve::Circle { .. } | Curve::Ellipse { .. });
+        let seg_tol = if matches!(seg.curve3d, Curve::Nurbs(_)) {
+            let p0 = seg.curve3d.try_eval(t0)?;
+            let pm = seg.curve3d.try_eval(0.5 * (t0 + t1))?;
+            let p1 = seg.curve3d.try_eval(t1)?;
+            let arc_est = norm3(sub3(pm, p0)) + norm3(sub3(p1, pm));
+            tol.max((5e-5_f64).min(0.1 * arc_est))
+        } else {
+            tol
+        };
 
         let mut split_pts: Vec<(f64, VertexId)> = Vec::new();
         for &(vid, pt) in verts {
@@ -3548,7 +3557,10 @@ fn split_indexed_loop_t_junctions(
                     t_proj -= TAU;
                 }
             }
-            if norm3(sub3(pt, q)) <= tol && t_proj > t0 + 1e-5 * span && t_proj < t1 - 1e-5 * span {
+            if norm3(sub3(pt, q)) <= seg_tol
+                && t_proj > t0 + 1e-7 * span
+                && t_proj < t1 - 1e-7 * span
+            {
                 split_pts.push((t_proj, vid));
             }
         }

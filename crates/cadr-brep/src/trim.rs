@@ -134,7 +134,14 @@ pub(crate) fn split_uv_loops_internal(
 
     // Map every 3D trimming curve into continuous unwrapped (u, v) segments inside the domain.
     for tc in trim_curves {
-        let pieces = split_at_surface_singularities(surface, &tc.curve3d, tc.t_range)?;
+        let sing_pieces = split_at_surface_singularities(surface, &tc.curve3d, tc.t_range)?;
+        let mut pieces = Vec::with_capacity(sing_pieces.len());
+        for (sing_c3, sing_range) in sing_pieces {
+            if sing_range.1 - sing_range.0 <= 1e-12 {
+                continue;
+            }
+            pieces.extend(split_at_closed_nurbs_seams(surface, &sing_c3, sing_range)?);
+        }
         for (sub_c3, sub_range) in pieces {
             if sub_range.1 - sub_range.0 <= 1e-12 {
                 continue;
@@ -204,16 +211,16 @@ pub(crate) fn surface_periodicity(surface: &Surface) -> (bool, bool) {
 }
 
 #[derive(Clone, Copy)]
-struct NurbsClosedAxes {
-    closed_u: bool,
-    closed_v: bool,
-    u_dom: (f64, f64),
-    v_dom: (f64, f64),
+pub(crate) struct NurbsClosedAxes {
+    pub(crate) closed_u: bool,
+    pub(crate) closed_v: bool,
+    pub(crate) u_dom: (f64, f64),
+    pub(crate) v_dom: (f64, f64),
 }
 
 impl NurbsClosedAxes {
     #[inline]
-    fn axes(self) -> [(usize, bool, (f64, f64)); 2] {
+    pub(crate) fn axes(self) -> [(usize, bool, (f64, f64)); 2] {
         [
             (0, self.closed_u, self.u_dom),
             (1, self.closed_v, self.v_dom),
@@ -221,7 +228,7 @@ impl NurbsClosedAxes {
     }
 }
 
-fn nurbs_closed_axes(ns: &NurbsSurface) -> NurbsClosedAxes {
+pub(crate) fn nurbs_closed_axes(ns: &NurbsSurface) -> NurbsClosedAxes {
     let (u0, u1) = ns.domain_u();
     let (v0, v1) = ns.domain_v();
     let u_span = u1 - u0;
@@ -245,6 +252,16 @@ fn nurbs_closed_axes(ns: &NurbsSurface) -> NurbsClosedAxes {
 #[inline]
 fn snap_nurbs_seam(val: f64, neighbor: f64, d0: f64, d1: f64, span: f64) -> f64 {
     let tol = 1e-5 * span;
+    let mid = 0.5 * (d0 + d1);
+    // Clamp across-seam projection jumps (e.g. 0.996 -> +2.1e-5) onto the matching seam side.
+    if (val - neighbor).abs() > 0.5 * span {
+        if (val - d0).abs() < 0.1 * span && neighbor >= mid {
+            return d1;
+        }
+        if (val - d1).abs() < 0.1 * span && neighbor <= mid {
+            return d0;
+        }
+    }
     if (val - d0).abs() <= tol && (d1 - neighbor).abs() < (val - neighbor).abs() {
         d1
     } else if (val - d1).abs() <= tol && (d0 - neighbor).abs() < (val - neighbor).abs() {
@@ -807,21 +824,153 @@ fn split_at_surface_singularities(
         prev_rho = rho;
     }
 
-    if split_ts.is_empty() {
+    split_curve_at_params(curve, t_range, split_ts, 1e-9)
+}
+
+fn split_at_closed_nurbs_seams(
+    surface: &Surface,
+    curve: &Curve,
+    t_range: (f64, f64),
+) -> Result<SplitCurvePieces, BrepError> {
+    let Surface::Nurbs(ns) = surface else {
+        return Ok(vec![(curve.clone(), t_range)]);
+    };
+    let closed_axes = nurbs_closed_axes(ns);
+    if !closed_axes.closed_u && !closed_axes.closed_v {
         return Ok(vec![(curve.clone(), t_range)]);
     }
 
+    let (t0, t1) = t_range;
+    let t_span = t1 - t0;
+    let n_probe = 65usize;
+    let mut ts = Vec::with_capacity(n_probe);
+    let mut uvs = Vec::with_capacity(n_probe);
+    for k in 0..n_probe {
+        let frac = (k as f64) / ((n_probe - 1) as f64);
+        let t = if k + 1 == n_probe {
+            t1
+        } else {
+            t0 + frac * t_span
+        };
+        let p3 = curve.try_eval(t)?;
+        let (u, v) = surface.uv_project(p3)?;
+        ts.push(t);
+        uvs.push([u, v]);
+    }
+
+    let end_guard = 2e-7 * t_span;
+    let mut split_ts = Vec::new();
+    for (ax, closed, (d0, d1)) in closed_axes.axes() {
+        if !closed {
+            continue;
+        }
+        let span = d1 - d0;
+        let mid = 0.5 * (d0 + d1);
+        let noise_tol = 1e-9 * span;
+        let iso = if ax == 0 {
+            ns.isocurve_u(d0)?
+        } else {
+            ns.isocurve_v(d0)?
+        };
+        let eval_seam_dist = |t: f64| -> Result<f64, BrepError> {
+            let p = curve.try_eval(t)?;
+            let (_, _, dist) = iso.project_point(p, 1e-12)?;
+            Ok(dist)
+        };
+        for k in 1..n_probe {
+            let u_prev = uvs[k - 1][ax];
+            let u_curr = uvs[k][ax];
+            if (u_curr - u_prev).abs() <= 0.5 * span {
+                continue;
+            }
+            let noise_prev = (u_prev - d0).abs() <= noise_tol || (u_prev - d1).abs() <= noise_tol;
+            let noise_curr = (u_curr - d0).abs() <= noise_tol || (u_curr - d1).abs() <= noise_tol;
+            if noise_prev && noise_curr && eval_seam_dist(0.5 * (ts[k - 1] + ts[k]))? <= 1e-9 {
+                continue;
+            }
+            let bisected = bisect_closed_nurbs_seam(
+                surface,
+                curve,
+                ax,
+                mid,
+                (ts[k - 1], ts[k]),
+                (u_prev >= mid, u_curr >= mid),
+            )?;
+            let t_seam_opt = match bisected {
+                Some(t) if eval_seam_dist(t)? <= 1e-3 => Some(t),
+                _ => match minimize_scalar(ts[k - 1], ts[k], &eval_seam_dist) {
+                    Ok((t, dist_min)) if dist_min <= 1e-3 => Some(t),
+                    _ => None,
+                },
+            };
+            if let Some(t_seam) = t_seam_opt
+                && t_seam > t0 + end_guard
+                && t_seam < t1 - end_guard
+            {
+                split_ts.push(t_seam);
+            }
+        }
+    }
+
+    split_curve_at_params(curve, t_range, split_ts, end_guard)
+}
+
+/// Refines a closed-axis UV projection transition `[lo, hi]` by bisection so split endpoints
+/// match `surface.uv_project` on both sides of the periodic NURBS seam.
+fn bisect_closed_nurbs_seam(
+    surface: &Surface,
+    curve: &Curve,
+    ax: usize,
+    mid: f64,
+    bounds: (f64, f64),
+    sides: (bool, bool),
+) -> Result<Option<f64>, BrepError> {
+    let (mut lo, mut hi) = bounds;
+    let (lo_hi, hi_hi) = sides;
+    if lo_hi == hi_hi || hi <= lo {
+        return Ok(None);
+    }
+    for _ in 0..56 {
+        let m = 0.5 * (lo + hi);
+        if m == lo || m == hi {
+            break;
+        }
+        let p_m = curve.try_eval(m)?;
+        let (u_m, v_m) = surface.uv_project(p_m)?;
+        let coord_m = if ax == 0 { u_m } else { v_m };
+        if (coord_m >= mid) == lo_hi {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    Ok(Some(0.5 * (lo + hi)))
+}
+
+fn split_curve_at_params(
+    curve: &Curve,
+    t_range: (f64, f64),
+    mut split_ts: Vec<f64>,
+    min_end_gap: f64,
+) -> Result<SplitCurvePieces, BrepError> {
+    if split_ts.is_empty() {
+        return Ok(vec![(curve.clone(), t_range)]);
+    }
+    let (t0, t1) = t_range;
     split_ts.sort_by(f64::total_cmp);
     split_ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-8 * (t1 - t0));
 
     let mut params = Vec::with_capacity(split_ts.len() + 2);
     params.push(t0);
     for t in split_ts {
-        if t > t0 + 1e-9 && t < t1 - 1e-9 {
+        if t > t0 + min_end_gap && t < t1 - min_end_gap {
             params.push(t);
         }
     }
     params.push(t1);
+    if params.len() <= 2 {
+        return Ok(vec![(curve.clone(), t_range)]);
+    }
 
     let mut out = Vec::with_capacity(params.len() - 1);
     for w in params.windows(2) {
@@ -891,8 +1040,12 @@ fn pcurve_matches_nurbs_seam_hint(
     Ok(true)
 }
 
-fn align_unhinted_nurbs_seam_start(uvs: &mut [[f64; 2]], closed_axes: NurbsClosedAxes) {
-    if uvs.len() < 2 {
+fn align_nurbs_seam_start(
+    uvs: &mut [[f64; 2]],
+    closed_axes: NurbsClosedAxes,
+    uv_hint: Option<[f64; 2]>,
+) {
+    if uvs.is_empty() {
         return;
     }
     for (ax, closed, (d0, d1)) in closed_axes.axes() {
@@ -901,15 +1054,97 @@ fn align_unhinted_nurbs_seam_start(uvs: &mut [[f64; 2]], closed_axes: NurbsClose
         }
         let span = d1 - d0;
         let tol = 1e-5 * span;
-        if let Some(interior) = uvs
+        let mid = 0.5 * (d0 + d1);
+        let strict_interior = uvs
             .iter()
             .skip(1)
             .map(|p| p[ax])
-            .find(|&val| (val - d0).abs() > tol && (val - d1).abs() > tol)
-        {
-            uvs[0][ax] = snap_nurbs_seam(uvs[0][ax], interior, d0, d1, span);
+            .find(|&val| (val - d0).abs() > tol && (val - d1).abs() > tol);
+        if let Some(prev) = uv_hint {
+            let cand = snap_nurbs_seam(uvs[0][ax], prev[ax], d0, d1, span);
+            uvs[0][ax] = match strict_interior {
+                Some(int_v) if (cand - int_v).abs() > 0.5 * span => {
+                    snap_nurbs_seam(uvs[0][ax], int_v, d0, d1, span)
+                }
+                _ => cand,
+            };
+        } else {
+            let interior = strict_interior.or_else(|| {
+                uvs.iter()
+                    .skip(1)
+                    .map(|p| p[ax])
+                    .filter(|&val| {
+                        (val - d0).abs() > 1e-12 * span && (val - d1).abs() > 1e-12 * span
+                    })
+                    .min_by(|a, b| (a - mid).abs().total_cmp(&(b - mid).abs()))
+            });
+            if let Some(int_v) = interior {
+                uvs[0][ax] = snap_nurbs_seam(uvs[0][ax], int_v, d0, d1, span);
+            }
         }
     }
+}
+
+fn nurbs2_midpoints_in_surface_domain(surface: &Surface, nc2: &NurbsCurve2d, ts: &[f64]) -> bool {
+    let Surface::Nurbs(ns) = surface else {
+        return true;
+    };
+    let (u0, u1) = ns.domain_u();
+    let (v0, v1) = ns.domain_v();
+    let in_dom = |uv: [f64; 2]| {
+        uv[0] >= u0 - 1e-12 && uv[0] <= u1 + 1e-12 && uv[1] >= v0 - 1e-12 && uv[1] <= v1 + 1e-12
+    };
+    for &t in ts.first().into_iter().chain(ts.last()) {
+        let Ok(uv) = nc2.eval(t) else {
+            return false;
+        };
+        if !in_dom(uv) {
+            return false;
+        }
+    }
+    for w in ts.windows(2) {
+        let tm = 0.5 * (w[0] + w[1]);
+        let Ok(uv) = nc2.eval(tm) else {
+            return false;
+        };
+        if !in_dom(uv) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clamp_nurbs2_to_surface_domain(
+    surface: &Surface,
+    nc2: NurbsCurve2d,
+) -> Result<NurbsCurve2d, BrepError> {
+    let Surface::Nurbs(ns) = surface else {
+        return Ok(nc2);
+    };
+    let (u0, u1) = ns.domain_u();
+    let (v0, v1) = ns.domain_v();
+    let ctrl = nc2.control_points();
+    let out_of_domain = ctrl.iter().any(|&[wu, wv, w]| {
+        let u = wu / w;
+        let v = wv / w;
+        u < u0 || u > u1 || v < v0 || v > v1
+    });
+    if !out_of_domain {
+        return Ok(nc2);
+    }
+    let clamped: Vec<[f64; 3]> = ctrl
+        .iter()
+        .map(|&[wu, wv, w]| {
+            let uc = (wu / w).clamp(u0, u1);
+            let vc = (wv / w).clamp(v0, v1);
+            [uc * w, vc * w, w]
+        })
+        .collect();
+    Ok(NurbsCurve2d::new(
+        nc2.degree(),
+        nc2.knots().to_vec(),
+        clamped,
+    )?)
 }
 
 fn build_synchronized_pcurve_anchored(
@@ -968,7 +1203,7 @@ fn build_synchronized_pcurve_anchored(
         Curve::Nurbs(nc) => (nc.num_control_points() * 2 + 1).clamp(17, 65),
     };
 
-    for _attempt in 0..4 {
+    for _attempt in 0..6 {
         let mut ts = Vec::with_capacity(n_samples);
         let mut uvs = Vec::with_capacity(n_samples);
 
@@ -994,25 +1229,19 @@ fn build_synchronized_pcurve_anchored(
                 if per_v {
                     uv[1] = wrap_near(uv[1], prev[1]);
                 }
-                if let Some(closed_axes) = nurbs_closed {
-                    for (ax, closed, (d0, d1)) in closed_axes.axes() {
-                        if closed {
-                            uv[ax] = snap_nurbs_seam(uv[ax], prev[ax], d0, d1, d1 - d0);
-                        }
-                    }
-                }
             }
             uvs.push(uv);
         }
         if uv_hint.is_some() && !hint_at_t0 {
             uvs.reverse();
+            if let Some(closed_axes) = nurbs_closed {
+                align_nurbs_seam_start(&mut uvs, closed_axes, uv_hint);
+            }
             unwrap_periodic_uv_sequence(surface, &mut uvs);
             uvs.reverse();
         } else {
-            if uv_hint.is_none()
-                && let Some(closed_axes) = nurbs_closed
-            {
-                align_unhinted_nurbs_seam_start(&mut uvs, closed_axes);
+            if let Some(closed_axes) = nurbs_closed {
+                align_nurbs_seam_start(&mut uvs, closed_axes, uv_hint);
             }
             unwrap_periodic_uv_sequence(surface, &mut uvs);
         }
@@ -1044,7 +1273,13 @@ fn build_synchronized_pcurve_anchored(
         }
 
         let deg = 3usize.min(n_samples - 1);
-        let nc2 = interpolate_2d_with_params(&uvs, &ts, deg)?;
+        let raw_nc2 = interpolate_2d_with_params(&uvs, &ts, deg)?;
+        let nc2 = if n_samples >= 257 && !nurbs2_midpoints_in_surface_domain(surface, &raw_nc2, &ts)
+        {
+            clamp_nurbs2_to_surface_domain(surface, raw_nc2)?
+        } else {
+            raw_nc2
+        };
         let cand = Curve2d::Nurbs(nc2);
         let max_err = max_pcurve_3d_err(surface, curve, &cand, &ts)?;
         if max_err <= 1e-9 || n_samples >= 257 {
@@ -3329,6 +3564,130 @@ mod tests {
             mp3.volume,
             rep3.volume
         );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_u_nurbs_trim_pcurve_and_unwrap_stay_monotone_across_seam() -> Result<(), BrepError> {
+        use cadr_nurbs::NurbsCurve;
+
+        use crate::surface::Surface;
+        use crate::sweep::{EndCondition, NurbsLoftSpec, loft_nurbs_solid};
+
+        let sec0 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            TAU,
+        )?;
+        let sec1 = NurbsCurve::circle_arc(
+            [0.0, 0.0, 4.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            0.0,
+            TAU,
+        )?;
+        let mut loft_model = BrepModel::new();
+        let (loft_solid, _) = loft_nurbs_solid(
+            &mut loft_model,
+            &NurbsLoftSpec {
+                sections: vec![sec0, sec1],
+                start_condition: EndCondition::Free,
+                end_condition: EndCondition::Free,
+                guides: Vec::new(),
+            },
+        )?;
+
+        let loft_sh = loft_model
+            .solids
+            .get(loft_solid)
+            .ok_or_else(|| BrepError::InvalidEntityId("loft solid".to_string()))?
+            .outer_shell;
+        let loft_faces = &loft_model
+            .shells
+            .get(loft_sh)
+            .ok_or_else(|| BrepError::InvalidEntityId("loft shell".to_string()))?
+            .faces;
+        let (nurbs_fid, nurbs_surf) = loft_faces
+            .iter()
+            .find_map(|&fid| match &loft_model.faces.get(fid)?.surface {
+                s @ Surface::Nurbs(_) => Some((fid, s.clone())),
+                _ => None,
+            })
+            .ok_or_else(|| BrepError::BooleanError("missing lateral NURBS face".to_string()))?;
+
+        // 1. Direct unwrap_periodic_uv_sequence checks for +2.1e-5 .. 0.996 wrap and endpoints.
+        let mut open_seq = [
+            [2.1e-5, 0.5],
+            [0.25, 0.5],
+            [0.5, 0.5],
+            [0.75, 0.5],
+            [0.996, 0.5],
+        ];
+        super::unwrap_periodic_uv_sequence(&nurbs_surf, &mut open_seq);
+        for w in open_seq.windows(2) {
+            assert!(w[1][0] >= w[0][0]);
+        }
+        assert!((open_seq[0][0] - 2.1e-5).abs() < 1e-12);
+        assert!((open_seq[4][0] - 0.996).abs() < 1e-12);
+
+        let mut wrap_seq = [
+            [2.1e-5, 0.5],
+            [0.25, 0.5],
+            [0.5, 0.5],
+            [0.75, 0.5],
+            [0.996, 0.5],
+            [2.1e-5, 0.5],
+        ];
+        super::unwrap_periodic_uv_sequence(&nurbs_surf, &mut wrap_seq);
+        for w in wrap_seq.windows(2) {
+            assert!(w[1][0] >= w[0][0]);
+        }
+        assert!((wrap_seq[5][0] - 1.0).abs() < 1e-12);
+
+        // 2. Closed trim curve starting slightly past u = 0 (at ~+2.1e-5) stays monotone in [0, 1]
+        //    and splits the closed-U NURBS face cleanly into two regions.
+        let rot = TAU * 2.7e-5;
+        let ex = [rot.cos(), rot.sin(), 0.0];
+        let ey = [-rot.sin(), rot.cos(), 0.0];
+        let shifted_c = Curve::Nurbs(NurbsCurve::circle_arc(
+            [0.0, 0.0, 2.0],
+            ex,
+            ey,
+            1.5,
+            0.0,
+            TAU,
+        )?);
+        let pc = build_synchronized_pcurve(&nurbs_surf, &shifted_c, (0.0, 1.0), None)?;
+        let mut prev_u = -1.0_f64;
+        for k in 0..=100 {
+            let t = (k as f64) / 100.0;
+            let uv = pc.eval(t)?;
+            assert!(
+                uv[0] >= -1e-12 && uv[0] <= 1.0 + 1e-12,
+                "pcurve u={} out of [0, 1] at t={t}",
+                uv[0]
+            );
+            assert!(
+                uv[0] >= prev_u - 1e-9,
+                "pcurve bounced backward across seam: prev={prev_u}, cur={} at t={t}",
+                uv[0]
+            );
+            prev_u = uv[0];
+        }
+        let regions = split_face_in_uv(
+            &loft_model,
+            nurbs_fid,
+            &[TrimCurveInput {
+                curve3d: shifted_c,
+                t_range: (0.0, 1.0),
+                pcurve_hint: None,
+            }],
+        )?;
+        assert_eq!(regions.len(), 2);
         Ok(())
     }
 }

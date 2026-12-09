@@ -12,13 +12,15 @@ use cadr_predicates::{ExactPlane, Orientation, orient2d};
 
 use crate::arena::{EdgeId, ShellId, SolidId};
 use crate::error::BrepError;
+use crate::generators::profile::Profile2d;
 use crate::history::{
     EdgeEvolution, EdgeSignature, EvolutionHistory, EvolutionKind, FaceEvolution, FaceSignature,
     TopoTag, VertexEvolution, VertexSignature,
 };
+use crate::path::{PathChain, angle_between_units, profile_loop_to_local_nurbs};
 use crate::surface::{
-    Curve, Curve2d, Surface, add3, check_finite2, check_finite3, cross3, dot3, norm_sq3, norm3,
-    scale3, sub3,
+    Curve, Curve2d, Surface, add3, check_finite2, check_finite3, cross3, dot3, neg3, norm_sq3,
+    norm3, scale3, sub3,
 };
 use crate::topology::{BrepModel, Edge, Shell, Solid};
 
@@ -433,27 +435,7 @@ pub fn sweep_nurbs_solid(
     }
 
     let surf = if closed_spine {
-        // Compute periodic C2 boundary derivatives across the seam for smooth torus closure.
-        let m = sections.len() - 1;
-        let dt = 1.0 / (m as f64);
-        let n_u = sections[0].num_control_points();
-        let mut d1_vec = Vec::with_capacity(n_u);
-        let mut d2_vec = Vec::with_capacity(n_u);
-        for i in 0..n_u {
-            let p_prev = project_ctrl4(sections[m - 1].control_points()[i]);
-            let p_curr = project_ctrl4(sections[0].control_points()[i]);
-            let p_next = project_ctrl4(sections[1].control_points()[i]);
-            d1_vec.push(scale3(sub3(p_next, p_prev), 0.5 / dt));
-            let sec_diff = add3(sub3(p_next, scale3(p_curr, 2.0)), p_prev);
-            d2_vec.push(scale3(sec_diff, 1.0 / (dt * dt)));
-        }
-        NurbsSurface::interpolate_g2(
-            &sections,
-            Some(&d1_vec),
-            Some(&d1_vec),
-            Some(&d2_vec),
-            Some(&d2_vec),
-        )?
+        interpolate_periodic_nurbs_surface(&sections)?
     } else {
         NurbsSurface::interpolate_g2(&sections, None, None, None, None)?
     };
@@ -693,7 +675,10 @@ pub fn sweep_nurbs_two_rail_surface(
             None => match prev_ez {
                 Some(pz) => {
                     let orth = sub3(pz, scale3(ex, dot3(pz, ex)));
-                    normalize3_cusp(orth).unwrap_or(initial_normal(ex)?)
+                    match normalize3_cusp(orth) {
+                        Some(z) => z,
+                        None => initial_normal(ex)?,
+                    }
                 }
                 None => initial_normal(ex)?,
             },
@@ -758,6 +743,200 @@ pub fn sweep_nurbs_two_rail_surface(
     Ok(NurbsSurface::interpolate_g2(
         &sections, None, None, None, None,
     )?)
+}
+
+/// Sweeps a validated [`Profile2d`] (outer loop and optional holes) along a composite
+/// [`PathChain`] spine into a closed watertight manifold solid with [`EvolutionHistory`].
+///
+/// Uses Rotation-Minimizing Frames along smooth segments and mitered corner rings across
+/// C0 tangent jumps. Open spines emit planar end caps; closed spines join seamlessly with
+/// holonomy correction.
+pub fn sweep_profile_along_chain(
+    model: &mut BrepModel,
+    profile: &Profile2d,
+    spine: &PathChain,
+    samples_per_segment: usize,
+) -> Result<(SolidId, EvolutionHistory), BrepError> {
+    let prof = profile.validate_and_normalize()?;
+    let k = spine.segments().len();
+    let mut seg_samples = Vec::with_capacity(k);
+    for i in 0..k {
+        let count = if spine.segment_is_line(i) {
+            1
+        } else if samples_per_segment == 0 {
+            16
+        } else {
+            samples_per_segment.max(8)
+        };
+        seg_samples.push(count);
+    }
+
+    let p_norm = prof.plane_normal()?;
+    let t0 = spine.try_tangent(0.0)?;
+    let r_hint = if dot3(p_norm, t0) > 1.0 - 1e-6 {
+        Some(prof.u_axis)
+    } else {
+        None
+    };
+    let seg_frames = spine.propagate_segment_frames(&seg_samples, r_hint)?;
+
+    let closed = spine.is_closed();
+    let num_junctions = if closed { k } else { k + 1 };
+    let mut junction_normals: Vec<Option<[f64; 3]>> = Vec::with_capacity(num_junctions);
+    for j in 0..num_junctions {
+        if !closed && (j == 0 || j == k) {
+            junction_normals.push(None);
+            continue;
+        }
+        let prev_idx = (j + k - 1) % k;
+        let next_idx = j % k;
+        let t_in = seg_frames[prev_idx][seg_frames[prev_idx].len() - 1].t;
+        let t_out = seg_frames[next_idx][0].t;
+        let cos_dot = dot3(t_in, t_out);
+        if cos_dot <= -1.0 + 1e-8 {
+            return Err(BrepError::DegenerateTopology(format!(
+                "PathChain spine has a 180-degree reversal cusp at junction {j}"
+            )));
+        }
+        if angle_between_units(t_in, t_out) <= 1e-7 {
+            junction_normals.push(None);
+        } else {
+            let n_m = normalize3(add3(t_in, t_out)).ok_or_else(|| {
+                BrepError::DegenerateTopology(format!(
+                    "failed to construct miter normal at junction {j}"
+                ))
+            })?;
+            junction_normals.push(Some(n_m));
+        }
+    }
+
+    let outer_local = profile_loop_to_local_nurbs(&prof.outer)?;
+    let (outer_rings, outer_surfs) =
+        build_chain_loop_surfaces(&outer_local, &seg_frames, &junction_normals, closed)?;
+
+    let mut hole_rings = Vec::with_capacity(prof.holes.len());
+    let mut hole_surfs = Vec::with_capacity(prof.holes.len());
+    for hole in &prof.holes {
+        let hole_local = profile_loop_to_local_nurbs(hole)?;
+        let (h_rings, h_surfs) =
+            build_chain_loop_surfaces(&hole_local, &seg_frames, &junction_normals, closed)?;
+        hole_rings.push(h_rings);
+        hole_surfs.push(h_surfs);
+    }
+
+    let (solid_id, outer_shell_id) = model.create_solid_shell();
+    let outer_e_rings =
+        insert_chain_tube_faces(model, outer_shell_id, &outer_rings, outer_surfs, closed)?;
+
+    let mut hole_e_rings = Vec::with_capacity(hole_rings.len());
+    for (h_rings, h_surfs) in hole_rings.iter().zip(hole_surfs) {
+        let target_shell = if closed {
+            model.add_void_shell(solid_id)?
+        } else {
+            outer_shell_id
+        };
+        let e_rings = insert_chain_tube_faces(model, target_shell, h_rings, h_surfs, closed)?;
+        hole_e_rings.push(e_rings);
+    }
+
+    if !closed {
+        let f_start = seg_frames[0][0];
+        let last_seg = &seg_frames[k - 1];
+        let f_end = last_seg[last_seg.len() - 1];
+
+        let plane_bot = Surface::plane_with_u(f_start.origin, neg3(f_start.t), f_start.r)?;
+        let pc_outer_bot = project_nurbs_to_plane_pcurve(&outer_rings[0], &plane_bot)?;
+        let mut inner_bot = Vec::with_capacity(hole_rings.len());
+        for (idx, h_rings) in hole_rings.iter().enumerate() {
+            let pc_h = project_nurbs_to_plane_pcurve(&h_rings[0], &plane_bot)?;
+            inner_bot.push(vec![(hole_e_rings[idx][0], false, Some(pc_h))]);
+        }
+        let _ = model.add_face_with_loops(
+            outer_shell_id,
+            plane_bot,
+            true,
+            &[(outer_e_rings[0], false, Some(pc_outer_bot))],
+            &inner_bot,
+        )?;
+
+        let plane_top = Surface::plane_with_u(f_end.origin, f_end.t, f_end.r)?;
+        let pc_outer_top = project_nurbs_to_plane_pcurve(&outer_rings[k], &plane_top)?;
+        let mut inner_top = Vec::with_capacity(hole_rings.len());
+        for (idx, h_rings) in hole_rings.iter().enumerate() {
+            let pc_h = project_nurbs_to_plane_pcurve(&h_rings[k], &plane_top)?;
+            inner_top.push(vec![(hole_e_rings[idx][k], true, Some(pc_h))]);
+        }
+        let _ = model.add_face_with_loops(
+            outer_shell_id,
+            plane_top,
+            true,
+            &[(outer_e_rings[k], true, Some(pc_outer_top))],
+            &inner_top,
+        )?;
+    }
+
+    let _ = model.check_manifold_and_euler(solid_id)?;
+    let history = build_generated_solid_history(model, solid_id)?;
+    Ok((solid_id, history))
+}
+
+/// Lofts a closed manifold solid through ordered closed [`PathChain`] sections with optional
+/// guide [`PathChain`] rails and boundary continuity conditions.
+///
+/// Converts each section and guide via [`PathChain::to_nurbs_curve`] and delegates to
+/// [`loft_nurbs_solid`].
+pub fn loft_chains_solid(
+    model: &mut BrepModel,
+    sections: &[PathChain],
+    guides: &[PathChain],
+    start_condition: EndCondition,
+    end_condition: EndCondition,
+) -> Result<(SolidId, EvolutionHistory), BrepError> {
+    if sections.len() < 2 {
+        return Err(BrepError::DegenerateTopology(format!(
+            "loft_chains_solid requires at least 2 sections, got {}",
+            sections.len()
+        )));
+    }
+    let mut section_curves = Vec::with_capacity(sections.len());
+    for (idx, sec) in sections.iter().enumerate() {
+        if !sec.is_closed() {
+            return Err(BrepError::DegenerateTopology(format!(
+                "loft section {idx} PathChain must be closed"
+            )));
+        }
+        section_curves.push(sec.to_nurbs_curve()?);
+    }
+
+    let mut guide_curves = Vec::with_capacity(guides.len());
+    for guide in guides {
+        guide_curves.push(guide.to_nurbs_curve()?);
+    }
+
+    if guide_curves.is_empty() {
+        let mut n_prev = estimate_closed_curve_normal(&section_curves[0])?;
+        let mut ref_start = section_curves[0].eval(section_curves[0].domain().0)?;
+        for sec in &mut section_curves[1..] {
+            let mut n_cur = estimate_closed_curve_normal(sec)?;
+            if dot3(n_prev, n_cur) < 0.0 {
+                *sec = sec.reverse();
+                n_cur = neg3(n_cur);
+            }
+            *sec = sec.align_closed_seam(ref_start)?;
+            n_prev = n_cur;
+            ref_start = sec.eval(sec.domain().0)?;
+        }
+    }
+
+    loft_nurbs_solid(
+        model,
+        &NurbsLoftSpec {
+            sections: section_curves,
+            start_condition,
+            end_condition,
+            guides: guide_curves,
+        },
+    )
 }
 
 fn interpolate_profile_at(
@@ -970,7 +1149,7 @@ fn compute_nurbs_spine_rmf(
     Ok(frames)
 }
 
-fn transform_curve_to_frame(
+pub(crate) fn transform_curve_to_frame(
     profile: &NurbsCurve,
     frame: &SweepFrame,
 ) -> Result<NurbsCurve, BrepError> {
@@ -1233,11 +1412,20 @@ fn build_cap_plane_and_pcurve(
     }
     let u_dir = initial_normal(normal)?;
     let plane = Surface::plane_with_u(origin, normal, u_dir)?;
+    let pc = project_nurbs_to_plane_pcurve(curve, &plane)?;
+    Ok((plane, pc))
+}
+
+fn project_nurbs_to_plane_pcurve(
+    curve: &NurbsCurve,
+    plane: &Surface,
+) -> Result<Curve2d, BrepError> {
     let Surface::Plane {
+        origin,
         u_axis: pu,
         v_axis: pv,
         ..
-    } = plane
+    } = *plane
     else {
         return Err(BrepError::UnsupportedSurface(
             "expected Plane cap surface".to_string(),
@@ -1253,10 +1441,243 @@ fn build_cap_plane_and_pcurve(
         ctrl_2d.push([uc * w, vc * w, w]);
     }
     let pc = NurbsCurve2d::new(curve.degree(), curve.knots().to_vec(), ctrl_2d)?;
-    Ok((plane, Curve2d::Nurbs(pc)))
+    Ok(Curve2d::Nurbs(pc))
 }
 
-fn build_generated_solid_history(
+fn interpolate_periodic_nurbs_surface(sections: &[NurbsCurve]) -> Result<NurbsSurface, BrepError> {
+    let m = sections.len() - 1;
+    let dt = 1.0 / (m as f64);
+    let n_u = sections[0].num_control_points();
+    let mut d1_vec = Vec::with_capacity(n_u);
+    let mut d2_vec = Vec::with_capacity(n_u);
+    for i in 0..n_u {
+        let p_prev = project_ctrl4(sections[m - 1].control_points()[i]);
+        let p_curr = project_ctrl4(sections[0].control_points()[i]);
+        let p_next = project_ctrl4(sections[1].control_points()[i]);
+        d1_vec.push(scale3(sub3(p_next, p_prev), 0.5 / dt));
+        let sec_diff = add3(sub3(p_next, scale3(p_curr, 2.0)), p_prev);
+        d2_vec.push(scale3(sec_diff, 1.0 / (dt * dt)));
+    }
+    Ok(NurbsSurface::interpolate_g2(
+        sections,
+        Some(&d1_vec),
+        Some(&d1_vec),
+        Some(&d2_vec),
+        Some(&d2_vec),
+    )?)
+}
+
+fn estimate_closed_curve_normal(curve: &NurbsCurve) -> Result<[f64; 3], BrepError> {
+    let (u0, u1) = curve.domain();
+    let n_samples = 32usize;
+    let mut pts = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let u = u0 + (u1 - u0) * ((i as f64) / (n_samples as f64));
+        pts.push(curve.eval(u)?);
+    }
+    newell_normal(&pts)
+}
+
+fn build_chain_loop_surfaces(
+    local_curve: &NurbsCurve,
+    seg_frames: &[Vec<SweepFrame>],
+    junction_normals: &[Option<[f64; 3]>],
+    closed: bool,
+) -> Result<(Vec<NurbsCurve>, Vec<NurbsSurface>), BrepError> {
+    let k = seg_frames.len();
+    let num_rings = junction_normals.len();
+    let n_ctrl = local_curve.num_control_points();
+    let ctrl = local_curve.control_points();
+    let degree = local_curve.degree();
+    let knots = local_curve.knots();
+
+    let mut rings = Vec::with_capacity(num_rings);
+    for (j, junc_normal) in junction_normals.iter().enumerate() {
+        let frame = if j < k {
+            seg_frames[j][0]
+        } else {
+            let last_seg = &seg_frames[k - 1];
+            last_seg[last_seg.len() - 1]
+        };
+        let ring = build_miter_ring_curve(ctrl, degree, knots, &frame, *junc_normal)?;
+        rings.push(ring);
+    }
+
+    let mut surfs = Vec::with_capacity(k);
+    for (i, frames_i) in seg_frames.iter().enumerate() {
+        let n_sub = frames_i.len() - 1;
+        let next_j = if closed { (i + 1) % k } else { i + 1 };
+        let ring_start = rings[i].clone();
+        let ring_end = rings[next_j].clone();
+
+        let mut sections = Vec::with_capacity(n_sub + 1);
+        sections.push(ring_start);
+
+        if n_sub > 1 {
+            let f_start = frames_i[0];
+            let f_end = frames_i[n_sub];
+            let mut delta_start = vec![0.0_f64; n_ctrl];
+            let mut delta_end = vec![0.0_f64; n_ctrl];
+            for (c, &[wx, wy, _, w]) in ctrl.iter().enumerate() {
+                let lx = wx / w;
+                let ly = wy / w;
+                if let Some(n_m) = junction_normals[i] {
+                    let rel = add3(scale3(f_start.r, lx), scale3(f_start.s, ly));
+                    delta_start[c] = -dot3(rel, n_m) / dot3(f_start.t, n_m);
+                }
+                if let Some(n_m) = junction_normals[next_j] {
+                    let rel = add3(scale3(f_end.r, lx), scale3(f_end.s, ly));
+                    delta_end[c] = -dot3(rel, n_m) / dot3(f_end.t, n_m);
+                }
+            }
+
+            let denom = n_sub as f64;
+            for (m, frame) in frames_i.iter().enumerate().take(n_sub).skip(1) {
+                let frac = (m as f64) / denom;
+                let mut sec_ctrl = Vec::with_capacity(n_ctrl);
+                for (c, &[wx, wy, wz, w]) in ctrl.iter().enumerate() {
+                    let lx = wx / w;
+                    let ly = wy / w;
+                    let lz = wz / w;
+                    let miter_off = (1.0 - frac) * delta_start[c] + frac * delta_end[c];
+                    let world = add3(
+                        frame.origin,
+                        add3(
+                            scale3(frame.r, lx),
+                            add3(scale3(frame.s, ly), scale3(frame.t, lz + miter_off)),
+                        ),
+                    );
+                    sec_ctrl.push([world[0] * w, world[1] * w, world[2] * w, w]);
+                }
+                sections.push(NurbsCurve::new(degree, knots.to_vec(), sec_ctrl)?);
+            }
+        }
+        sections.push(ring_end);
+
+        let surf = if k == 1 && closed && junction_normals[0].is_none() && sections.len() >= 4 {
+            interpolate_periodic_nurbs_surface(&sections)?
+        } else {
+            NurbsSurface::interpolate_g2(&sections, None, None, None, None)?
+        };
+        surfs.push(surf);
+    }
+
+    Ok((rings, surfs))
+}
+
+fn build_miter_ring_curve(
+    ctrl: &[[f64; 4]],
+    degree: usize,
+    knots: &[f64],
+    frame: &SweepFrame,
+    miter_normal: Option<[f64; 3]>,
+) -> Result<NurbsCurve, BrepError> {
+    let mut out_ctrl = Vec::with_capacity(ctrl.len());
+    for &[wx, wy, wz, w] in ctrl {
+        let lx = wx / w;
+        let ly = wy / w;
+        let lz = wz / w;
+        let rel = add3(
+            scale3(frame.r, lx),
+            add3(scale3(frame.s, ly), scale3(frame.t, lz)),
+        );
+        let shift = match miter_normal {
+            Some(n_m) => {
+                let denom = dot3(frame.t, n_m);
+                if denom.abs() <= 1e-8 {
+                    return Err(BrepError::DegenerateTopology(
+                        "miter plane is parallel to sweep tangent".to_string(),
+                    ));
+                }
+                -dot3(rel, n_m) / denom
+            }
+            None => 0.0,
+        };
+        let world = add3(frame.origin, add3(rel, scale3(frame.t, shift)));
+        out_ctrl.push([world[0] * w, world[1] * w, world[2] * w, w]);
+    }
+    Ok(NurbsCurve::new(degree, knots.to_vec(), out_ctrl)?)
+}
+
+fn insert_chain_tube_faces(
+    model: &mut BrepModel,
+    shell_id: ShellId,
+    rings: &[NurbsCurve],
+    surfs: Vec<NurbsSurface>,
+    closed: bool,
+) -> Result<Vec<EdgeId>, BrepError> {
+    let num_rings = rings.len();
+    let mut v_rings = Vec::with_capacity(num_rings);
+    let mut e_rings = Vec::with_capacity(num_rings);
+
+    for ring in rings {
+        let (u0, u1) = ring.domain();
+        let p_seam = ring.eval(u0)?;
+        let v_id = model.add_vertex(p_seam)?;
+        let e_id = model.add_edge(v_id, v_id, Curve::Nurbs(ring.clone()), (u0, u1));
+        v_rings.push(v_id);
+        e_rings.push(e_id);
+    }
+
+    for (i, surf) in surfs.into_iter().enumerate() {
+        let next_r = if closed { (i + 1) % num_rings } else { i + 1 };
+        let (u0, u1) = surf.domain_u();
+        let (v0, v1) = surf.domain_v();
+        let iso_seam = surf.isocurve_u(u0)?;
+        let e_seam = model.add_edge(
+            v_rings[i],
+            v_rings[next_r],
+            Curve::Nurbs(iso_seam),
+            (v0, v1),
+        );
+        let du = u1 - u0;
+        let dv = v1 - v0;
+        let _ = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(surf),
+            true,
+            &[
+                (
+                    e_rings[i],
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [u0, v0],
+                        dir: [du, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [u1, v0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+                (
+                    e_rings[next_r],
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [u0, v1],
+                        dir: [du, 0.0],
+                    }),
+                ),
+                (
+                    e_seam,
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [u0, v0],
+                        dir: [0.0, dv],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+    }
+
+    Ok(e_rings)
+}
+
+pub(crate) fn build_generated_solid_history(
     model: &BrepModel,
     solid_id: SolidId,
 ) -> Result<EvolutionHistory, BrepError> {
@@ -1328,7 +1749,7 @@ fn build_generated_solid_history(
     Ok(history)
 }
 
-fn double_reflection_step(
+pub(crate) fn double_reflection_step(
     x_i: [f64; 3],
     t_i: [f64; 3],
     r_i: [f64; 3],
@@ -1362,7 +1783,7 @@ fn double_reflection_step(
     })
 }
 
-fn initial_normal(t0: [f64; 3]) -> Result<[f64; 3], BrepError> {
+pub(crate) fn initial_normal(t0: [f64; 3]) -> Result<[f64; 3], BrepError> {
     let ax = t0[0].abs();
     let ay = t0[1].abs();
     let az = t0[2].abs();
@@ -1379,7 +1800,7 @@ fn initial_normal(t0: [f64; 3]) -> Result<[f64; 3], BrepError> {
     })
 }
 
-fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     let len = norm3(v);
     if len.is_finite() && len > LEN_TOL {
         Some(scale3(v, 1.0 / len))
@@ -1553,7 +1974,7 @@ fn point_in_triangle_inclusive_2d(
     Ok(o1 != Orientation::Negative && o2 != Orientation::Negative && o3 != Orientation::Negative)
 }
 
-fn newell_normal(pts: &[[f64; 3]]) -> Result<[f64; 3], BrepError> {
+pub(crate) fn newell_normal(pts: &[[f64; 3]]) -> Result<[f64; 3], BrepError> {
     let c = centroid(pts);
     let n = pts.len();
     let mut acc = [0.0_f64; 3];
@@ -1690,16 +2111,19 @@ fn build_closed_triangulated_solid(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::{PI, TAU};
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     use cadr_nurbs::NurbsCurve;
 
     use super::{
         EndCondition, LoftSpec, NurbsLoftSpec, NurbsSweepSpec, SweepSpec, compute_rmf_frames,
-        loft_nurbs_solid, loft_solid, sweep_nurbs_solid, sweep_solid,
+        loft_chains_solid, loft_nurbs_solid, loft_solid, sweep_nurbs_solid,
+        sweep_profile_along_chain, sweep_solid,
     };
     use crate::BrepError;
-    use crate::surface::{Surface, dot3, norm3, sub3};
+    use crate::generators::profile::{Profile2d, ProfileLoop2d, ProfileSegment2d};
+    use crate::path::{PathChain, PathSegment3d};
+    use crate::surface::{Curve, Surface, dot3, norm3, sub3};
     use crate::topology::BrepModel;
 
     #[test]
@@ -2129,6 +2553,132 @@ mod tests {
             super::sweep_nurbs_surface(&[(0.0, prof_a), (1.0, prof_b)], &cusp_spine, 17)?;
         let p_mid = open_surf.eval(0.5, 0.5)?;
         assert!(p_mid.iter().all(|c| c.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_profile_along_chain_g1_and_c0_corner_solids() -> Result<(), BrepError> {
+        let square_loop =
+            ProfileLoop2d::polygon(&[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]])?;
+        let profile = Profile2d::xy(square_loop, Vec::new())?;
+
+        // G1 line (20 mm) + 90-degree arc (radius 10 mm) in XY plane.
+        let g1_chain = PathChain::new(vec![
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Line {
+                    start: [0.0, 0.0],
+                    end: [20.0, 0.0],
+                },
+                plane_origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Arc {
+                    center: [20.0, 10.0],
+                    radius: 10.0,
+                    start_angle: -FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                plane_origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+        ])?;
+
+        let mut model = BrepModel::new();
+        let (solid, history) = sweep_profile_along_chain(&mut model, &profile, &g1_chain, 16)?;
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.euler_characteristic, 2);
+        assert_eq!(report.genus, 0);
+        assert!(!history.faces.is_empty());
+
+        let props = model.mass_properties(solid, 1.0)?;
+        let expected_vol = 16.0 * (20.0 + 5.0 * PI);
+        let rel_err = (props.volume - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 0.01,
+            "chain sweep volume rel_err={rel_err} (got {}, expected {expected_vol})",
+            props.volume
+        );
+
+        // Multi-plane composite chain with sharp 90-degree C0 corner.
+        let corner_chain = PathChain::new(vec![
+            PathSegment3d::Curve {
+                curve: Curve::line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+                t_range: (0.0, 15.0),
+                sense: true,
+            },
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Line {
+                    start: [0.0, 0.0],
+                    end: [0.0, 15.0],
+                },
+                plane_origin: [15.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+        ])?;
+        let mut c_model = BrepModel::new();
+        let (c_solid, _) = sweep_profile_along_chain(&mut c_model, &profile, &corner_chain, 4)?;
+        let c_rep = c_model.check_manifold_and_euler(c_solid)?;
+        assert_eq!(c_rep.euler_characteristic, 2);
+        assert_eq!(c_rep.genus, 0);
+        let expected_c_vol = 16.0 * 30.0;
+        assert!((c_rep.volume - expected_c_vol).abs() / expected_c_vol < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn loft_chains_solid_square_to_circle_and_rejects_open_chain() -> Result<(), BrepError> {
+        let sq_loop =
+            ProfileLoop2d::polygon(&[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]])?;
+        let circ_loop = ProfileLoop2d::circle([0.0, 0.0], 2.0)?;
+
+        let sec_bot = PathChain::from_profile_loop(
+            &sq_loop,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )?;
+        let sec_top = PathChain::from_profile_loop(
+            &circ_loop,
+            [0.0, 0.0, 20.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )?;
+
+        let mut model = BrepModel::new();
+        let (solid, history) = loft_chains_solid(
+            &mut model,
+            &[sec_bot.clone(), sec_top],
+            &[],
+            EndCondition::Free,
+            EndCondition::Free,
+        )?;
+        let report = model.check_manifold_and_euler(solid)?;
+        assert_eq!(report.euler_characteristic, 2);
+        assert_eq!(report.genus, 0);
+        assert_eq!(history.faces.len(), 3);
+        let props = model.mass_properties(solid, 1.0)?;
+        assert!(props.volume > 250.0 && props.volume < 320.0);
+
+        let open_sec = PathChain::new(vec![PathSegment3d::Curve {
+            curve: Curve::line([0.0, 0.0, 10.0], [1.0, 0.0, 0.0])?,
+            t_range: (0.0, 4.0),
+            sense: true,
+        }])?;
+        let mut bad_model = BrepModel::new();
+        assert!(
+            loft_chains_solid(
+                &mut bad_model,
+                &[sec_bot, open_sec],
+                &[],
+                EndCondition::Free,
+                EndCondition::Free,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

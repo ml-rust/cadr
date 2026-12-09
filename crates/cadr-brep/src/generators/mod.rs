@@ -2,7 +2,7 @@
 
 mod extrude;
 mod hole;
-mod profile;
+pub(crate) mod profile;
 mod profile_boolean;
 mod revolve;
 

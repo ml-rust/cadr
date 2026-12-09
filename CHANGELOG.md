@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-09
+
+### Added
+
+- `cadr-brep`: add exact 2D planar `Profile2d` region Booleans (`boolean_profiles_2d`, `boolean_profile_loops_2d`) over line, arc, and circle loops. Call these functions for exact 2D union, difference, and intersection profiles.
+- `cadr-brep`: add composite `PathChain` (`PathSegment3d`, `sweep_profile_along_chain`, `loft_chains_solid`) combining 2D sketch segments and 3D curves with C0 validation, RMF frames, and NURBS conversion. Use `PathChain` for multi-segment sweep and loft operations.
+- `cadr-constraints`: add `ChiralityGuard2` (`Triangle`, `PolygonLoop`) and `ConstraintSystem::add_chirality_guard2` to reject orientation flips during Levenberg-Marquardt steps. Register guards before calling `solve` on dragged sketches.
+
 ## [0.6.3] - 2026-12-08
 
 ### Added

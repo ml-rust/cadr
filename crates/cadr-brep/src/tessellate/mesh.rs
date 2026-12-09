@@ -506,7 +506,7 @@ fn discretize_edge_params(edge: &Edge, config: &TessellationConfig) -> Result<Ve
             subdivide_curve_adaptive(&edge.curve, &seeds, config)
         }
         Curve::Nurbs(nc) => {
-            let mut seeds = collect_knot_seeds(t0, t1, nc.knots(), is_closed, config);
+            let mut seeds = collect_knot_seeds(t0, t1, nc.knots(), nc.degree(), is_closed, config);
             if seeds.len() < 3 {
                 let min_n = config
                     .min_edge_subdivisions
@@ -518,15 +518,49 @@ fn discretize_edge_params(edge: &Edge, config: &TessellationConfig) -> Result<Ve
     }
 }
 
-fn extract_interior_knots(t0: f64, t1: f64, knots: &[f64], eps: f64) -> Vec<f64> {
-    let mut pts = Vec::with_capacity(knots.len() + 2);
-    pts.push(t0);
+const MAX_SMOOTH_KNOT_SEEDS: usize = 16;
+
+fn extract_interior_knots(t0: f64, t1: f64, knots: &[f64], degree: usize, eps: f64) -> Vec<f64> {
+    let mut interior: Vec<(f64, usize)> = Vec::new();
     for &k in knots {
-        if k > t0 + eps && k < t1 - eps && pts.last().is_none_or(|&prev| (k - prev).abs() > eps) {
-            pts.push(k);
+        if k > t0 + eps && k < t1 - eps {
+            if let Some(last) = interior.last_mut()
+                && (k - last.0).abs() <= eps
+            {
+                last.1 += 1;
+            } else {
+                interior.push((k, 1));
+            }
+        }
+    }
+
+    let corner_mult = degree.max(1);
+    let mut corners = Vec::new();
+    let mut smooth = Vec::new();
+    for (k, mult) in interior {
+        if mult >= corner_mult {
+            corners.push(k);
+        } else {
+            smooth.push(k);
+        }
+    }
+
+    let mut pts = Vec::with_capacity(corners.len() + smooth.len().min(MAX_SMOOTH_KNOT_SEEDS) + 2);
+    pts.push(t0);
+    pts.extend(corners);
+    if smooth.len() <= MAX_SMOOTH_KNOT_SEEDS {
+        pts.extend(smooth);
+    } else {
+        // Evenly stride smooth knots so adaptive subdivision refines to tolerance without
+        // forcing O(N) vertices on dense C^2 splines.
+        for i in 0..MAX_SMOOTH_KNOT_SEEDS {
+            let idx = ((i + 1) * smooth.len()) / (MAX_SMOOTH_KNOT_SEEDS + 1);
+            pts.push(smooth[idx]);
         }
     }
     pts.push(t1);
+    pts.sort_by(f64::total_cmp);
+    pts.dedup_by(|a, b| (*a - *b).abs() <= eps);
     pts
 }
 
@@ -546,12 +580,13 @@ fn collect_knot_seeds(
     t0: f64,
     t1: f64,
     knots: &[f64],
+    degree: usize,
     is_closed: bool,
     config: &TessellationConfig,
 ) -> Vec<f64> {
     let span = t1 - t0;
     let eps = 1e-12 * span.max(1.0);
-    let mut pts = extract_interior_knots(t0, t1, knots, eps);
+    let mut pts = extract_interior_knots(t0, t1, knots, degree, eps);
 
     let min_segs = config
         .min_edge_subdivisions
@@ -1512,6 +1547,7 @@ fn build_curved_interior_grids(
                 u_dom,
                 v_dom,
                 ns.knots_u(),
+                ns.degree_u(),
                 config,
                 !boundary.seam_u.is_empty() || !boundary.seam_v.is_empty(),
             )?;
@@ -1521,6 +1557,7 @@ fn build_curved_interior_grids(
                 v_dom,
                 u_dom,
                 ns.knots_v(),
+                ns.degree_v(),
                 config,
                 !boundary.seam_u.is_empty() || !boundary.seam_v.is_empty(),
             )?;
@@ -1575,12 +1612,14 @@ fn merge_seam_coords(seam: &[f64], grid: &[f64], a: f64, b: f64) -> Vec<f64> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn adaptive_nurbs_grid(
     surface: &Surface,
     along_u: bool,
     primary_dom: (f64, f64),
     other_dom: (f64, f64),
     knots: &[f64],
+    degree: usize,
     config: &TessellationConfig,
     has_seam: bool,
 ) -> Result<Vec<f64>, BrepError> {
@@ -1591,7 +1630,7 @@ fn adaptive_nurbs_grid(
     }
 
     let eps = 1e-12 * span;
-    let seeds = extract_interior_knots(p0, p1, knots, eps);
+    let seeds = extract_interior_knots(p0, p1, knots, degree, eps);
 
     let probes = [
         other_dom.0 + 0.25 * (other_dom.1 - other_dom.0),
@@ -2410,6 +2449,147 @@ mod tests {
         assert_eq!(mesh_1.triangle_faces, mesh_4.triangle_faces);
         assert_eq!(mesh_1.edges, mesh_4.edges);
         assert_eq!(mesh_1.vertices, mesh_4.vertices);
+        Ok(())
+    }
+
+    #[test]
+    fn smooth_129_knot_nurbs_avoids_overseeding_and_preserves_c0_corners() -> Result<(), BrepError>
+    {
+        use super::{adaptive_nurbs_grid, discretize_edge_params};
+        use crate::arena::VertexId;
+        use crate::topology::Edge;
+
+        let coarse_cfg = TessellationConfig {
+            chordal_tolerance: 0.5,
+            angular_tolerance: PI / 4.0,
+            max_edge_length: None,
+            min_edge_subdivisions: 1,
+        };
+
+        // Smooth C^2 cubic B-spline with 129 knots (4 clamped + 121 interior + 4 clamped).
+        let mut knots = Vec::with_capacity(129);
+        knots.extend([0.0; 4]);
+        for i in 0..121 {
+            knots.push(((i + 1) as f64) / 122.0);
+        }
+        knots.extend([1.0; 4]);
+        assert_eq!(knots.len(), 129);
+
+        let n_ctrl = 125;
+        let curve_pts: Vec<[f64; 3]> = (0..n_ctrl)
+            .map(|i| {
+                let t = (i as f64) / ((n_ctrl - 1) as f64);
+                [10.0 * t, 0.1 * (PI * t).sin(), 0.0]
+            })
+            .collect();
+        let curve_weights = vec![1.0; n_ctrl];
+        let smooth_curve =
+            NurbsCurve::from_cartesian_weights(3, knots.clone(), &curve_pts, &curve_weights)?;
+        let edge = Edge {
+            start: VertexId::new(0, 0),
+            end: VertexId::new(1, 0),
+            curve: Curve::nurbs(smooth_curve),
+            t_range: (0.0, 1.0),
+            radial_head: None,
+        };
+        let curve_params = discretize_edge_params(&edge, &coarse_cfg)?;
+        assert!(
+            curve_params.len() <= 18,
+            "expected <= 18 coarse curve vertices on 129-knot C^2 spline, got {}",
+            curve_params.len()
+        );
+
+        let mut surf_pts = Vec::with_capacity(n_ctrl * n_ctrl);
+        for i in 0..n_ctrl {
+            let u = (i as f64) / ((n_ctrl - 1) as f64);
+            for j in 0..n_ctrl {
+                let v = (j as f64) / ((n_ctrl - 1) as f64);
+                let z = 0.05 * ((PI * u).sin() + (PI * v).sin());
+                surf_pts.push([10.0 * u, 10.0 * v, z]);
+            }
+        }
+        let surf_weights = vec![1.0; n_ctrl * n_ctrl];
+        let smooth_surf = NurbsSurface::from_cartesian_weights(
+            3,
+            3,
+            knots.clone(),
+            knots.clone(),
+            n_ctrl,
+            n_ctrl,
+            &surf_pts,
+            &surf_weights,
+        )?;
+        let surf = Surface::nurbs(smooth_surf);
+        let ug = adaptive_nurbs_grid(
+            &surf,
+            true,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            &knots,
+            3,
+            &coarse_cfg,
+            false,
+        )?;
+        let vg = adaptive_nurbs_grid(
+            &surf,
+            false,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            &knots,
+            3,
+            &coarse_cfg,
+            false,
+        )?;
+        assert!(
+            ug.len() <= 16 && vg.len() <= 16,
+            "expected <= 16 interior grid seeds per axis on 129-knot surface, got ({}, {})",
+            ug.len(),
+            vg.len()
+        );
+
+        // Multi-knot cubic curve with 36 smooth interior knots and a C^0 corner (mult == 3) at 0.37.
+        let mut corner_knots = Vec::with_capacity(47);
+        corner_knots.extend([0.0; 4]);
+        for i in 0..17 {
+            corner_knots.push(0.37 * ((i + 1) as f64) / 18.0);
+        }
+        corner_knots.extend([0.37; 3]);
+        for i in 0..19 {
+            corner_knots.push(0.37 + 0.63 * ((i + 1) as f64) / 20.0);
+        }
+        corner_knots.extend([1.0; 4]);
+        assert_eq!(corner_knots.len(), 47);
+
+        let corner_ctrl = 43;
+        let mut corner_pts = Vec::with_capacity(corner_ctrl);
+        for j in 0..=20 {
+            corner_pts.push([5.0 * (j as f64) / 20.0, 0.0, 0.0]);
+        }
+        for j in 21..corner_ctrl {
+            corner_pts.push([5.0, 5.0 * ((j - 20) as f64) / 22.0, 0.0]);
+        }
+        let corner_weights = vec![1.0; corner_ctrl];
+        let corner_curve =
+            NurbsCurve::from_cartesian_weights(3, corner_knots, &corner_pts, &corner_weights)?;
+        assert!(norm3(sub3(corner_curve.eval(0.37)?, [5.0, 0.0, 0.0])) < 1e-12);
+
+        let corner_edge = Edge {
+            start: VertexId::new(2, 0),
+            end: VertexId::new(3, 0),
+            curve: Curve::nurbs(corner_curve),
+            t_range: (0.0, 1.0),
+            radial_head: None,
+        };
+        let corner_params = discretize_edge_params(&corner_edge, &coarse_cfg)?;
+        assert!(
+            corner_params.iter().any(|&t| (t - 0.37).abs() < 1e-12),
+            "expected C^0 corner knot 0.37 to be preserved in {corner_params:?}"
+        );
+        assert!(
+            corner_params.len() <= 36,
+            "expected <= 36 vertices on 47-knot corner curve, got {}",
+            corner_params.len()
+        );
         Ok(())
     }
 }

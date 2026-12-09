@@ -10,6 +10,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `collision`: exact closest-point and distance queries, separating-axis overlap tests, GJK distance and EPA penetration depth for convex shapes (user shapes plug in through a support-function trait), and ray-parity containment in closed meshes under `cadr::brep::collision`. Call these for proximity, clearance, and clash checks on meshes and solids.
+- `bvh`: closest-point queries accept a distance cutoff and a per-triangle filter, ray queries accept a filter and optional backface culling, and closed-mesh containment runs through the BVH. Call these for visibility-filtered picking, scan-to-model deviation, and inside/outside tests on large meshes.
+
+### Fixed
+
+- `bvh`: ray queries no longer miss a hit that lands just beside a triangle edge. No action needed.
 
 ## [0.6.4] - 2026-12-09
 

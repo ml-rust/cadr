@@ -25,3 +25,4 @@ pub use tri_tri::{
     DEFAULT_RAY_DIR, TriTriContact, closed_mesh_containment_depth, point_inside_closed_mesh,
     triangle_triangle_intersection,
 };
+pub(crate) use tri_tri::{MIN_CLOSED_MESH_TRIANGLES, RAY_HIT_MIN_T, count_surface_crossings};

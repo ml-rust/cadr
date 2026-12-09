@@ -26,7 +26,9 @@ mod trim;
 
 pub use arena::{CoEdgeId, EdgeId, EntityId, FaceId, GenArena, LoopId, ShellId, SolidId, VertexId};
 pub use boolean::{BooleanOp, boolean_solids};
-pub use bvh::{BvhAabb, BvhClosestPoint, BvhTriangleHit, TriangleBvh};
+pub use bvh::{
+    BvhAabb, BvhClosestPoint, BvhTriangleHit, ParallelTest, RayCull, RayOptions, TriangleBvh,
+};
 pub use continuity::{
     ContinuityConfig, ContinuityGrade, ContinuityReport, EdgeContinuitySample,
     measure_surface_continuity,

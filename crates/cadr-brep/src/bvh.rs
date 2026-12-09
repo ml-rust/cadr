@@ -3,13 +3,19 @@
 //! Shared across B-Rep ray-casting, surface intersection acceleration, assembly interference,
 //! and mesh distance queries.
 
-use crate::collision::closest_on_triangle_raw;
+use crate::collision::{
+    MIN_CLOSED_MESH_TRIANGLES, RAY_HIT_MIN_T, closest_on_triangle_raw, count_surface_crossings,
+};
 use crate::surface::{cross3, dot3, norm_sq3, sub3};
 
 const SAH_BINS: usize = 12;
 const LEAF_MAX_TRIS: usize = 4;
 const LEAF_FORCE_SPLIT_THRESHOLD: usize = 16;
 const EXACT_BARY_EPS: f64 = 1e-12;
+/// Determinant magnitude at or below which a ray is parallel to the triangle plane.
+const RAY_PARALLEL_ABS_TOL: f64 = 1e-14;
+/// Extra node-box padding for parity rays, absorbing the rounding of vertices that lie on the ray.
+const PARITY_AABB_PAD: f64 = 1e-12;
 
 /// Axis-aligned 3D bounding box in `f64`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,6 +216,62 @@ pub struct BvhClosestPoint {
     pub barycentric: [f64; 2],
 }
 
+/// Triangle-side culling for filtered ray queries.
+///
+/// The default [`TriangleBvh::ray_intersect`] is two-sided (`RayCull::None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RayCull {
+    /// Hit both sides of every triangle.
+    #[default]
+    None,
+    /// Skip triangles whose geometric normal `(v1 - v0) x (v2 - v0)` points along the ray
+    /// direction (the ray sees the back of the triangle).
+    Backface,
+}
+
+/// How a ray is classified as parallel to a triangle plane (such triangles are never hit).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParallelTest {
+    /// Parallel when `|det| <= tol`, with `det = e1 . (dir x e2)`. Depends on model units and
+    /// ray length.
+    Absolute(f64),
+    /// Parallel when `|det| <= tol * |e1| * |e2| * |dir|`, a unit-independent test of the
+    /// sine of the angle between the ray and the triangle plane.
+    Relative(f64),
+}
+
+impl Default for ParallelTest {
+    /// The absolute `1e-14` test used by [`TriangleBvh::ray_intersect`].
+    fn default() -> Self {
+        Self::Absolute(RAY_PARALLEL_ABS_TOL)
+    }
+}
+
+/// Ray-triangle test options for [`TriangleBvh::ray_intersect_filtered`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayOptions {
+    /// Side culling applied to every triangle.
+    pub cull: RayCull,
+    /// Barycentric boundary slack; hits within `bary_eps` outside the triangle edges are accepted.
+    ///
+    /// Node boxes are padded by the same amount (in model units) during traversal, so a
+    /// triangle whose edge lies within the slack of the ray is never pruned before it is tested.
+    pub bary_eps: f64,
+    /// Parallel-ray classification.
+    pub parallel: ParallelTest,
+}
+
+impl Default for RayOptions {
+    /// Two-sided hits with the same barycentric slack as [`TriangleBvh::ray_intersect`].
+    fn default() -> Self {
+        Self {
+            cull: RayCull::None,
+            bary_eps: EXACT_BARY_EPS,
+            parallel: ParallelTest::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Prim {
     v0: [f64; 3],
@@ -305,6 +367,8 @@ impl TriangleBvh {
     }
 
     /// Traces ray `origin + t * dir` over `[t_min, t_max]` and returns the closest hit.
+    ///
+    /// Equal-`t` ties resolve to the lowest triangle index.
     #[must_use]
     pub fn ray_intersect(
         &self,
@@ -312,6 +376,65 @@ impl TriangleBvh {
         dir: [f64; 3],
         t_min: f64,
         t_max: f64,
+    ) -> Option<BvhTriangleHit> {
+        self.ray_core(origin, dir, t_min, t_max, RayOptions::default(), &|_| true)
+    }
+
+    /// Like [`Self::ray_intersect`], but skips every triangle for which `filter(triangle_index)`
+    /// returns `false` and applies `options` (side culling, barycentric slack).
+    ///
+    /// Equal-`t` ties resolve to the lowest triangle index. Use this for visibility allow/deny
+    /// lists and for backface-culled picking.
+    #[must_use]
+    pub fn ray_intersect_filtered(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        options: RayOptions,
+        filter: impl Fn(usize) -> bool,
+    ) -> Option<BvhTriangleHit> {
+        self.ray_core(origin, dir, t_min, t_max, options, &filter)
+    }
+
+    /// Tests whether `point` lies inside the closed triangle mesh by ray-crossing parity.
+    ///
+    /// Casts one ray from `point` along `ray_dir` through the BVH and checks for an odd number
+    /// of surface crossings (hits with `t > 1e-12`; hits whose `t` agree within a relative `1e-9`
+    /// are one crossing, so a ray through a shared edge or vertex counts once). Semantics match
+    /// [`crate::collision::point_inside_closed_mesh`]: use
+    /// [`crate::collision::DEFAULT_RAY_DIR`] unless that direction grazes mesh edges, and
+    /// meshes with fewer than four triangles return `false`.
+    #[must_use]
+    pub fn point_inside_closed(&self, point: [f64; 3], ray_dir: [f64; 3]) -> bool {
+        if self.prims.len() < MIN_CLOSED_MESH_TRIANGLES {
+            return false;
+        }
+        let hits = self.ray_intersect_all(
+            point,
+            ray_dir,
+            RAY_HIT_MIN_T,
+            f64::INFINITY,
+            0.0,
+            PARITY_AABB_PAD,
+        );
+        let mut ts: Vec<f64> = hits
+            .iter()
+            .map(|h| h.t)
+            .filter(|&t| t > RAY_HIT_MIN_T)
+            .collect();
+        count_surface_crossings(&mut ts) % 2 == 1
+    }
+
+    fn ray_core(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        options: RayOptions,
+        filter: &impl Fn(usize) -> bool,
     ) -> Option<BvhTriangleHit> {
         if self.nodes.is_empty()
             || !is_finite3(origin)
@@ -323,8 +446,12 @@ impl TriangleBvh {
         }
 
         let inv_dir = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]];
+        // Pad boxes by the barycentric slack so traversal never prunes a triangle that the
+        // slackened triangle test would accept.
+        let pad = options.bary_eps.max(0.0);
         self.nodes[0]
             .aabb
+            .expanded(pad)
             .ray_intersect(origin, inv_dir, t_min, t_max)?;
 
         let mut best_t = t_max;
@@ -335,6 +462,7 @@ impl TriangleBvh {
             let node = self.nodes[node_idx];
             if node
                 .aabb
+                .expanded(pad)
                 .ray_intersect(origin, inv_dir, t_min, best_t)
                 .is_none()
             {
@@ -344,8 +472,11 @@ impl TriangleBvh {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
                 for prim in &self.prims[start..end] {
+                    if !filter(prim.index) {
+                        continue;
+                    }
                     if let Some((t, bary)) =
-                        moller_trumbore(origin, dir, prim, t_min, best_t, EXACT_BARY_EPS)
+                        moller_trumbore_cull(origin, dir, prim, t_min, best_t, options)
                     {
                         let better = match best_hit {
                             None => true,
@@ -368,9 +499,11 @@ impl TriangleBvh {
                 let right = node.right_or_first as usize;
                 let tl = self.nodes[left]
                     .aabb
+                    .expanded(pad)
                     .ray_intersect(origin, inv_dir, t_min, best_t);
                 let tr = self.nodes[right]
                     .aabb
+                    .expanded(pad)
                     .ray_intersect(origin, inv_dir, t_min, best_t);
                 match (tl, tr) {
                     (Some(a), Some(b)) => {
@@ -470,13 +603,55 @@ impl TriangleBvh {
     }
 
     /// Computes the exact minimum squared Euclidean distance from `point` to the indexed triangles.
+    ///
+    /// Equal-distance ties resolve to the lowest triangle index.
     #[must_use]
     pub fn point_distance_sq(&self, point: [f64; 3]) -> Option<BvhClosestPoint> {
-        if self.nodes.is_empty() || !is_finite3(point) {
+        self.closest_core(point, f64::INFINITY, &|_| true)
+    }
+
+    /// Closest triangle to `point` within squared distance `max_dist_sq` (inclusive).
+    ///
+    /// Nodes farther than `max_dist_sq` are pruned. Returns `None` when no triangle lies within
+    /// the cutoff, when `max_dist_sq` is negative or NaN, or when `point` is non-finite.
+    /// Equal-distance ties resolve to the lowest triangle index.
+    #[must_use]
+    pub fn point_distance_sq_within(
+        &self,
+        point: [f64; 3],
+        max_dist_sq: f64,
+    ) -> Option<BvhClosestPoint> {
+        self.closest_core(point, max_dist_sq, &|_| true)
+    }
+
+    /// Closest triangle to `point` within squared distance `max_dist_sq` (inclusive), skipping
+    /// every triangle for which `filter(triangle_index)` returns `false`.
+    ///
+    /// Pass `f64::INFINITY` for no cutoff. Returns `None` when no accepted triangle lies within
+    /// the cutoff. Equal-distance ties resolve to the lowest accepted triangle index. Use this
+    /// for visibility allow/deny lists.
+    #[must_use]
+    pub fn point_distance_sq_filtered(
+        &self,
+        point: [f64; 3],
+        max_dist_sq: f64,
+        filter: impl Fn(usize) -> bool,
+    ) -> Option<BvhClosestPoint> {
+        self.closest_core(point, max_dist_sq, &filter)
+    }
+
+    fn closest_core(
+        &self,
+        point: [f64; 3],
+        max_dist_sq: f64,
+        filter: &impl Fn(usize) -> bool,
+    ) -> Option<BvhClosestPoint> {
+        if self.nodes.is_empty() || !is_finite3(point) || max_dist_sq.is_nan() || max_dist_sq < 0.0
+        {
             return None;
         }
 
-        let mut best_d2 = f64::INFINITY;
+        let mut best_d2 = max_dist_sq;
         let mut best: Option<BvhClosestPoint> = None;
         let mut stack = TraversalStack::new(0);
 
@@ -489,11 +664,14 @@ impl TriangleBvh {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
                 for prim in &self.prims[start..end] {
+                    if !filter(prim.index) {
+                        continue;
+                    }
                     let (closest_pt, bary) =
                         closest_on_triangle_raw(point, prim.v0, prim.v1, prim.v2);
                     let d2 = norm_sq3(sub3(point, closest_pt));
                     let better = match best {
-                        None => true,
+                        None => d2.is_nan() || d2 <= max_dist_sq,
                         Some(prev) => {
                             d2 < prev.distance_sq
                                 || (d2 == prev.distance_sq && prim.index < prev.triangle_index)
@@ -760,11 +938,43 @@ fn moller_trumbore(
     t_max: f64,
     bary_eps: f64,
 ) -> Option<(f64, [f64; 2])> {
+    let options = RayOptions {
+        bary_eps,
+        ..RayOptions::default()
+    };
+    moller_trumbore_cull(origin, dir, prim, t_min, t_max, options)
+}
+
+#[inline]
+fn moller_trumbore_cull(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    prim: &Prim,
+    t_min: f64,
+    t_max: f64,
+    options: RayOptions,
+) -> Option<(f64, [f64; 2])> {
+    let RayOptions {
+        cull,
+        bary_eps,
+        parallel,
+    } = options;
     let e1 = sub3(prim.v1, prim.v0);
     let e2 = sub3(prim.v2, prim.v0);
     let pvec = cross3(dir, e2);
     let det = dot3(e1, pvec);
-    if det.abs() <= 1e-14 {
+    let is_parallel = match parallel {
+        ParallelTest::Absolute(tol) => det.abs() <= tol,
+        ParallelTest::Relative(tol) => {
+            let scale = (norm_sq3(e1) * norm_sq3(e2) * norm_sq3(dir)).sqrt();
+            scale == 0.0 || det.abs() <= tol * scale
+        }
+    };
+    if is_parallel {
+        return None;
+    }
+    // det > 0 means dir opposes the geometric normal (front face); det < 0 is a back face.
+    if cull == RayCull::Backface && det < 0.0 {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -786,172 +996,4 @@ fn moller_trumbore(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::BrepError;
-    use crate::tessellate::{TessellationLod, tessellate_solid};
-    use crate::topology::{make_sphere, make_torus};
-
-    fn brute_force_distance_sq(
-        point: [f64; 3],
-        positions: &[[f64; 3]],
-        triangles: &[[usize; 3]],
-    ) -> Option<(usize, f64)> {
-        let mut best: Option<(usize, f64)> = None;
-        for (idx, &[ia, ib, ic]) in triangles.iter().enumerate() {
-            let (cp, _) =
-                closest_on_triangle_raw(point, positions[ia], positions[ib], positions[ic]);
-            let d2 = norm_sq3(sub3(point, cp));
-            if best.is_none_or(|(_, bd2)| d2 < bd2) {
-                best = Some((idx, d2));
-            }
-        }
-        best
-    }
-
-    fn brute_force_ray(
-        origin: [f64; 3],
-        dir: [f64; 3],
-        t_min: f64,
-        t_max: f64,
-        positions: &[[f64; 3]],
-        triangles: &[[usize; 3]],
-    ) -> Option<(usize, f64)> {
-        let mut best: Option<(usize, f64)> = None;
-        for (idx, &[ia, ib, ic]) in triangles.iter().enumerate() {
-            let prim = Prim {
-                v0: positions[ia],
-                v1: positions[ib],
-                v2: positions[ic],
-                centroid: [0.0; 3],
-                aabb: BvhAabb::empty(),
-                index: idx,
-            };
-            if let Some((t, _)) = moller_trumbore(origin, dir, &prim, t_min, t_max, EXACT_BARY_EPS)
-                && best.is_none_or(|(_, bt)| t < bt)
-            {
-                best = Some((idx, t));
-            }
-        }
-        best
-    }
-
-    #[test]
-    fn bvh_matches_brute_force_on_tessellated_torus_and_sphere() -> Result<(), BrepError> {
-        let (torus_model, torus) = make_torus(3.0, 1.0)?;
-        let (sphere_model, sphere) = make_sphere(2.0)?;
-
-        for (model, solid) in [(&torus_model, torus), (&sphere_model, sphere)] {
-            let mesh = tessellate_solid(model, solid, TessellationLod::Fine)?;
-            let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
-            assert_eq!(bvh.len(), mesh.welded_triangles.len());
-            assert!(!bvh.is_empty());
-
-            // 1. Point distance queries across interior, surface-adjacent, and exterior points.
-            let query_points = [
-                [0.0, 0.0, 0.0],
-                [3.0, 0.0, 0.0],
-                [4.2, 0.5, 0.3],
-                [-2.5, 1.8, -1.4],
-                [0.1, -3.1, 2.2],
-                [10.0, -7.0, 5.0],
-                [1.99, 0.01, -0.02],
-                [-0.5, -0.5, 3.5],
-            ];
-            for &pt in &query_points {
-                let Some(bvh_res) = bvh.point_distance_sq(pt) else {
-                    return Err(BrepError::DegenerateTopology("empty BVH query".to_string()));
-                };
-                let Some((_, bf_d2)) =
-                    brute_force_distance_sq(pt, &mesh.welded_positions, &mesh.welded_triangles)
-                else {
-                    return Err(BrepError::DegenerateTopology("empty mesh".to_string()));
-                };
-                assert!(
-                    (bvh_res.distance_sq - bf_d2).abs() < 1e-12,
-                    "point_distance_sq mismatch at {pt:?}: bvh={}, bf={bf_d2}",
-                    bvh_res.distance_sq
-                );
-            }
-
-            // 2. Ray intersection queries across diverse origins and directions.
-            let rays = [
-                ([-6.0, 0.1, 0.2], [1.0, 0.0, 0.0]),
-                ([0.0, -6.0, 0.3], [0.0, 1.0, 0.0]),
-                ([3.0, 0.0, -5.0], [0.0, 0.0, 1.0]),
-                ([5.0, 5.0, 5.0], [-1.0, -1.0, -1.0]),
-                ([0.0, 0.0, 0.0], [0.7, 0.3, -0.1]),
-                ([10.0, 10.0, 10.0], [1.0, 0.0, 0.0]), // miss
-            ];
-            for &(orig, dir) in &rays {
-                let bvh_hit = bvh.ray_intersect(orig, dir, 0.0, f64::INFINITY);
-                let bf_hit = brute_force_ray(
-                    orig,
-                    dir,
-                    0.0,
-                    f64::INFINITY,
-                    &mesh.welded_positions,
-                    &mesh.welded_triangles,
-                );
-                match (bvh_hit, bf_hit) {
-                    (Some(bh), Some((_, bt))) => {
-                        assert!(
-                            (bh.t - bt).abs() < 1e-12,
-                            "ray_intersect mismatch for orig={orig:?}, dir={dir:?}: bvh={}, bf={bt}",
-                            bh.t
-                        );
-                    }
-                    (None, None) => {}
-                    (b, f) => {
-                        return Err(BrepError::DegenerateTopology(format!(
-                            "ray hit/miss mismatch for orig={orig:?}, dir={dir:?}: bvh={b:?}, bf={f:?}"
-                        )));
-                    }
-                }
-            }
-
-            // 3. AABB query matches linear scan exactly.
-            let qbox = BvhAabb {
-                min: [1.5, -1.0, -1.0],
-                max: [4.5, 1.0, 1.0],
-            };
-            let bvh_indices = bvh.aabb_query(&qbox);
-            let mut bf_indices = Vec::new();
-            for (idx, &[ia, ib, ic]) in mesh.welded_triangles.iter().enumerate() {
-                let tb = BvhAabb::from_triangle(
-                    mesh.welded_positions[ia],
-                    mesh.welded_positions[ib],
-                    mesh.welded_positions[ic],
-                );
-                if tb.overlaps(&qbox) {
-                    bf_indices.push(idx);
-                }
-            }
-            assert_eq!(bvh_indices, bf_indices);
-        }
-
-        Ok(())
-    }
-
-    fn unit_box(offset: [f64; 3]) -> BvhAabb {
-        BvhAabb {
-            min: offset,
-            max: [offset[0] + 1.0, offset[1] + 1.0, offset[2] + 1.0],
-        }
-    }
-
-    #[test]
-    fn aabb_distance_sq_cases() {
-        let a = unit_box([0.0, 0.0, 0.0]);
-        // Overlapping and touching.
-        assert_eq!(a.distance_sq(&unit_box([0.5, 0.5, 0.5])), 0.0);
-        assert_eq!(a.distance_sq(&unit_box([1.0, 0.0, 0.0])), 0.0);
-        // Separated on one, two, and three axes.
-        assert_eq!(a.distance_sq(&unit_box([3.0, 0.0, 0.0])), 4.0);
-        assert_eq!(a.distance_sq(&unit_box([3.0, 4.0, 0.0])), 4.0 + 9.0);
-        assert_eq!(a.distance_sq(&unit_box([3.0, 4.0, 6.0])), 4.0 + 9.0 + 25.0);
-        // Symmetric.
-        let b = unit_box([3.0, -4.0, 6.0]);
-        assert_eq!(a.distance_sq(&b), b.distance_sq(&a));
-    }
-}
+mod tests;

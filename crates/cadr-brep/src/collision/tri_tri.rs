@@ -22,9 +22,12 @@ const SEG_SEG_PARAM_TOL: f64 = 1e-12;
 /// Determinant magnitude at or below which a ray is parallel to the triangle plane.
 const RAY_PARALLEL_TOL: f64 = 1e-14;
 /// Minimum ray parameter for a hit to count (rejects the origin's own surface).
-const RAY_HIT_MIN_T: f64 = 1e-12;
+pub(crate) const RAY_HIT_MIN_T: f64 = 1e-12;
 /// Meshes with fewer triangles than this cannot enclose a volume.
-const MIN_CLOSED_MESH_TRIANGLES: usize = 4;
+pub(crate) const MIN_CLOSED_MESH_TRIANGLES: usize = 4;
+
+/// Relative `t` difference below which two ray hits count as one surface crossing.
+const CROSSING_MERGE_REL_TOL: f64 = 1e-9;
 
 /// Default ray direction for the parity tests: `+x`.
 pub const DEFAULT_RAY_DIR: [f64; 3] = [1.0, 0.0, 0.0];
@@ -292,8 +295,11 @@ fn seg_seg_2d_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) 
 /// Tests whether `point` lies inside a closed triangle mesh by ray-crossing parity.
 ///
 /// Casts one ray from `point` along `ray_dir` and checks for an odd number of triangle
-/// hits. Use [`DEFAULT_RAY_DIR`] unless that direction grazes mesh edges. Returns `false`
-/// for meshes with fewer than four triangles.
+/// surface crossings. Hits whose ray parameters agree within a relative `1e-9` are one
+/// crossing, so a ray through an edge or vertex shared by several triangles counts once.
+/// A ray that only touches a vertex tangentially still counts as a crossing; choose another
+/// direction if that matters. Use [`DEFAULT_RAY_DIR`] unless that direction grazes mesh
+/// edges. Returns `false` for meshes with fewer than four triangles.
 #[must_use]
 pub fn point_inside_closed_mesh(
     point: [f64; 3],
@@ -303,11 +309,28 @@ pub fn point_inside_closed_mesh(
     if triangles.len() < MIN_CLOSED_MESH_TRIANGLES {
         return false;
     }
-    let hits = triangles
+    let mut ts: Vec<f64> = triangles
         .iter()
-        .filter(|&&tri| ray_tri_hit(point, ray_dir, tri))
-        .count();
-    hits % 2 == 1
+        .filter_map(|&tri| ray_tri_t(point, ray_dir, tri))
+        .collect();
+    count_surface_crossings(&mut ts) % 2 == 1
+}
+
+/// Counts distinct surface crossings among ray parameters `ts` (sorted in place).
+///
+/// Consecutive parameters closer than a relative `1e-9` merge into one crossing.
+pub(crate) fn count_surface_crossings(ts: &mut [f64]) -> usize {
+    ts.sort_by(f64::total_cmp);
+    let mut count = 0;
+    let mut prev: Option<f64> = None;
+    for &t in ts.iter() {
+        let distinct = prev.is_none_or(|p| t - p > CROSSING_MERGE_REL_TOL * p.abs());
+        if distinct {
+            count += 1;
+        }
+        prev = Some(t);
+    }
+    count
 }
 
 /// Depth of `point` inside a closed triangle mesh, or `None` when it is outside.
@@ -348,26 +371,31 @@ pub fn closed_mesh_containment_depth(
 
 /// Moeller-Trumbore ray-triangle hit test for forward hits only.
 fn ray_tri_hit(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> bool {
+    ray_tri_t(origin, dir, tri).is_some()
+}
+
+/// Ray parameter of the forward hit of `origin + t * dir` with `tri`, if any.
+fn ray_tri_t(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Option<f64> {
     let e1 = sub3(tri[1], tri[0]);
     let e2 = sub3(tri[2], tri[0]);
     let pvec = cross3(dir, e2);
     let det = dot3(e1, pvec);
     if det.abs() <= RAY_PARALLEL_TOL {
-        return false;
+        return None;
     }
     let inv_det = 1.0 / det;
     let tvec = sub3(origin, tri[0]);
     let u = dot3(tvec, pvec) * inv_det;
     if !(0.0..=1.0).contains(&u) {
-        return false;
+        return None;
     }
     let qvec = cross3(tvec, e1);
     let v = dot3(dir, qvec) * inv_det;
     if v < 0.0 || u + v > 1.0 {
-        return false;
+        return None;
     }
     let t = dot3(e2, qvec) * inv_det;
-    t > RAY_HIT_MIN_T
+    (t > RAY_HIT_MIN_T).then_some(t)
 }
 
 #[cfg(test)]

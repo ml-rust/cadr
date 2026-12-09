@@ -398,6 +398,67 @@ impl TriangleBvh {
         self.ray_core(origin, dir, t_min, t_max, options, &filter)
     }
 
+    /// Returns `true` as soon as any triangle passing `filter` is hit by ray `origin + t * dir`
+    /// with `t` in `[t_min, t_max]`.
+    ///
+    /// Answers exactly `ray_intersect_filtered(..).is_some()` (same interval, per-triangle test,
+    /// `options` and `bary_eps` box padding) but stops at the first accepted hit and visits
+    /// nodes without distance ordering. Use it for shadow rays and ambient-occlusion sampling,
+    /// where only "blocked or not" matters. It returns a `bool`, so there is no hit ordering or
+    /// equal-`t` tie rule.
+    #[must_use]
+    pub fn ray_occluded<F: Fn(usize) -> bool>(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        options: RayOptions,
+        filter: F,
+    ) -> bool {
+        // Separate loop from `ray_core`: that routine shrinks its interval and orders children
+        // by entry distance, and its results must stay untouched. Here the interval is fixed.
+        if self.nodes.is_empty()
+            || !is_finite3(origin)
+            || !is_finite3(dir)
+            || t_min > t_max
+            || norm_sq3(dir) == 0.0
+        {
+            return false;
+        }
+
+        let inv_dir = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]];
+        let pad = options.bary_eps.max(0.0);
+        let mut stack = TraversalStack::new(0);
+
+        while let Some(node_idx) = stack.pop() {
+            let node = self.nodes[node_idx];
+            if node
+                .aabb
+                .expanded(pad)
+                .ray_intersect(origin, inv_dir, t_min, t_max)
+                .is_none()
+            {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.right_or_first as usize;
+                let end = start + node.count as usize;
+                for prim in &self.prims[start..end] {
+                    if filter(prim.index)
+                        && moller_trumbore_cull(origin, dir, prim, t_min, t_max, options).is_some()
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                stack.push(node.right_or_first as usize);
+                stack.push(node_idx + 1);
+            }
+        }
+        false
+    }
+
     /// Tests whether `point` lies inside the closed triangle mesh by ray-crossing parity.
     ///
     /// Casts one ray from `point` along `ray_dir` through the BVH and checks for an odd number

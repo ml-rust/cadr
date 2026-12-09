@@ -393,6 +393,68 @@ fn ray_filter_matches_brute_force() -> Result<(), BrepError> {
 }
 
 #[test]
+fn ray_occluded_matches_ray_intersect_filtered() -> Result<(), BrepError> {
+    let two_sided = RayOptions::default();
+    let culled = RayOptions {
+        cull: RayCull::Backface,
+        ..RayOptions::default()
+    };
+    let inf = f64::INFINITY;
+    for (positions, triangles) in mesh_fixtures()? {
+        let bvh = TriangleBvh::from_mesh(&positions, &triangles);
+        let check = |orig: [f64; 3], dir: [f64; 3], t_max: f64, opts: RayOptions, skip: usize| {
+            let filters: [&dyn Fn(usize) -> bool; 2] = [&|_| true, &|i| i != skip];
+            for f in filters {
+                assert_eq!(
+                    bvh.ray_occluded(orig, dir, 0.0, t_max, opts, f),
+                    bvh.ray_intersect_filtered(orig, dir, 0.0, t_max, opts, f)
+                        .is_some(),
+                    "orig {orig:?} dir {dir:?} t_max {t_max}"
+                );
+            }
+        };
+        let mut rays: Vec<([f64; 3], [f64; 3])> = QUERY_RAYS.to_vec();
+        // Rays aimed at triangle edge midpoints and vertices (shared edges) from outside.
+        for tri in triangles.iter().take(200) {
+            let [a, b, c] = [positions[tri[0]], positions[tri[1]], positions[tri[2]]];
+            let mid = [
+                0.5 * (a[0] + b[0]),
+                0.5 * (a[1] + b[1]),
+                0.5 * (a[2] + b[2]),
+            ];
+            for target in [mid, a, c] {
+                rays.push(([0.0, 0.0, 0.0], target));
+                rays.push((
+                    [target[0] * 3.0, target[1] * 3.0, target[2] * 3.0],
+                    [-target[0], -target[1], -target[2]],
+                ));
+            }
+        }
+        // Rays that miss the mesh entirely.
+        rays.push(([100.0, 100.0, 100.0], [1.0, 0.0, 0.0]));
+        rays.push(([0.0, 0.0, 50.0], [0.0, 0.0, 1.0]));
+        for (orig, dir) in rays {
+            if norm_sq3(dir) == 0.0 {
+                continue;
+            }
+            for opts in [two_sided, culled] {
+                check(orig, dir, inf, opts, usize::MAX);
+                let first = bvh.ray_intersect_filtered(orig, dir, 0.0, inf, opts, |_| true);
+                let skip = first.map_or(usize::MAX, |h| h.triangle_index);
+                check(orig, dir, inf, opts, skip);
+                if let Some(h) = first {
+                    // t_max just below, at, and just above the first hit.
+                    for t_max in [h.t * (1.0 - 1e-9) - 1e-12, h.t, h.t * (1.0 + 1e-9) + 1e-12] {
+                        check(orig, dir, t_max, opts, skip);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn backface_cull_skips_back_faces_only() {
     // Counter-clockwise triangle in the z = 0 plane with normal +z.
     let bvh = TriangleBvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]);

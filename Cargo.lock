@@ -190,28 +190,31 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cadr"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
  "cadr-brep",
  "cadr-constraints",
  "cadr-hlr",
+ "cadr-mesh",
  "cadr-nurbs",
  "cadr-predicates",
+ "cadr-subd",
  "fluxbench",
 ]
 
 [[package]]
 name = "cadr-brep"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
  "cadr-nurbs",
  "cadr-predicates",
+ "rayon",
  "thiserror",
 ]
 
 [[package]]
 name = "cadr-constraints"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
  "numr",
  "thiserror",
@@ -219,16 +222,27 @@ dependencies = [
 
 [[package]]
 name = "cadr-hlr"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
  "cadr-brep",
+ "cadr-nurbs",
+ "cadr-predicates",
+ "thiserror",
+]
+
+[[package]]
+name = "cadr-mesh"
+version = "0.6.4"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "cadr-predicates",
  "thiserror",
 ]
 
 [[package]]
 name = "cadr-nurbs"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
  "numr",
  "thiserror",
@@ -236,8 +250,17 @@ dependencies = [
 
 [[package]]
 name = "cadr-predicates"
-version = "0.3.0"
+version = "0.6.4"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "cadr-subd"
+version = "0.6.4"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "thiserror",
 ]
 
@@ -973,9 +996,9 @@ dependencies = [
 
 [[package]]
 name = "numr"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ecb3fd5fa70e5bb0a149274ae427ddc7c98d97395bf6e1455dcc4dcd5912266"
+checksum = "2ce8defa094577469ef3fd9765f5b85ed4a6bb2da9d15d59412dc14b74873c0d"
 dependencies = [
  "bytemuck",
  "cudarc",

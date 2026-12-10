@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-10
+
 ### Added
 
 - `collision`: exact closest-point and distance queries, separating-axis overlap tests, GJK distance and EPA penetration depth for convex shapes (user shapes plug in through a support-function trait), ray-parity containment in closed meshes, and winding-number containment that stays correct when a ray grazes an edge or vertex or the mesh has small cracks, under `cadr::brep::collision`. Call these for proximity, clearance, and clash checks on meshes and solids.
@@ -15,6 +17,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `bvh`: ray queries no longer miss a hit that lands just beside a triangle edge. No action needed.
+- `booleans`: Booleans and fillets on closed NURBS bodies such as lofted blades and revolved hubs keep a watertight seam, so keyed bores and repeated cuts no longer fail with an open shell. Rebuild models that failed this way.
+- `fillets`: Variable-radius fillets around a closed NURBS loop now close cleanly across the seam. No action needed.
+- `pcurves`: Circles and ellipses on planes keep parameter curves that match their 3D edges, and NURBS curves are clamped at their domain ends. No action needed.
+- `tessellation`: Dense smooth NURBS curves and surfaces tessellate with far fewer seed points while sharp corners stay exact. No action needed.
+- `sections`: Hidden-line sections of cones and curved faces are clipped to the face trims and follow curved edges closely, and closed NURBS holes are sampled correctly. Regenerate drawing sections to pick this up.
 
 ## [0.6.4] - 2026-12-09
 
